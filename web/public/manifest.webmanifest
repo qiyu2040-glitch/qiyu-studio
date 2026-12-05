@@ -1,0 +1,17 @@
+{
+  "name": "Qiyu Studio",
+  "short_name": "Qiyu Studio",
+  "description": "Qiyu Studio · 本地 AI 无限画布长视频工作台",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0e0e10",
+  "theme_color": "#0e0e10",
+  "icons": [
+    {
+      "src": "/app-icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

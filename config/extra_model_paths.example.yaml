@@ -1,0 +1,17 @@
+# Qiyu Studio — Optional Shared ComfyUI Models Repository Template
+# Copy this file to `config/extra_model_paths.yaml` and update `base_path` to your models folder.
+qiyu_shared_models:
+    base_path: /path/to/your/ComfyUI-Models
+    checkpoints: checkpoints
+    diffusion_models: diffusion_models
+    text_encoders: text_encoders
+    clip: clip
+    vae: vae
+    loras: loras
+    upscale_models: upscale_models
+    latent_upscale_models: latent_upscale_models
+    controlnet: controlnet
+    model_patches: model_patches
+    embeddings: embeddings
+    clip_vision: clip_vision
+    vae_approx: vae_approx

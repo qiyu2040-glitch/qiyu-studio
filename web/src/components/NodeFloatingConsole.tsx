@@ -1,0 +1,1639 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Plus,
+  Layers,
+  Tag,
+  Users,
+  BookOpen,
+  MoreHorizontal,
+  Clapperboard,
+  Maximize2,
+  Minimize2,
+  ChevronDown,
+  Sparkles,
+  Languages,
+  SlidersHorizontal,
+  ArrowUp,
+  Volume2,
+  VolumeX,
+  Loader2,
+  X,
+  Film,
+  Image as ImageIcon,
+  Lock,
+  Unlock,
+  Code2,
+  Cpu,
+  Square,
+  GripVertical,
+  LocateFixed,
+} from 'lucide-react';
+import type { CanvasNode, ImageGenMode, PresetSelection, VideoGenMode } from '../types/canvas';
+import {
+  VIDEO_PRESET_CATEGORIES,
+  IMAGE_PRESET_CATEGORIES,
+  VIDEO_MODEL_PRESETS,
+  IMAGE_MODEL_PRESETS,
+  PROMPT_TEMPLATES,
+} from '../data/presets';
+import { useStudioStore } from '../store/studioStore';
+import { api } from '../services/api';
+
+interface Props {
+  node: CanvasNode;
+  screenX: number;
+  screenBottomY: number;
+}
+
+function alignFramesLocal(sec: number) {
+  let n = Math.max(5, Math.round(sec * 24));
+  while (n % 17 !== 5) n += 1;
+  return n;
+}
+
+function estimateLocalVram(node: CanvasNode) {
+  const mode = node.kind === 'video' ? node.videoMode : node.imageMode;
+  if (mode === 'upscale_seedvr2') return node.kind === 'video' ? '10.2' : '6.8';
+  if (mode === 'upscale_kandinsky') return node.kind === 'video' ? '10.5' : '7.2';
+  if (mode === 'upscale_relayvsr') return '9.4';
+  if (node.kind === 'image') {
+    if (node.modelPreset === 'moss-sft-int8') return node.resolutionTier === '2K' ? '10.6' : '8.8';
+    if (node.modelPreset === 'moss-sft-bf16' || node.modelPreset === 'moss-sft-bf16-hq') return node.resolutionTier === '2K' ? '14.2' : '12.6';
+    return node.resolutionTier === '2K' ? '14.2' : '11.8';
+  }
+  let base = 11.4;
+  if (node.resolutionTier === '384P') base = 10.6;
+  else if (node.resolutionTier === '480P') base = 12.1;
+  else if (node.resolutionTier === '544P') base = 13.0;
+  else if (node.resolutionTier === '768P') base = 14.9;
+  if (node.modelPreset === 'h3-cinema-pro' || node.modelPreset === 'h3-fl2va-quality20') base += 0.4;
+  if ((node.clipDuration || 5) >= 10) base += 0.7;
+  if (node.videoMode === 'ref2va') base += 0.4;
+  if (node.advanced?.latentUpscale) base += 0.6;
+  return Math.min(15.6, base).toFixed(1);
+}
+
+const CONSOLE_POS_STORAGE_KEY = 'libtv_console_manual_pos_v1';
+
+function loadSavedConsolePos(): { left: number; top: number } | null {
+  try {
+    const raw = window.localStorage.getItem(CONSOLE_POS_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (typeof parsed?.left === 'number' && typeof parsed?.top === 'number' && Number.isFinite(parsed.left) && Number.isFinite(parsed.top)) {
+      return { left: parsed.left, top: parsed.top };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function saveConsolePos(pos: { left: number; top: number } | null) {
+  try {
+    if (pos) window.localStorage.setItem(CONSOLE_POS_STORAGE_KEY, JSON.stringify(pos));
+    else window.localStorage.removeItem(CONSOLE_POS_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBottomY }) => {
+  const nodes = useStudioStore((s) => s.nodes);
+  const edges = useStudioStore((s) => s.edges);
+  const characters = useStudioStore((s) => s.characters);
+  const hardware = useStudioStore((s) => s.hardware);
+  const comfy = useStudioStore((s) => s.comfy);
+  const updateNode = useStudioStore((s) => s.updateNode);
+  const addNode = useStudioStore((s) => s.addNode);
+  const selectNodes = useStudioStore((s) => s.selectNodes);
+  const addEdge = useStudioStore((s) => s.addEdge);
+  const openAssetModal = useStudioStore((s) => s.openAssetModal);
+  const pushToast = useStudioStore((s) => s.pushToast);
+  const activeSidebarTab = useStudioStore((s) => s.activeSidebarTab);
+
+  const [openPresetCat, setOpenPresetCat] = useState<string | null>(null);
+  const [openMenu, setOpenMenu] = useState<null | 'model' | 'mode' | 'params' | 'advanced' | 'templates' | 'canvasRef' | 'tags' | 'more'>(null);
+  const [mentionQuery, setMentionQuery] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [polishing, setPolishing] = useState(false);
+  const [translating, setTranslating] = useState(false);
+  const [tagDraft, setTagDraft] = useState('');
+  const [graphPreviewJson, setGraphPreviewJson] = useState<string | null>(null);
+  const [manualPos, setManualPos] = useState<{ left: number; top: number } | null>(() => loadSavedConsolePos());
+  const [isDragging, setIsDragging] = useState(false);
+  const [viewport, setViewport] = useState(() => ({ w: window.innerWidth, h: window.innerHeight }));
+
+  const consoleRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const onResize = () => setViewport({ w: window.innerWidth, h: window.innerHeight });
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  const toggleMenu = (name: NonNullable<typeof openMenu>) => {
+    setOpenPresetCat(null);
+    setOpenMenu((prev) => (prev === name ? null : name));
+  };
+
+  // Capture-phase click-outside & Escape auto-dismiss for ALL console popups (画幅比例, 模型, 模式, 高级参数, 风格/配色/构图, 预设提示词, 画布参考, 标记, 更多)
+  useEffect(() => {
+    if (!openMenu && !openPresetCat && !graphPreviewJson && mentionQuery === null) return;
+    const onPointerOutside = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      const activeKey = openMenu || (openPresetCat ? `preset-${openPresetCat}` : null);
+      if (activeKey && !target?.closest(`[data-console-pop="${activeKey}"]`)) {
+        setOpenMenu(null);
+        setOpenPresetCat(null);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (graphPreviewJson) setGraphPreviewJson(null);
+      else if (openMenu || openPresetCat || mentionQuery !== null) {
+        setOpenMenu(null);
+        setOpenPresetCat(null);
+        setMentionQuery(null);
+      }
+    };
+    window.addEventListener('mousedown', onPointerOutside, true);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onPointerOutside, true);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [openMenu, openPresetCat, graphPreviewJson, mentionQuery]);
+
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  const isVideo = node.kind === 'video';
+  const categories = isVideo ? VIDEO_PRESET_CATEGORIES : IMAGE_PRESET_CATEGORIES;
+  const modelList = isVideo ? VIDEO_MODEL_PRESETS : IMAGE_MODEL_PRESETS;
+  const activeModel = modelList.find((m) => m.id === node.modelPreset) || modelList[0];
+
+  const upstreamNodes = useMemo(() => {
+    const srcIds = edges.filter((e) => e.targetId === node.id).map((e) => e.sourceId);
+    return nodes.filter((n) => srcIds.includes(n.id));
+  }, [edges, nodes, node.id]);
+
+  const mentionCandidates = useMemo(() => {
+    const q = (mentionQuery || '').toLowerCase();
+    const list: Array<{ id: string; label: string; badge: string; kind: 'node' | 'character'; refNodeId?: string; promptHint?: string }> = [];
+    nodes
+      .filter((n) => n.id !== node.id && ['image', 'video', 'audio', 'text', 'director'].includes(n.kind))
+      .forEach((n) => {
+        list.push({ id: n.id, label: n.title, badge: n.kind.toUpperCase(), kind: 'node', refNodeId: n.id });
+      });
+    characters.forEach((c) => {
+      list.push({ id: c.id, label: c.name, badge: '角色库', kind: 'character', promptHint: c.prompt });
+    });
+    return q ? list.filter((it) => it.label.toLowerCase().includes(q)) : list;
+  }, [nodes, characters, node.id, mentionQuery]);
+
+  const localLoras = hardware?.localModels?.loras || [];
+
+  const handlePromptChange = (val: string) => {
+    updateNode(node.id, { prompt: val });
+    const match = /@([^\s@]*)$/.exec(val);
+    if (match) setMentionQuery(match[1]);
+    else setMentionQuery(null);
+  };
+
+  const insertMention = (item: (typeof mentionCandidates)[number]) => {
+    const cur = node.prompt || '';
+    const replaced = cur.replace(/@([^\s@]*)$/, `@${item.label} `);
+    updateNode(node.id, { prompt: replaced });
+    if (item.kind === 'node' && item.refNodeId) {
+      addEdge(item.refNodeId, node.id, 'ref_image', '引用');
+    }
+    setMentionQuery(null);
+    textareaRef.current?.focus();
+  };
+
+  const handlePresetPick = (catKey: keyof PresetSelection, label: string, token: string) => {
+    const nextPresets: PresetSelection = { ...(node.presets || {}) };
+    if (nextPresets[catKey] === label) {
+      delete nextPresets[catKey];
+    } else {
+      nextPresets[catKey] = label;
+    }
+    const basePrompt = node.prompt || '';
+    const nextPrompt =
+      nextPresets[catKey] && !basePrompt.includes(token)
+        ? basePrompt
+          ? `${basePrompt.trim()}，${token}`
+          : token
+        : basePrompt;
+    updateNode(node.id, { presets: nextPresets, prompt: nextPrompt });
+    setOpenPresetCat(null);
+  };
+
+  const handleUploadRef = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const res = await api.uploadFile(file);
+      const existing = node.pinnedRefUrls || [];
+      const role = node.videoMode === 'flf2v' && existing.length === 1 ? 'last' : node.videoMode === 'ref2va' ? 'ref' : 'first';
+      updateNode(node.id, {
+        pinnedRefUrls: [...existing, { label: file.name.slice(0, 14), url: res.asset.url, role }],
+      });
+      pushToast(`已附加参考素材「${file.name}」`, 'success');
+    } catch (err) {
+      pushToast((err as Error).message, 'error');
+    }
+    e.target.value = '';
+  };
+
+  const handlePolish = async () => {
+    setPolishing(true);
+    try {
+      const res = await api.enhancePrompt({
+        prompt: node.prompt || '',
+        kind: isVideo ? 'video' : 'image',
+        presets: node.presets as Record<string, string | undefined>,
+        duration: node.clipDuration || 5,
+      });
+      updateNode(node.id, { prompt: res.enhanced });
+      pushToast(`提示词润色完成 (${res.provider})`, 'success');
+    } catch (err) {
+      pushToast((err as Error).message, 'error');
+    } finally {
+      setPolishing(false);
+    }
+  };
+
+  const handleTranslate = async () => {
+    setTranslating(true);
+    try {
+      const res = await api.translatePrompt(node.prompt || '');
+      updateNode(node.id, { prompt: res.translated });
+      pushToast(`双语优化完成 (${res.direction})`, 'success');
+    } catch (err) {
+      pushToast((err as Error).message, 'error');
+    } finally {
+      setTranslating(false);
+    }
+  };
+
+  const collectGenPayload = () => {
+    // Gather upstream images / videos / text / director snapshots
+    const textParts: string[] = [];
+    let firstFrameUrl: string | undefined;
+    let lastFrameUrl: string | undefined;
+    const refImageUrls: string[] = [];
+    let refAudioUrl: string | undefined;
+    const skillRefs: Array<{
+      skillId?: string;
+      filename?: string;
+      name: string;
+      rawContent?: string;
+      strength?: number;
+      enabled?: boolean;
+      useLlmRewrite?: boolean;
+    }> = [];
+    const extraLoras: Array<{ name: string; strength: number; triggerWord?: string; enabled: boolean }> = [];
+
+    for (const up of upstreamNodes) {
+      if (up.kind === 'text' && up.text) textParts.push(up.text);
+      if (up.kind === 'lora' && up.loraData && up.loraData.enabled !== false && up.loraData.loraName) {
+        extraLoras.push({
+          name: up.loraData.loraName,
+          strength: up.loraData.strength ?? 0.85,
+          triggerWord: up.loraData.triggerWord || '',
+          enabled: true,
+        });
+      }
+      if (up.kind === 'skill' && up.skillData && up.skillData.enabled !== false) {
+        if (up.skillData.skillId || up.skillData.rawContent) {
+          skillRefs.push({
+            skillId: up.skillData.skillId,
+            filename: up.skillData.filename,
+            name: up.skillData.name || up.title,
+            rawContent: up.skillData.rawContent,
+            strength: up.skillData.strength ?? 1.0,
+            enabled: true,
+            useLlmRewrite: up.skillData.useLlmRewrite !== false,
+          });
+        }
+      }
+      if (up.kind === 'image' && up.mediaUrl) {
+        if (!firstFrameUrl) firstFrameUrl = up.mediaUrl;
+        else if (!lastFrameUrl) lastFrameUrl = up.mediaUrl;
+        refImageUrls.push(up.mediaUrl);
+      }
+      if (up.kind === 'director' && up.directorData?.snapshotUrl) {
+        if (!firstFrameUrl) firstFrameUrl = up.directorData.snapshotUrl;
+        refImageUrls.push(up.directorData.snapshotUrl);
+        textParts.push(`Camera motion: ${up.directorData.cameraMotion}, focal length ${up.directorData.fov}mm`);
+      }
+      if (up.kind === 'video' && up.lastFrameUrl) {
+        if (!firstFrameUrl) firstFrameUrl = up.lastFrameUrl;
+      }
+      if (up.kind === 'audio' && up.audioData?.url) {
+        refAudioUrl = up.audioData.url;
+      }
+    }
+
+    for (const pin of node.pinnedRefUrls || []) {
+      if (pin.role === 'first' && !firstFrameUrl) firstFrameUrl = pin.url;
+      else if (pin.role === 'last' && !lastFrameUrl) lastFrameUrl = pin.url;
+      refImageUrls.push(pin.url);
+    }
+
+    const combinedPrompt = [node.prompt || '', ...textParts].filter(Boolean).join('\n').trim()
+      || 'Cinematic live-action film shot, natural daylight, smooth camera movement, native 32kHz stereo ambience.';
+
+    // Source media for upscale modes (current node media, upstream media, or pinned uploaded file)
+    let sourceMediaUrl: string | undefined = node.mediaUrl || undefined;
+    if (!sourceMediaUrl) {
+      const upMatch = upstreamNodes.find((u) => (isVideo ? u.kind === 'video' : u.kind === 'image') && u.mediaUrl);
+      sourceMediaUrl = upMatch?.mediaUrl || firstFrameUrl || refImageUrls[0];
+    }
+
+    return {
+      nodeId: node.id,
+      kind: isVideo ? 'video' : 'image',
+      title: node.title,
+      prompt: combinedPrompt,
+      mode: isVideo ? node.videoMode || 't2v' : node.imageMode || 't2i',
+      modelPreset: node.modelPreset || (isVideo ? 'h3-cinema-pro' : 'h3-image-int8'),
+      aspect: node.aspect || '16:9',
+      resolution: node.resolutionTier || (isVideo ? '544P' : '1K'),
+      duration: node.clipDuration || 5,
+      nativeAudio: node.nativeAudio !== false,
+      steps: node.advanced?.steps || activeModel.steps,
+      cfg: node.advanced?.cfg ?? (activeModel.id.startsWith('moss') ? 3.0 : 1.0),
+      seed: node.advanced?.seedLocked ? node.advanced.seed : Math.floor(Math.random() * 99999999),
+      shiftVideo: node.advanced?.shiftVideo ?? 12.0,
+      shiftAudio: node.advanced?.shiftAudio ?? 3.0,
+      loraName: node.advanced?.loraName,
+      loraStrength: node.advanced?.loraStrength ?? 1.0,
+      latentUpscale: Boolean(node.advanced?.latentUpscale),
+      upscaleTarget: node.advanced?.upscaleTarget || '768P',
+      upscaleScale: node.advanced?.upscaleScale || 2,
+      creativity: node.advanced?.kandinskyCreativity ?? 4,
+      colorCorrection: node.advanced?.seedvrColorCorrection || 'none',
+      autoFreeVram: node.advanced?.autoFreeVram !== false,
+      sourceMediaUrl,
+      firstFrameUrl,
+      lastFrameUrl,
+      refImageUrls,
+      refAudioUrl,
+      depthMapUrl: node.depthMapUrl,
+      controlImageUrl: node.controlImageUrl,
+      skillRefs,
+      extraLoras,
+    };
+  };
+
+  const handleStopRender = async () => {
+    try {
+      await api.interruptComfy(node.id);
+      updateNode(node.id, { status: 'idle', progress: 0, statusMessage: '' });
+      pushToast(`已向 ComfyUI 发送停止指令，中断「${node.title}」渲染`, 'info');
+    } catch (err) {
+      updateNode(node.id, { status: 'idle', progress: 0, statusMessage: '' });
+      pushToast((err as Error).message, 'error');
+    }
+  };
+
+  const handleGenerate = async () => {
+    const basePayload = collectGenPayload();
+    const batchCount = Math.max(1, Math.min(4, Number(node.batchCount || 1)));
+    const baseSeed = Number(basePayload.seed) || Math.floor(Math.random() * 99999999);
+    const unitLabel = isVideo ? '个' : '张';
+
+    // Build target slots: slot 0 = current node; slots 1..N-1 = neatly gridded sibling cards on canvas
+    const targets: Array<{ nodeId: string; title: string; seed: number }> = [
+      { nodeId: node.id, title: batchCount > 1 ? `${node.title} · #1/${batchCount}` : node.title, seed: baseSeed },
+    ];
+
+    if (batchCount > 1) {
+      const incomingEdges = edges.filter((e) => e.targetId === node.id);
+      const occupied = nodes.map((n) => ({ x: n.x, y: n.y }));
+      const colGap = node.width + 36;
+      const rowGap = node.height + 56;
+      const offsets =
+        batchCount === 2
+          ? [{ dx: colGap, dy: 0 }]
+          : [
+              { dx: colGap, dy: 0 },
+              { dx: 0, dy: rowGap },
+              { dx: colGap, dy: rowGap },
+            ];
+
+      for (let i = 1; i < batchCount; i++) {
+        const off = offsets[i - 1] || { dx: colGap * i, dy: 0 };
+        let tx = node.x + off.dx;
+        const ty = node.y + off.dy;
+        for (let tries = 0; tries < 24; tries++) {
+          if (!occupied.some((o) => Math.abs(o.x - tx) < 40 && Math.abs(o.y - ty) < 40)) break;
+          tx += colGap;
+        }
+        occupied.push({ x: tx, y: ty });
+
+        const itemSeed = (baseSeed + i * 1009 + Math.floor(Math.random() * 97)) % 99999999;
+        const sibTitle = `${node.title} · #${i + 1}/${batchCount}`;
+        const created = addNode(node.kind, tx, ty, {
+          title: sibTitle,
+          width: node.width,
+          height: node.height,
+          prompt: node.prompt,
+          modelPreset: node.modelPreset,
+          videoMode: node.videoMode,
+          imageMode: node.imageMode,
+          aspect: node.aspect,
+          resolutionTier: node.resolutionTier,
+          clipDuration: node.clipDuration,
+          nativeAudio: node.nativeAudio,
+          batchCount: 1,
+          presets: node.presets ? { ...node.presets } : undefined,
+          pinnedRefUrls: node.pinnedRefUrls ? [...node.pinnedRefUrls] : undefined,
+          depthMapUrl: node.depthMapUrl,
+          controlImageUrl: node.controlImageUrl,
+          advanced: node.advanced ? { ...node.advanced, seed: itemSeed, seedLocked: false } : undefined,
+          status: 'queued',
+          progress: 5,
+          statusMessage: `排队抽卡 #${i + 1}/${batchCount}…`,
+        });
+        for (const edge of incomingEdges) {
+          addEdge(edge.sourceId, created.id, edge.role, edge.label);
+        }
+        targets.push({ nodeId: created.id, title: sibTitle, seed: itemSeed });
+      }
+      // Keep selection anchored on the primary card so console stays steady while all cards render in grid
+      selectNodes([node.id]);
+    }
+
+    try {
+      updateNode(node.id, {
+        status: 'queued',
+        progress: 5,
+        statusMessage: batchCount > 1 ? `排队抽卡 #1/${batchCount}…` : '正在加入本地渲染队列…',
+      });
+
+      for (let i = 0; i < targets.length; i++) {
+        const t = targets[i];
+        const isLast = i === targets.length - 1;
+        await api.generate({
+          ...basePayload,
+          nodeId: t.nodeId,
+          title: t.title,
+          seed: t.seed,
+          // Keep model warm in RTX 4080S VRAM across #1..#(N-1), then flush cleanly on final card #N!
+          autoFreeVram: isLast ? basePayload.autoFreeVram : false,
+        });
+      }
+
+      pushToast(
+        comfy.connected
+          ? batchCount > 1
+            ? `已提交 ${batchCount}${unitLabel}批量抽卡队列（自动铺开卡片，共用显存热缓存加速生成）`
+            : isVideo && basePayload.resolution === '768P' && (basePayload.duration || 5) >= 10
+              ? `已提交 768P × ${basePayload.duration}s 渲染；16GB 显存长镜头耗时较久，若想 3 倍提速可改用 480P/544P + SeedVR2 超分`
+              : `已提交至本地 ComfyUI (${comfy.baseUrl}) 队列`
+          : '任务已入队；检测到 ComfyUI 未启动，可点击右上角一键启动',
+        comfy.connected ? 'success' : 'info'
+      );
+    } catch (err) {
+      updateNode(node.id, { status: 'failed', statusMessage: (err as Error).message });
+      pushToast((err as Error).message, 'error');
+    }
+  };
+
+  const handlePreviewApiJson = async () => {
+    try {
+      const res = await api.previewGraph(collectGenPayload());
+      setGraphPreviewJson(JSON.stringify(res.prompt, null, 2));
+      setOpenMenu(null);
+    } catch (err) {
+      pushToast((err as Error).message, 'error');
+    }
+  };
+
+  const leftSafe = activeSidebarTab ? 392 : 74;
+  const maxConsoleW = Math.max(520, viewport.w - leftSafe - 24);
+  const consoleWidth = Math.min(expanded ? 800 : 768, maxConsoleW);
+  const autoLeft = Math.max(leftSafe, Math.min(screenX - consoleWidth / 2, viewport.w - consoleWidth - 20));
+  const autoTop = expanded
+    ? Math.max(60, viewport.h / 2 - 220)
+    : Math.max(60, Math.min(screenBottomY + 14, viewport.h - 280));
+
+  // Manual dragged position strictly takes higher priority than auto-follow, while remaining safely clamped inside viewport
+  const clampedLeft = manualPos
+    ? Math.max(16, Math.min(manualPos.left, viewport.w - consoleWidth - 16))
+    : autoLeft;
+  const clampedTop = manualPos
+    ? Math.max(56, Math.min(manualPos.top, viewport.h - 140))
+    : autoTop;
+
+  // Smart popover vertical direction: if user drags console near the top of the screen, flip popups downward so nothing clips off-screen
+  const topPopDir = clampedTop < 320 ? 'top-[calc(100%+8px)]' : 'bottom-[calc(100%+8px)]';
+  const bottomPopDir = clampedTop < 180 ? 'top-[calc(100%+8px)]' : 'bottom-[calc(100%+8px)]';
+
+  const resetToAutoFollow = () => {
+    setManualPos(null);
+    saveConsolePos(null);
+    pushToast('控制台已恢复自动跟随选中节点', 'info');
+  };
+
+  const handleStartDrag = (e: React.MouseEvent, forceHandle = false) => {
+    if (e.button !== 0) return;
+    if (!forceHandle) {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('button, input, textarea, select, a, [data-console-pop], [data-no-drag]')) {
+        return;
+      }
+    }
+    e.preventDefault();
+    e.stopPropagation();
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const originLeft = clampedLeft;
+    const originTop = clampedTop;
+    const panelHeight = Math.min(consoleRef.current?.offsetHeight || 260, viewport.h - 100);
+    let moved = false;
+    let latestPos: { left: number; top: number } | null = null;
+
+    const onMove = (ev: MouseEvent) => {
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+      if (!moved && Math.hypot(dx, dy) < 3) return;
+      if (!moved) {
+        moved = true;
+        setIsDragging(true);
+        setOpenMenu(null);
+        setOpenPresetCat(null);
+        setMentionQuery(null);
+      }
+      const nextLeft = Math.max(16, Math.min(originLeft + dx, window.innerWidth - consoleWidth - 16));
+      const nextTop = Math.max(56, Math.min(originTop + dy, window.innerHeight - Math.max(140, Math.min(panelHeight, 220))));
+      latestPos = { left: Math.round(nextLeft), top: Math.round(nextTop) };
+      setManualPos(latestPos);
+    };
+
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      if (moved) {
+        setIsDragging(false);
+        if (latestPos) saveConsolePos(latestPos);
+      }
+    };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  const videoModeLabels: Record<VideoGenMode, string> = {
+    t2v: '文生视频',
+    i2v: '图生视频',
+    flf2v: '首尾帧',
+    ref2va: '多图参考 Ref2VA',
+    controlnet_union: 'ControlNet 2.0 控骨',
+    upscale_relayvsr: 'RelayVSR 2× 极速超分',
+    upscale_seedvr2: 'SeedVR2 超分',
+    upscale_kandinsky: 'Kandinsky VSR',
+  };
+  const imageModeLabels: Record<ImageGenMode, string> = {
+    t2i: '文生图',
+    edit: '图生图 / 多图编辑',
+    upscale_seedvr2: 'SeedVR2 超分',
+    upscale_kandinsky: 'Kandinsky SR 2.0',
+  };
+
+  const activeMode = isVideo ? (node.videoMode || 't2v') : (node.imageMode || 't2i');
+  const isUpscaleMode = activeMode === 'upscale_relayvsr' || activeMode === 'upscale_seedvr2' || activeMode === 'upscale_kandinsky';
+  const isBusy = node.status === 'running' || node.status === 'queued';
+
+  const vramEstimate = estimateLocalVram(node);
+  const alignedFrames = alignFramesLocal(node.clipDuration || 5);
+
+  return (
+    <div
+      ref={consoleRef}
+      style={{ left: clampedLeft, top: clampedTop, width: consoleWidth }}
+      className={`fixed z-[39] flex flex-col gap-2 ${isDragging ? 'select-none' : 'transition-[left,top,width] duration-150'}`}
+      onMouseDown={(e) => e.stopPropagation()}
+      onDoubleClick={(e) => e.stopPropagation()}
+    >
+      <input ref={fileInputRef} type="file" accept="image/*,video/*,audio/*" className="hidden" onChange={handleUploadRef} />
+
+      {/* ===== LAYER 1: Top Visual Preset Capsule Bar (风格 / 配色 / 构图 / 节奏 / 相机 / H3特效) ===== */}
+      <div
+        onMouseDown={(e) => handleStartDrag(e, false)}
+        title="空白处按住可自由拖动控制台位置"
+        className={`relative flex items-center gap-1.5 px-1 ${isDragging ? 'cursor-grabbing' : 'cursor-grab'}`}
+      >
+        {categories.map((cat) => {
+          const picked = node.presets?.[cat.key];
+          const isOpen = openPresetCat === cat.key;
+          return (
+            <div key={cat.key} className="relative" data-console-pop={`preset-${cat.key}`}>
+              <button
+                type="button"
+                onClick={() => {
+                  setOpenMenu(null);
+                  setOpenPresetCat(isOpen ? null : cat.key);
+                }}
+                className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[12px] backdrop-blur-xl transition-all ${
+                  picked || isOpen
+                    ? 'border-sky-400/50 bg-[#232730]/95 text-white'
+                    : 'border-white/[0.08] bg-[#1E1E1F]/90 text-zinc-300 hover:border-white/[0.18] hover:text-white'
+                }`}
+              >
+                <span
+                  style={{ background: cat.swatch }}
+                  className="h-4 w-4 rounded-full border border-white/20 shrink-0 shadow-inner"
+                />
+                <span>{picked || cat.label}</span>
+              </button>
+
+              {isOpen && (
+                <div className={`absolute ${topPopDir} left-0 z-50 w-[268px] rounded-[16px] libtv-glass p-2.5`}>
+                  <div className="mb-2 flex items-center justify-between px-1 text-[11.5px] text-zinc-400">
+                    <span>选择{cat.label}预设</span>
+                    {picked && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = { ...(node.presets || {}) };
+                          delete next[cat.key];
+                          updateNode(node.id, { presets: next });
+                          setOpenPresetCat(null);
+                        }}
+                        className="text-sky-400 hover:underline"
+                      >
+                        清除
+                      </button>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {cat.options.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => handlePresetPick(cat.key, opt.label, opt.promptToken)}
+                        className={`flex items-center gap-2 rounded-xl border p-1.5 text-left text-[12px] transition-all ${
+                          picked === opt.label
+                            ? 'border-sky-400/70 bg-sky-500/15 text-white'
+                            : 'border-white/[0.06] bg-white/[0.03] text-zinc-300 hover:bg-white/[0.08]'
+                        }`}
+                      >
+                        <span
+                          style={{ background: opt.swatch }}
+                          className="h-7 w-7 rounded-lg border border-white/15 shrink-0"
+                        />
+                        <span className="truncate">{opt.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })}
+
+        {manualPos && (
+          <button
+            type="button"
+            data-no-drag
+            onClick={resetToAutoFollow}
+            title="当前已手动固定位置（优先级高于自动跟随），点击恢复自动跟随节点"
+            className="ml-auto flex items-center gap-1 rounded-full border border-sky-400/45 bg-sky-500/20 px-2.5 py-1 text-[11.5px] font-medium text-sky-200 backdrop-blur-xl transition-colors hover:bg-sky-500/30 hover:text-white"
+          >
+            <LocateFixed className="h-3.5 w-3.5" />
+            <span>恢复跟随</span>
+          </button>
+        )}
+      </div>
+
+      {/* ===== LAYER 2 + LAYER 3: Dual-Layer Dark Floating Panel ===== */}
+      <div
+        className={`rounded-[18px] libtv-glass overflow-visible transition-shadow ${
+          isDragging ? 'ring-1 ring-sky-400/60 shadow-[0_24px_64px_rgba(0,0,0,0.82)]' : ''
+        }`}
+      >
+        {/* Layer 2A: Mini Reference Toolbar (blank area & left grip handle support dragging) */}
+        <div
+          onMouseDown={(e) => handleStartDrag(e, false)}
+          className={`flex items-center justify-between border-b border-white/[0.06] px-2.5 py-2 text-[11.5px] text-zinc-400 ${
+            isDragging ? 'cursor-grabbing' : 'cursor-grab'
+          }`}
+        >
+          <div className="flex flex-wrap items-center gap-1">
+            <div
+              role="button"
+              tabIndex={0}
+              onMouseDown={(e) => handleStartDrag(e, true)}
+              onDoubleClick={resetToAutoFollow}
+              title={manualPos ? '按住拖动控制台位置（已手动固定，双击恢复自动跟随）' : '按住拖动控制台位置（手动位置优先于自动跟随）'}
+              className={`mr-0.5 flex h-6 w-5 items-center justify-center rounded-md transition-colors ${
+                manualPos
+                  ? 'bg-sky-500/20 text-sky-300 hover:bg-sky-500/30'
+                  : 'text-zinc-500 hover:bg-white/[0.08] hover:text-zinc-200'
+              } ${isDragging ? 'cursor-grabbing' : 'cursor-grab'}`}
+            >
+              <GripVertical className="h-3.5 w-3.5" />
+            </div>
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="flex items-center gap-1 rounded-lg px-2 py-1 text-zinc-300 transition-colors hover:bg-white/[0.08] hover:text-white"
+            >
+              <Plus className="h-3.5 w-3.5" /> 上传
+            </button>
+
+            <div className="relative" data-console-pop="canvasRef">
+              <button
+                type="button"
+                onClick={() => toggleMenu('canvasRef')}
+                className="flex items-center gap-1 rounded-lg px-2 py-1 transition-colors hover:bg-white/[0.08] hover:text-white"
+              >
+                <Layers className="h-3.5 w-3.5" /> 画布参考
+              </button>
+              {openMenu === 'canvasRef' && (
+                <div className={`absolute ${topPopDir} left-0 z-50 w-[230px] rounded-[14px] libtv-glass p-2`}>
+                  <div className="mb-1 px-1.5 text-[11px] text-zinc-500">引用画布节点并自动连线</div>
+                  {nodes.filter((n) => n.id !== node.id && ['image', 'video', 'audio', 'director', 'text'].includes(n.kind)).length === 0 ? (
+                    <div className="px-2 py-3 text-center text-[11.5px] text-zinc-500">画布暂无其他可引用节点</div>
+                  ) : (
+                    nodes
+                      .filter((n) => n.id !== node.id && ['image', 'video', 'audio', 'director', 'text'].includes(n.kind))
+                      .map((n) => (
+                        <button
+                          key={n.id}
+                          type="button"
+                          onClick={() => {
+                            addEdge(n.id, node.id, 'ref_image', '<Picture>');
+                            updateNode(node.id, { prompt: `${node.prompt || ''} @${n.title} `.trim() });
+                            setOpenMenu(null);
+                            pushToast(`已关联画布参考「${n.title}」`, 'success');
+                          }}
+                          className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-[12px] text-zinc-200 hover:bg-white/[0.08]"
+                        >
+                          <span className="truncate">{n.title}</span>
+                          <span className="text-[10px] text-sky-400">+ 引用</span>
+                        </button>
+                      ))
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="relative" data-console-pop="tags">
+              <button
+                type="button"
+                onClick={() => toggleMenu('tags')}
+                className="flex items-center gap-1 rounded-lg px-2 py-1 transition-colors hover:bg-white/[0.08] hover:text-white"
+              >
+                <Tag className="h-3.5 w-3.5" /> 标记
+              </button>
+              {openMenu === 'tags' && (
+                <div className={`absolute ${topPopDir} left-0 z-50 w-[220px] rounded-[14px] libtv-glass p-2.5`}>
+                  <div className="mb-1.5 text-[11px] text-zinc-400">添加镜头/构图标记</div>
+                  <div className="flex gap-1">
+                    <input
+                      value={tagDraft}
+                      onChange={(e) => setTagDraft(e.target.value)}
+                      placeholder="如：主体锁定 / 慢推"
+                      className="w-full rounded-lg bg-white/[0.06] px-2 py-1 text-[11.5px] text-white outline-none select-text"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!tagDraft.trim()) return;
+                        updateNode(node.id, { annotations: [...(node.annotations || []), tagDraft.trim()] });
+                        setTagDraft('');
+                      }}
+                      className="rounded-lg bg-sky-500/25 px-2 text-[11px] text-sky-300"
+                    >
+                      加
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => openAssetModal('characters', node.id)}
+              className="flex items-center gap-1 rounded-lg px-2 py-1 transition-colors hover:bg-white/[0.08] hover:text-white"
+            >
+              <Users className="h-3.5 w-3.5" /> 角色库
+            </button>
+
+            <div className="relative" data-console-pop="templates">
+              <button
+                type="button"
+                onClick={() => toggleMenu('templates')}
+                className="flex items-center gap-1 rounded-lg px-2 py-1 transition-colors hover:bg-white/[0.08] hover:text-white"
+              >
+                <BookOpen className="h-3.5 w-3.5" /> 预设提示词
+              </button>
+              {openMenu === 'templates' && (
+                <div className={`absolute ${topPopDir} left-0 z-50 w-[320px] rounded-[14px] libtv-glass p-2`}>
+                  <div className="mb-1 px-2 text-[11px] text-zinc-500">MiniMax H3 电影级提示词模板</div>
+                  {PROMPT_TEMPLATES.map((tpl) => (
+                    <button
+                      key={tpl.title}
+                      type="button"
+                      onClick={() => {
+                        updateNode(node.id, { prompt: tpl.prompt });
+                        setOpenMenu(null);
+                      }}
+                      className="mb-1 w-full rounded-xl p-2 text-left transition-colors hover:bg-white/[0.08]"
+                    >
+                      <div className="text-[12px] font-medium text-zinc-100">{tpl.title}</div>
+                      <div className="mt-0.5 line-clamp-2 text-[11px] text-zinc-500">{tpl.prompt}</div>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="relative" data-console-pop="more">
+              <button
+                type="button"
+                onClick={() => toggleMenu('more')}
+                className="flex items-center gap-1 rounded-lg px-2 py-1 transition-colors hover:bg-white/[0.08] hover:text-white"
+              >
+                <MoreHorizontal className="h-3.5 w-3.5" /> 更多
+              </button>
+              {openMenu === 'more' && (
+                <div className={`absolute ${topPopDir} left-0 z-50 w-[210px] rounded-[14px] libtv-glass p-1.5 text-[12px]`}>
+                  <button
+                    type="button"
+                    onClick={handlePreviewApiJson}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-zinc-200 hover:bg-white/[0.08]"
+                  >
+                    <Code2 className="h-3.5 w-3.5 text-sky-400" />
+                    <span>查看 ComfyUI API JSON</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      openAssetModal('history', node.id);
+                      setOpenMenu(null);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-zinc-200 hover:bg-white/[0.08]"
+                  >
+                    <Film className="h-3.5 w-3.5 text-zinc-400" />
+                    <span>从历史库填充预览</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Right: Clapperboard Director Preset + Fullscreen Expand */}
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              title="注入 MiniMax H3 官方三段式正向分镜语法"
+              onClick={() => {
+                const snippet = `integrated_multimodal_description:\n[Shot 1] 35mm live-action cinema shot, sharp focus on faces and natural lighting. Camera tracks smoothly laterally.\n[Shot 2] At 00:02.500, the camera cuts to a tight eye-level medium close-up capturing crisp expressions and motion.\noverall_soundscape: Natural spatial ambience, footsteps, and crisp tactile Foley.\nnon_diegetic_music: N/A`;
+                updateNode(node.id, { prompt: node.prompt ? `${node.prompt}\n\n${snippet}` : snippet });
+                pushToast('已注入 MiniMax H3 官方三段式正向语法', 'info');
+              }}
+              className="flex h-7 w-7 items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-white/[0.08] hover:text-zinc-100"
+            >
+              <Clapperboard className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              title={expanded ? '收起输入框' : '展开输入框'}
+              onClick={() => setExpanded((v) => !v)}
+              className="flex h-7 w-7 items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-white/[0.08] hover:text-zinc-100"
+            >
+              {expanded ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+            </button>
+          </div>
+        </div>
+
+        {/* Layer 2B: Linked References & Annotations Strip */}
+        {(upstreamNodes.length > 0 || (node.pinnedRefUrls?.length || 0) > 0 || (node.annotations?.length || 0) > 0) && (() => {
+          let picCounter = 0;
+          const imgCount = upstreamNodes.filter((u) => u.kind === 'image').length + (node.pinnedRefUrls?.length || 0);
+          return (
+            <div className="flex flex-wrap items-center gap-1.5 px-3.5 pt-2.5">
+              {upstreamNodes.map((up) => {
+                const picIdx = up.kind === 'image' ? ++picCounter : 0;
+                const picTag = picIdx > 0 ? `<Picture ${picIdx}>` : '';
+                return (
+                  <button
+                    key={up.id}
+                    type="button"
+                    title={picTag ? `点击将 ${picTag} 插入提示词（在多图参考 Ref2VA 中精准指定该角色）` : up.title}
+                    onClick={() => {
+                      if (!picTag) return;
+                      updateNode(node.id, { prompt: `${node.prompt || ''}${node.prompt ? ' ' : ''}${picTag} ` });
+                      pushToast(`已插入 ${picTag}（对应 ${up.title}）`, 'info');
+                    }}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-0.5 text-[11px] transition-colors ${
+                      up.kind === 'lora'
+                        ? up.loraData?.enabled === false
+                          ? 'border-white/10 bg-white/[0.04] text-zinc-500 line-through'
+                          : 'border-fuchsia-400/40 bg-fuchsia-500/15 text-fuchsia-200'
+                        : up.kind === 'skill'
+                          ? up.skillData?.enabled === false
+                            ? 'border-white/10 bg-white/[0.04] text-zinc-500 line-through'
+                            : 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
+                          : 'border-sky-400/25 bg-sky-500/10 text-sky-200 hover:bg-sky-500/20'
+                    }`}
+                  >
+                    {up.kind === 'lora' ? (
+                      <SlidersHorizontal className="h-3 w-3 text-fuchsia-300" />
+                    ) : up.kind === 'skill' ? (
+                      <Sparkles className="h-3 w-3 text-emerald-300" />
+                    ) : (
+                      <ImageIcon className="h-3 w-3" />
+                    )}
+                    <span>
+                      {up.kind === 'lora'
+                        ? `LoRA: ${(up.loraData?.loraName || '未选权重').replace(/\\/g, '/').split('/').pop()?.replace(/\.safetensors$/i, '')} (${(up.loraData?.strength ?? 0.85).toFixed(2)}x)`
+                        : up.kind === 'skill'
+                          ? `Skill 注入: ${up.skillData?.name || up.title}`
+                          : `${picTag ? `${picTag} ` : ''}${up.title}`}
+                    </span>
+                  </button>
+                );
+              })}
+              {isVideo && imgCount >= 2 && activeMode !== 'ref2va' && activeMode !== 'flf2v' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    updateNode(node.id, {
+                      videoMode: 'ref2va',
+                      modelPreset: node.modelPreset?.startsWith('h3-fl2va') || node.modelPreset === 'h3-singularity-pika' ? 'h3-cinema-pro' : node.modelPreset,
+                      resolutionTier: node.resolutionTier === '384P' || node.resolutionTier === '480P' ? '768P' : node.resolutionTier,
+                      clipDuration: (node.clipDuration || 5) >= 15 ? 5 : node.clipDuration,
+                      advanced: node.advanced ? { ...node.advanced, steps: 20, loraName: '' } : node.advanced,
+                    });
+                    pushToast('已切换为「多图参考 Ref2VA + 原生 768P 20步电影满血」', 'success');
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-amber-400/45 bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-200 hover:bg-amber-500/25"
+                >
+                  已连 {imgCount} 张图 · 建议一键切至 Ref2VA + 原生 768P
+                </button>
+              )}
+            {(node.pinnedRefUrls || []).map((pin, idx) => (
+              <span
+                key={`${pin.url}-${idx}`}
+                className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.06] px-2 py-0.5 text-[11px] text-zinc-200"
+              >
+                <span>{pin.role === 'first' ? '首帧' : pin.role === 'last' ? '尾帧' : '参考'}: {pin.label}</span>
+                <button
+                  type="button"
+                  onClick={() => updateNode(node.id, { pinnedRefUrls: (node.pinnedRefUrls || []).filter((_, i) => i !== idx) })}
+                  className="text-zinc-400 hover:text-white"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </span>
+            ))}
+            {(node.annotations || []).map((tag, idx) => (
+              <span
+                key={`${tag}-${idx}`}
+                className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10.5px] text-amber-200"
+              >
+                #{tag}
+                <button
+                  type="button"
+                  onClick={() => updateNode(node.id, { annotations: (node.annotations || []).filter((_, i) => i !== idx) })}
+                >
+                  <X className="h-2.5 w-2.5" />
+                </button>
+              </span>
+            ))}
+            </div>
+          );
+        })()}
+
+        {/* Inline Quality Guard Banner: prevents accidental 480P (0.4MP) or 15s (362f) face-melt runs! */}
+        {isVideo && !isUpscaleMode && (node.resolutionTier === '384P' || node.resolutionTier === '480P' || (node.clipDuration || 5) >= 10) && (
+          <div className="mx-3.5 mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-400/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
+            <span>
+              ⚠ 当前为 <strong>{node.resolutionTier || '544P'} · {node.clipDuration || 5}s</strong>
+              {node.resolutionTier === '384P' || node.resolutionTier === '480P' ? '（仅 0.4MP 草稿画布，人脸像素极少易糊崩）' : ''}
+              {(node.clipDuration || 5) >= 10 ? '（超过 8s 误差累积、人脸最先失真，建议单段 5s–8s）' : ''}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                updateNode(node.id, {
+                  modelPreset: 'h3-cinema-pro',
+                  resolutionTier: '768P',
+                  clipDuration: 5,
+                  advanced: node.advanced ? { ...node.advanced, steps: 20, loraName: '' } : node.advanced,
+                });
+                pushToast('已切换至原生 768P (1344×768) · 5s · 20步电影满血档', 'success');
+              }}
+              className="shrink-0 rounded-lg border border-amber-300/45 bg-amber-400/20 px-2 py-0.5 text-[11px] font-medium text-amber-100 hover:bg-amber-400/30"
+            >
+              一键切至 768P · 5s 高清档
+            </button>
+          </div>
+        )}
+
+        {/* Layer 2C: Prompt Textarea + @ Mention Autocomplete (positioned cleanly BELOW prompt, never hiding top pills) */}
+        <div className="relative px-3.5 py-2.5">
+          <textarea
+            ref={textareaRef}
+            rows={expanded ? 7 : 3}
+            value={node.prompt || ''}
+            onChange={(e) => handlePromptChange(e.target.value)}
+            onFocus={() => {
+              setOpenMenu(null);
+              setOpenPresetCat(null);
+            }}
+            onBlur={() => setTimeout(() => setMentionQuery(null), 160)}
+            placeholder="描述你想要生成的画面，@ 引用素材（支持输入 @ 自动关联画布节点或角色库）"
+            className="w-full resize-none bg-transparent text-[13px] leading-relaxed text-zinc-100 placeholder-zinc-500 outline-none select-text"
+          />
+
+          {mentionQuery !== null && (
+            <div className="absolute left-3.5 top-[calc(100%+58px)] z-50 max-h-[190px] w-[276px] overflow-y-auto rounded-[14px] libtv-glass p-1.5 shadow-2xl">
+              <div className="px-2 py-1 text-[10.5px] text-zinc-400">引用画布节点或角色库资产</div>
+              {mentionCandidates.length === 0 ? (
+                <div className="px-2 py-2.5 text-center text-[11.5px] text-zinc-500">无匹配素材</div>
+              ) : (
+                mentionCandidates.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onMouseDown={(e) => { e.preventDefault(); insertMention(item); }}
+                    className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-[12px] text-zinc-200 hover:bg-white/[0.08]"
+                  >
+                    <span className="truncate">@{item.label}</span>
+                    <span className="ml-2 shrink-0 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-300">
+                      {item.badge}
+                    </span>
+                  </button>
+                ))
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* ===== LAYER 3: Single-Row Compact Params & Generate Trigger Bar ===== */}
+        <div className="flex flex-nowrap items-center justify-between gap-2 border-t border-white/[0.06] bg-black/20 px-3 py-2 rounded-b-[18px]">
+          {/* Left: Model Dropdown + Mode Dropdown + Aggregated Param Capsule */}
+          <div className="flex items-center gap-1.5 shrink-0">
+            {/* Model selector */}
+            <div className="relative" data-console-pop="model">
+              <button
+                type="button"
+                onClick={() => toggleMenu('model')}
+                className="flex h-8 items-center gap-1.5 whitespace-nowrap rounded-xl border border-white/[0.08] bg-white/[0.04] px-2.5 text-[12px] text-zinc-100 hover:bg-white/[0.09]"
+              >
+                <span className="h-2 w-2 rounded-full bg-sky-400 shrink-0" />
+                <span className="max-w-[186px] truncate">{activeModel.label}</span>
+                <ChevronDown className="h-3.5 w-3.5 text-zinc-400 shrink-0" />
+              </button>
+              {openMenu === 'model' && (
+                <div className={`absolute ${bottomPopDir} left-0 z-50 w-[300px] rounded-[14px] libtv-glass p-1.5`}>
+                  <div className="px-2 py-1 text-[11px] text-zinc-500">
+                    {isVideo ? '选择本地已就绪 MiniMax H3 视频权重' : '选择本地已就绪 MOSS / H3 Image 生图权重'}
+                  </div>
+                  {modelList.map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => {
+                        const isHqPreset = isVideo && (m.id === 'h3-cinema-pro' || m.id === 'h3-fl2va-quality20');
+                        const shouldBumpRes = isHqPreset && (!node.resolutionTier || node.resolutionTier === '384P' || node.resolutionTier === '480P');
+                        const shouldTrimDur = isHqPreset && (node.clipDuration || 5) >= 15;
+                        updateNode(node.id, {
+                          modelPreset: m.id,
+                          videoMode: isVideo && m.id.includes('ref2va') ? 'ref2va' : node.videoMode,
+                          ...(shouldBumpRes ? { resolutionTier: '768P' as const } : {}),
+                          ...(shouldTrimDur ? { clipDuration: 5 } : {}),
+                          advanced: {
+                            ...(node.advanced!),
+                            steps: m.steps,
+                            cfg: m.id.startsWith('moss') ? 3.0 : 1.0,
+                            ...(isHqPreset ? { loraName: '' } : {}),
+                          },
+                        });
+                        if (shouldBumpRes || shouldTrimDur) {
+                          pushToast('已自动将草稿参数升至 原生 768P · 5s（防止 480P/15s 导致糊脸）', 'info');
+                        }
+                        setOpenMenu(null);
+                      }}
+                      className={`mb-0.5 flex w-full flex-col rounded-xl px-2.5 py-2 text-left transition-colors ${
+                        activeModel.id === m.id ? 'bg-sky-500/18 text-white' : 'text-zinc-200 hover:bg-white/[0.07]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between text-[12px] font-medium">
+                        <span>{m.label}</span>
+                        <span className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-sky-300">{m.tag}</span>
+                      </div>
+                      <div className="mt-0.5 text-[10.5px] text-zinc-400">{m.desc}</div>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Mode selector */}
+            <div className="relative" data-console-pop="mode">
+              <button
+                type="button"
+                onClick={() => toggleMenu('mode')}
+                className="flex h-8 items-center gap-1 rounded-xl border border-white/[0.08] bg-white/[0.04] px-2.5 text-[12px] text-zinc-200 hover:bg-white/[0.09]"
+              >
+                <span>{isVideo ? videoModeLabels[node.videoMode || 't2v'] : imageModeLabels[node.imageMode || 't2i']}</span>
+                <ChevronDown className="h-3.5 w-3.5 text-zinc-400" />
+              </button>
+              {openMenu === 'mode' && (
+                <div className={`absolute ${bottomPopDir} left-0 z-50 w-[180px] rounded-[14px] libtv-glass p-1.5 text-[12px]`}>
+                  {isVideo
+                    ? (Object.entries(videoModeLabels) as Array<[VideoGenMode, string]>).map(([k, lbl]) => (
+                        <button
+                          key={k}
+                          type="button"
+                          onClick={() => {
+                            updateNode(node.id, {
+                              videoMode: k,
+                              modelPreset:
+                                k === 'ref2va' &&
+                                !['h3-cinema-pro', 'h3-fl2va-quality20', 'h3-singularity', 'h3-singularity-pika', 'h3-ref2va-turbo4', 'h3-hybrid'].includes(node.modelPreset || '')
+                                  ? 'h3-cinema-pro'
+                                  : node.modelPreset,
+                            });
+                            setOpenMenu(null);
+                          }}
+                          className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left ${
+                            (node.videoMode || 't2v') === k ? 'bg-sky-500/20 text-white' : 'text-zinc-300 hover:bg-white/[0.07]'
+                          }`}
+                        >
+                          <span>{lbl}</span>
+                          {k === 'ref2va' && <span className="text-[10px] text-sky-300">多图</span>}
+                        </button>
+                      ))
+                    : (Object.entries(imageModeLabels) as Array<[ImageGenMode, string]>).map(([k, lbl]) => (
+                        <button
+                          key={k}
+                          type="button"
+                          onClick={() => {
+                            updateNode(node.id, { imageMode: k });
+                            setOpenMenu(null);
+                          }}
+                          className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left ${
+                            (node.imageMode || 't2i') === k ? 'bg-sky-500/20 text-white' : 'text-zinc-300 hover:bg-white/[0.07]'
+                          }`}
+                        >
+                          <span>{lbl}</span>
+                        </button>
+                      ))}
+                </div>
+              )}
+            </div>
+
+            {/* Aggregated Parameter Capsule */}
+            <div className="relative" data-console-pop="params">
+              <button
+                type="button"
+                onClick={() => toggleMenu('params')}
+                className="flex h-8 items-center gap-1.5 whitespace-nowrap rounded-xl border border-white/[0.08] bg-white/[0.04] px-2.5 text-[11.5px] text-zinc-200 hover:bg-white/[0.09]"
+              >
+                <span>{node.aspect || '16:9'}</span>
+                <span className="text-zinc-600">·</span>
+                <span>{node.resolutionTier || (isVideo ? '544P' : '1K')}</span>
+                {isVideo && (
+                  <>
+                    <span className="text-zinc-600">·</span>
+                    <span>{node.clipDuration || 5}s</span>
+                  </>
+                )}
+                <span className="text-zinc-600">·</span>
+                <span>{node.batchCount || 1}{isVideo ? '个' : '张'}</span>
+                {isVideo && (
+                  <span className="ml-0.5 inline-flex items-center gap-0.5 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-300">
+                    {node.nativeAudio !== false ? (
+                      <Volume2 className="h-3 w-3" />
+                    ) : (
+                      <VolumeX className="h-3 w-3 text-zinc-500" />
+                    )}
+                  </span>
+                )}
+              </button>
+
+              {openMenu === 'params' && (
+                <div className={`absolute ${bottomPopDir} left-0 z-50 w-[300px] rounded-[16px] libtv-glass p-3.5 text-[12px] space-y-3`}>
+                  <div>
+                    <div className="mb-1.5 text-[11px] text-zinc-400">画幅比例</div>
+                    <div className="grid grid-cols-5 gap-1">
+                      {(['Auto', '16:9', '9:16', '1:1', '21:9'] as const).map((ar) => (
+                        <button
+                          key={ar}
+                          type="button"
+                          onClick={() => updateNode(node.id, { aspect: ar })}
+                          className={`rounded-lg py-1 text-[11px] ${
+                            (node.aspect || '16:9') === ar ? 'bg-sky-500/25 text-sky-200 border border-sky-400/50' : 'bg-white/[0.05] text-zinc-300'
+                          }`}
+                        >
+                          {ar}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="mb-1.5 flex items-center justify-between text-[11px] text-zinc-400">
+                      <span>分辨率档位 (RTX 4080S 16G)</span>
+                      <span className="text-sky-400">~{vramEstimate} GB</span>
+                    </div>
+                    <div className="grid grid-cols-4 gap-1">
+                      {(isVideo ? (['384P', '480P', '544P', '768P'] as const) : (['1K', '2K'] as const)).map((tier) => (
+                        <button
+                          key={tier}
+                          type="button"
+                          onClick={() => updateNode(node.id, { resolutionTier: tier })}
+                          className={`rounded-lg py-1 text-[11px] ${
+                            (node.resolutionTier || (isVideo ? '544P' : '1K')) === tier
+                              ? 'bg-sky-500/25 text-sky-200 border border-sky-400/50'
+                              : 'bg-white/[0.05] text-zinc-300'
+                          }`}
+                        >
+                          {tier}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {isVideo && (
+                    <div>
+                      <div className="mb-1.5 flex items-center justify-between text-[11px] text-zinc-400">
+                        <span>单镜头时长 (对齐 17k+5 帧)</span>
+                        <span className="text-zinc-300">{alignedFrames} 帧 / 24fps</span>
+                      </div>
+                      <div className="grid grid-cols-5 gap-1">
+                        {[2, 5, 8, 10, 15].map((sec) => (
+                          <button
+                            key={sec}
+                            type="button"
+                            onClick={() => updateNode(node.id, { clipDuration: sec })}
+                            className={`rounded-lg py-1 text-[11px] ${
+                              (node.clipDuration || 5) === sec ? 'bg-sky-500/25 text-sky-200 border border-sky-400/50' : 'bg-white/[0.05] text-zinc-300'
+                            }`}
+                          >
+                            {sec}s
+                          </button>
+                        ))}
+                      </div>
+                      {node.resolutionTier === '768P' && (node.clipDuration || 5) >= 10 && (
+                        <div className="mt-2 rounded-xl border border-amber-400/30 bg-amber-500/10 px-2.5 py-2 text-[10.5px] leading-relaxed text-amber-200">
+                          <div>16GB 显存直出 768P × {node.clipDuration}s 耗时极长且长镜头容易误差累积糊脸。推荐单段 768P × 5s–8s，长片用尾帧接续！</div>
+                          <button
+                            type="button"
+                            onClick={() => updateNode(node.id, { resolutionTier: '768P', clipDuration: 5, modelPreset: 'h3-cinema-pro' })}
+                            className="mt-1.5 rounded-lg border border-amber-400/40 bg-amber-400/15 px-2 py-0.5 text-[10.5px] font-medium text-amber-100 hover:bg-amber-400/25"
+                          >
+                            一键切至 原生 768P · 5s
+                          </button>
+                        </div>
+                      )}
+                      {node.resolutionTier !== '768P' && (node.clipDuration || 5) >= 10 && (
+                        <div className="mt-2 rounded-xl border border-sky-400/25 bg-sky-500/10 px-2.5 py-1.5 text-[10.5px] leading-relaxed text-sky-200">
+                          提示：高动态动作/打斗镜头选 5s–8s 动作爆发力和清晰度最佳；长片建议多段 5s 尾帧接续。
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="flex items-center justify-between border-t border-white/[0.07] pt-2.5">
+                    <span className="text-zinc-300">生成数量</span>
+                    <div className="flex gap-1">
+                      {[1, 2, 4].map((cnt) => (
+                        <button
+                          key={cnt}
+                          type="button"
+                          onClick={() => updateNode(node.id, { batchCount: cnt })}
+                          className={`h-6 w-8 rounded-md text-[11px] ${
+                            (node.batchCount || 1) === cnt ? 'bg-white/20 text-white' : 'bg-white/[0.05] text-zinc-400'
+                          }`}
+                        >
+                          {cnt}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {isVideo && (
+                    <div className="flex items-center justify-between">
+                      <span className="text-zinc-300">原生 32kHz 立体声音频</span>
+                      <button
+                        type="button"
+                        onClick={() => updateNode(node.id, { nativeAudio: node.nativeAudio === false })}
+                        className={`rounded-full px-2.5 py-0.5 text-[11px] ${
+                          node.nativeAudio !== false ? 'bg-sky-500/25 text-sky-300' : 'bg-white/10 text-zinc-500'
+                        }`}
+                      >
+                        {node.nativeAudio !== false ? '已开启' : '静音'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Right: Magic Polish + Translate + Advanced Settings + Generate Button */}
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={handlePolish}
+              disabled={polishing}
+              title="提示词魔法润色（注入 MiniMax H3 镜头+32kHz声场结构）"
+              className="flex h-8 w-8 items-center justify-center rounded-xl border border-white/[0.07] bg-white/[0.04] text-zinc-300 transition-colors hover:bg-white/[0.1] hover:text-sky-300"
+            >
+              {polishing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleTranslate}
+              disabled={translating}
+              title="中英双语提示词优化"
+              className="flex h-8 w-8 items-center justify-center rounded-xl border border-white/[0.07] bg-white/[0.04] text-zinc-300 transition-colors hover:bg-white/[0.1] hover:text-white"
+            >
+              {translating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Languages className="h-3.5 w-3.5" />}
+            </button>
+
+            {/* Advanced Settings */}
+            <div className="relative" data-console-pop="advanced">
+              <button
+                type="button"
+                onClick={() => toggleMenu('advanced')}
+                title="高级参数（步数 / Seed / LoRA权重 / 3D超分 / 防OOM显存清理）"
+                className={`flex h-8 w-8 items-center justify-center rounded-xl border transition-colors ${
+                  openMenu === 'advanced'
+                    ? 'border-sky-400/50 bg-sky-500/20 text-sky-300'
+                    : 'border-white/[0.07] bg-white/[0.04] text-zinc-300 hover:bg-white/[0.1] hover:text-white'
+                }`}
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+              </button>
+
+              {openMenu === 'advanced' && (
+                <div className={`absolute ${bottomPopDir} right-0 z-50 w-[310px] rounded-[16px] libtv-glass p-3.5 text-[12px] space-y-3`}>
+                  <div className="flex items-center justify-between text-[11.5px] font-medium text-zinc-200">
+                    <span>高级采样与显存策略</span>
+                    <span className="text-[10.5px] text-sky-400">RTX 4080S 16G</span>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="block">
+                      <span className="text-[10.5px] text-zinc-400">采样步数 (Steps)</span>
+                      <input
+                        type="number"
+                        min={2}
+                        max={40}
+                        value={node.advanced?.steps ?? 8}
+                        onChange={(e) => updateNode(node.id, { advanced: { ...(node.advanced!), steps: Number(e.target.value) } })}
+                        className="mt-1 w-full rounded-lg bg-white/[0.06] px-2 py-1 text-zinc-100 outline-none select-text"
+                      />
+                    </label>
+                    <label className="block">
+                      <span className="text-[10.5px] text-zinc-400">随机种子 (Seed)</span>
+                      <div className="mt-1 flex items-center gap-1">
+                        <input
+                          type="number"
+                          value={node.advanced?.seed ?? 42}
+                          onChange={(e) => updateNode(node.id, { advanced: { ...(node.advanced!), seed: Number(e.target.value) } })}
+                          className="w-full rounded-lg bg-white/[0.06] px-2 py-1 text-zinc-100 outline-none select-text"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => updateNode(node.id, { advanced: { ...(node.advanced!), seedLocked: !node.advanced?.seedLocked } })}
+                          className="rounded-lg bg-white/[0.06] p-1.5 text-zinc-300"
+                        >
+                          {node.advanced?.seedLocked ? <Lock className="h-3 w-3 text-sky-400" /> : <Unlock className="h-3 w-3" />}
+                        </button>
+                      </div>
+                    </label>
+                  </div>
+
+                  {!isVideo && (
+                    <>
+                      {activeModel.id.startsWith('moss') && (
+                        <>
+                          <label className="block">
+                            <span className="text-[10.5px] text-zinc-400">MOSS 风格 / 控制 LoRA（本机已探测）</span>
+                            <select
+                              value={node.advanced?.loraName || ''}
+                              onChange={(e) => updateNode(node.id, { advanced: { ...(node.advanced!), loraName: e.target.value } })}
+                              className="mt-1 w-full rounded-lg bg-[#252528] px-2 py-1.5 text-[11px] text-zinc-100 outline-none"
+                            >
+                              <option value="">不使用 LoRA（原生 SFT）</option>
+                              <option value="MOSS-IMAGE\KOOK-MOSS-SFT-观澜.safetensors">KOOK-MOSS-SFT-观澜 (0.14G)</option>
+                              <option value="moss_image_color_depth_control.safetensors">MOSS Color/Depth Control (0.29G)</option>
+                            </select>
+                          </label>
+                          <div className="flex items-center justify-between">
+                            <span className="text-[11px] text-zinc-400">CFG 引导强度: {(node.advanced?.cfg ?? 3.0).toFixed(1)}</span>
+                            <input
+                              type="range"
+                              min={1.0}
+                              max={7.0}
+                              step={0.5}
+                              value={node.advanced?.cfg ?? 3.0}
+                              onChange={(e) => updateNode(node.id, { advanced: { ...(node.advanced!), cfg: Number(e.target.value) } })}
+                              className="w-36 accent-sky-400"
+                            />
+                          </div>
+                        </>
+                      )}
+                      <div className="rounded-xl bg-white/[0.04] px-2.5 py-2 text-[11px] text-zinc-400">
+                        {activeModel.id === 'h3-image-int8'
+                          ? 'MiniMax H3 Image 同时支持文生图 (T2I) 与多图参考图生图 (<Picture 1..N>)'
+                          : 'MOSS Image 支持超快中文文生图 (T2I) 与潜空间图生图重绘 (I2I)'}
+                      </div>
+                    </>
+                  )}
+
+                  {isVideo && (
+                    <>
+                      <label className="block">
+                        <span className="text-[10.5px] text-zinc-400">本地 LoRA 加速/风格权重</span>
+                        <select
+                          value={node.advanced?.loraName || ''}
+                          onChange={(e) => updateNode(node.id, { advanced: { ...(node.advanced!), loraName: e.target.value } })}
+                          className="mt-1 w-full rounded-lg bg-[#252528] px-2 py-1.5 text-[11px] text-zinc-100 outline-none"
+                        >
+                          <option value="MiniMax-H3\minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors">
+                            FL2V Turbo 8步加速 (推荐)
+                          </option>
+                          <option value="MiniMax-H3\minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors">
+                            FL2V Turbo 4步极速
+                          </option>
+                          <option value="MiniMax-H3\minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors">
+                            Ref2V Turbo 4步多图加速
+                          </option>
+                          {localLoras.slice(0, 8).map((l) => (
+                            <option key={l.name} value={l.name}>
+                              {l.basename} ({l.sizeGB}G)
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] text-zinc-400">LoRA 强度: {node.advanced?.loraStrength ?? 1.0}</span>
+                        <input
+                          type="range"
+                          min={0}
+                          max={1.5}
+                          step={0.05}
+                          value={node.advanced?.loraStrength ?? 1.0}
+                          onChange={(e) => updateNode(node.id, { advanced: { ...(node.advanced!), loraStrength: Number(e.target.value) } })}
+                          className="w-36 accent-sky-400"
+                        />
+                      </div>
+
+                      <div className="flex items-center justify-between border-t border-white/[0.06] pt-2">
+                        <span className="text-[11.5px] text-zinc-300">本地 3D Latent 超分 (→768P)</span>
+                        <button
+                          type="button"
+                          onClick={() => updateNode(node.id, { advanced: { ...(node.advanced!), latentUpscale: !node.advanced?.latentUpscale } })}
+                          className={`rounded-full px-2.5 py-0.5 text-[11px] ${
+                            node.advanced?.latentUpscale ? 'bg-sky-500/25 text-sky-300' : 'bg-white/10 text-zinc-500'
+                          }`}
+                        >
+                          {node.advanced?.latentUpscale ? '开启' : '关闭'}
+                        </button>
+                      </div>
+
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11.5px] text-zinc-300">镜头间自动清理显存 (防OOM)</span>
+                        <button
+                          type="button"
+                          onClick={() => updateNode(node.id, { advanced: { ...(node.advanced!), autoFreeVram: node.advanced?.autoFreeVram === false } })}
+                          className={`rounded-full px-2.5 py-0.5 text-[11px] ${
+                            node.advanced?.autoFreeVram !== false ? 'bg-emerald-500/20 text-emerald-300' : 'bg-white/10 text-zinc-500'
+                          }`}
+                        >
+                          {node.advanced?.autoFreeVram !== false ? '已启用' : '关闭'}
+                        </button>
+                      </div>
+                    </>
+                  )}
+                  {isUpscaleMode && (
+                    <div className="space-y-2.5 border-t border-white/[0.07] pt-2.5">
+                      <div className="flex items-center justify-between text-[11.5px] font-medium text-sky-300">
+                        <span>{activeMode === 'upscale_seedvr2' ? 'SeedVR2 3B INT8 放大参数' : 'Kandinsky SR 2.0 放大参数'}</span>
+                        <span>{node.advanced?.upscaleScale || 2}x</span>
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] text-zinc-400">放大倍率</span>
+                        <div className="flex gap-1.5">
+                          {([2, 4] as const).map((sc) => (
+                            <button
+                              key={sc}
+                              type="button"
+                              onClick={() => updateNode(node.id, { advanced: { ...(node.advanced!), upscaleScale: sc } })}
+                              className={`rounded-lg px-3 py-1 text-[11px] ${
+                                (node.advanced?.upscaleScale || 2) === sc ? 'bg-sky-500/25 text-sky-200 border border-sky-400/50' : 'bg-white/[0.06] text-zinc-300'
+                              }`}
+                            >
+                              {sc}x 超清
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      {activeMode === 'upscale_kandinsky' && !isVideo && (
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] text-zinc-400">细节创造力 (0-8): {node.advanced?.kandinskyCreativity ?? 4}</span>
+                          <input
+                            type="range"
+                            min={0}
+                            max={8}
+                            step={1}
+                            value={node.advanced?.kandinskyCreativity ?? 4}
+                            onChange={(e) => updateNode(node.id, { advanced: { ...(node.advanced!), kandinskyCreativity: Number(e.target.value) } })}
+                            className="w-32 accent-sky-400"
+                          />
+                        </div>
+                      )}
+                      {activeMode === 'upscale_seedvr2' && (
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] text-zinc-400">色彩校正</span>
+                          <select
+                            value={node.advanced?.seedvrColorCorrection || 'none'}
+                            onChange={(e) => updateNode(node.id, { advanced: { ...(node.advanced!), seedvrColorCorrection: e.target.value as 'none' | 'lab' | 'adain' | 'wavelet' } })}
+                            className="rounded-lg bg-[#252528] px-2 py-1 text-[11px] text-zinc-100 outline-none"
+                          >
+                            <option value="none">原色保持 (none)</option>
+                            <option value="lab">CIELAB 色彩对齐 (lab)</option>
+                            <option value="adain">AdaIN 色彩对齐</option>
+                            <option value="wavelet">Wavelet 小波校色</option>
+                          </select>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Primary Generate / Live Clickable STOP Render Button */}
+            {isBusy ? (
+              <button
+                type="button"
+                onClick={handleStopRender}
+                title="点击立即停止当前 ComfyUI 渲染并清空队列"
+                className="group flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-rose-400/50 bg-rose-500/20 pl-3 pr-2 text-[12px] font-semibold text-rose-100 shadow-md transition-all hover:border-rose-400 hover:bg-rose-500 hover:text-white"
+              >
+                <span className="flex items-center gap-1 text-[10.5px] font-medium text-rose-200 group-hover:text-white whitespace-nowrap tabular-nums">
+                  <Loader2 className="h-3 w-3 animate-spin shrink-0" />
+                  {node.progress || 0}%
+                </span>
+                <span className="whitespace-nowrap">停止渲染</span>
+                <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-rose-500 text-white group-hover:bg-white group-hover:text-rose-600">
+                  <Square className="h-2.5 w-2.5 fill-current" />
+                </span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleGenerate}
+                className="flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full bg-zinc-100 pl-3 pr-2 text-[12px] font-semibold text-zinc-950 shadow-md transition-all hover:bg-white"
+              >
+                <span className="flex items-center gap-1 text-[10.5px] font-medium text-zinc-600 whitespace-nowrap">
+                  <Cpu className="h-3 w-3 shrink-0" />~{vramEstimate}G
+                </span>
+                <span className="whitespace-nowrap">
+                  {isUpscaleMode ? '开始超分' : (node.batchCount || 1) > 1 ? `生成×${node.batchCount}` : '生成'}
+                </span>
+                <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-zinc-950 text-white">
+                  <ArrowUp className="h-3 w-3 stroke-[2.4]" />
+                </span>
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Optional API JSON Inspection Modal */}
+      {graphPreviewJson && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-6 backdrop-blur-sm">
+          <div className="flex max-h-[80vh] w-full max-w-[680px] flex-col rounded-2xl libtv-glass">
+            <div className="flex items-center justify-between border-b border-white/[0.08] px-4 py-3">
+              <span className="text-[13px] font-medium text-zinc-100">实时编译的 ComfyUI API Prompt JSON</span>
+              <button type="button" onClick={() => setGraphPreviewJson(null)} className="text-zinc-400 hover:text-white">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <pre className="overflow-auto p-4 text-[11px] leading-relaxed text-sky-200 select-text">{graphPreviewJson}</pre>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
