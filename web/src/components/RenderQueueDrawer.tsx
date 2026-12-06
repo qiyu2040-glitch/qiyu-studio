@@ -32,6 +32,8 @@ export const RenderQueueDrawer: React.FC = () => {
   const queueJobs = useStudioStore((s) => s.queueJobs);
   const refreshQueue = useStudioStore((s) => s.refreshQueue);
   const nodes = useStudioStore((s) => s.nodes);
+  const hardware = useStudioStore((s) => s.hardware);
+  const comfy = useStudioStore((s) => s.comfy);
   const focusNode = useStudioStore((s) => s.focusNode);
   const pushToast = useStudioStore((s) => s.pushToast);
   const drawerRef = useRef<HTMLDivElement>(null);
@@ -143,7 +145,11 @@ export const RenderQueueDrawer: React.FC = () => {
                 </span>
               )}
             </div>
-            <div className="text-[11px] text-zinc-400">单卡 4080S 严格串行调度 · 支持长视频自动接续</div>
+            <div className="text-[11px] text-zinc-400">
+              {comfy.mode === 'cloud'
+                ? `云端 ${comfy.remoteGpu ? comfy.remoteGpu.name.replace(/^NVIDIA\s+(GeForce\s+)?/i, '') : comfy.activeProfileName || '算力'} 串行调度 · 支持长视频自动接续`
+                : `${hardware?.gpu?.name && !/unknown/i.test(hardware.gpu.name) ? hardware.gpu.name.replace(/^NVIDIA\s+(GeForce\s+)?/i, '') : '本机单卡'} 严格串行调度 · 支持长视频自动接续`}
+            </div>
           </div>
         </div>
         <div className="flex items-center gap-1">

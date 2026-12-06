@@ -36,7 +36,7 @@ import {
   IMAGE_MODEL_PRESETS,
   PROMPT_TEMPLATES,
 } from '../data/presets';
-import { useStudioStore } from '../store/studioStore';
+import { useStudioStore, setNodesSubmitting } from '../store/studioStore';
 import { api } from '../services/api';
 
 interface Props {
@@ -46,9 +46,10 @@ interface Props {
 }
 
 function alignFramesLocal(sec: number) {
-  let n = Math.max(5, Math.round(sec * 24));
-  while (n % 17 !== 5) n += 1;
-  return n;
+  const clamped = Math.max(1, Math.min(15, Number(sec || 5)));
+  const raw = Math.round(clamped * 24);
+  const k = Math.max(1, Math.round((raw - 5) / 17));
+  return k * 17 + 5;
 }
 
 function estimateLocalVram(node: CanvasNode) {
@@ -111,6 +112,8 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
   const openAssetModal = useStudioStore((s) => s.openAssetModal);
   const pushToast = useStudioStore((s) => s.pushToast);
   const activeSidebarTab = useStudioStore((s) => s.activeSidebarTab);
+  const setSidebarTab = useStudioStore((s) => s.setSidebarTab);
+  const customWorkflows = useStudioStore((s) => s.customWorkflows);
 
   const [openPresetCat, setOpenPresetCat] = useState<string | null>(null);
   const [openMenu, setOpenMenu] = useState<null | 'model' | 'mode' | 'params' | 'advanced' | 'templates' | 'canvasRef' | 'tags' | 'more'>(null);
@@ -170,7 +173,25 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
 
   const isVideo = node.kind === 'video';
   const categories = isVideo ? VIDEO_PRESET_CATEGORIES : IMAGE_PRESET_CATEGORIES;
-  const modelList = isVideo ? VIDEO_MODEL_PRESETS : IMAGE_MODEL_PRESETS;
+  const builtinModelList = isVideo ? VIDEO_MODEL_PRESETS : IMAGE_MODEL_PRESETS;
+  const customModelList = useMemo(
+    () =>
+      customWorkflows
+        .filter((w) => w.kind === (isVideo ? 'video' : 'image'))
+        .map((w) => ({
+          id: w.presetId,
+          label: w.label,
+          tag: w.tag || '自定义',
+          steps: w.defaultSteps || 20,
+          desc: w.desc || `自定义 ComfyUI 工作流（${w.nodeCount} 节点）`,
+          isCustom: true,
+        })),
+    [customWorkflows, isVideo]
+  );
+  const modelList = useMemo(
+    () => [...builtinModelList.map((m) => ({ ...m, isCustom: false })), ...customModelList],
+    [builtinModelList, customModelList]
+  );
   const activeModel = modelList.find((m) => m.id === node.modelPreset) || modelList[0];
 
   const upstreamNodes = useMemo(() => {
@@ -468,25 +489,41 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
       selectNodes([node.id]);
     }
 
+    const targetIds = targets.map((t) => t.nodeId);
+    setNodesSubmitting(targetIds, true);
     try {
       updateNode(node.id, {
         status: 'queued',
         progress: 5,
         statusMessage: batchCount > 1 ? `排队抽卡 #1/${batchCount}…` : '正在加入本地渲染队列…',
+        activeJobId: null,
       });
 
-      for (let i = 0; i < targets.length; i++) {
-        const t = targets[i];
-        const isLast = i === targets.length - 1;
-        await api.generate({
-          ...basePayload,
-          nodeId: t.nodeId,
-          title: t.title,
-          seed: t.seed,
-          // Keep model warm in RTX 4080S VRAM across #1..#(N-1), then flush cleanly on final card #N!
-          autoFreeVram: isLast ? basePayload.autoFreeVram : false,
-        });
+      const items = targets.map((t, i) => ({
+        ...basePayload,
+        nodeId: t.nodeId,
+        title: t.title,
+        seed: t.seed,
+        // Keep model warm in RTX 4080S VRAM across #1..#(N-1), then flush cleanly on final card #N!
+        autoFreeVram: i === targets.length - 1 ? basePayload.autoFreeVram : false,
+      }));
+
+      if (items.length > 1) {
+        const res = await api.generateBatch(items);
+        for (const j of res.jobs || []) {
+          if (j?.nodeId && j?.id) {
+            updateNode(j.nodeId, { activeJobId: j.id });
+          }
+        }
+      } else {
+        const res = await api.generate(items[0]);
+        if (res.job?.id) {
+          updateNode(node.id, { activeJobId: res.job.id });
+        }
       }
+
+      setNodesSubmitting(targetIds, false);
+      useStudioStore.getState().refreshQueue();
 
       pushToast(
         comfy.connected
@@ -499,8 +536,12 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
         comfy.connected ? 'success' : 'info'
       );
     } catch (err) {
-      updateNode(node.id, { status: 'failed', statusMessage: (err as Error).message });
-      pushToast((err as Error).message, 'error');
+      setNodesSubmitting(targetIds, false);
+      const errMsg = (err as Error).message;
+      for (const tid of targetIds) {
+        updateNode(tid, { status: 'failed', progress: 0, statusMessage: errMsg, activeJobId: null });
+      }
+      pushToast(errMsg, 'error');
     }
   };
 
@@ -1096,46 +1137,98 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
                 <ChevronDown className="h-3.5 w-3.5 text-zinc-400 shrink-0" />
               </button>
               {openMenu === 'model' && (
-                <div className={`absolute ${bottomPopDir} left-0 z-50 w-[300px] rounded-[14px] libtv-glass p-1.5`}>
-                  <div className="px-2 py-1 text-[11px] text-zinc-500">
-                    {isVideo ? '选择本地已就绪 MiniMax H3 视频权重' : '选择本地已就绪 MOSS / H3 Image 生图权重'}
+                <div className={`absolute ${bottomPopDir} left-0 z-50 flex max-h-[430px] w-[316px] flex-col rounded-[14px] libtv-glass p-1.5`}>
+                  <div className="flex-1 overflow-y-auto pr-0.5">
+                    <div className="px-2 py-1 text-[11px] text-zinc-500">
+                      {isVideo ? '选择本地已就绪 MiniMax H3 视频权重' : '选择本地已就绪 MOSS / H3 Image 生图权重'}
+                    </div>
+                    {builtinModelList.map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => {
+                          const isHqPreset = isVideo && (m.id === 'h3-cinema-pro' || m.id === 'h3-fl2va-quality20');
+                          const shouldBumpRes = isHqPreset && (!node.resolutionTier || node.resolutionTier === '384P' || node.resolutionTier === '480P');
+                          const shouldTrimDur = isHqPreset && (node.clipDuration || 5) >= 15;
+                          updateNode(node.id, {
+                            modelPreset: m.id,
+                            videoMode: isVideo && m.id.includes('ref2va') ? 'ref2va' : node.videoMode,
+                            ...(shouldBumpRes ? { resolutionTier: '768P' as const } : {}),
+                            ...(shouldTrimDur ? { clipDuration: 5 } : {}),
+                            advanced: {
+                              ...(node.advanced!),
+                              steps: m.steps,
+                              cfg: m.id.startsWith('moss') ? 3.0 : 1.0,
+                              ...(isHqPreset ? { loraName: '' } : {}),
+                            },
+                          });
+                          if (shouldBumpRes || shouldTrimDur) {
+                            pushToast('已自动将草稿参数升至 原生 768P · 5s（防止 480P/15s 导致糊脸）', 'info');
+                          }
+                          setOpenMenu(null);
+                        }}
+                        className={`mb-0.5 flex w-full flex-col rounded-xl px-2.5 py-2 text-left transition-colors ${
+                          activeModel.id === m.id ? 'bg-sky-500/18 text-white' : 'text-zinc-200 hover:bg-white/[0.07]'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between text-[12px] font-medium">
+                          <span>{m.label}</span>
+                          <span className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-sky-300">{m.tag}</span>
+                        </div>
+                        <div className="mt-0.5 text-[10.5px] text-zinc-400">{m.desc}</div>
+                      </button>
+                    ))}
+
+                    {customModelList.length > 0 && (
+                      <>
+                        <div className="mt-1.5 border-t border-white/[0.08] px-2 pb-1 pt-2 text-[11px] font-medium text-emerald-300/90">
+                          我的自定义工作流 ({customModelList.length})
+                        </div>
+                        {customModelList.map((m) => (
+                          <button
+                            key={m.id}
+                            type="button"
+                            onClick={() => {
+                              updateNode(node.id, {
+                                modelPreset: m.id,
+                                advanced: {
+                                  ...(node.advanced!),
+                                  steps: m.steps,
+                                },
+                              });
+                              setOpenMenu(null);
+                            }}
+                            className={`mb-0.5 flex w-full flex-col rounded-xl px-2.5 py-2 text-left transition-colors ${
+                              activeModel.id === m.id ? 'bg-emerald-500/20 text-white' : 'text-zinc-200 hover:bg-white/[0.07]'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2 text-[12px] font-medium">
+                              <span className="truncate">{m.label}</span>
+                              <span className="shrink-0 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] text-emerald-300">
+                                {m.tag}
+                              </span>
+                            </div>
+                            <div className="mt-0.5 text-[10.5px] text-zinc-400">{m.desc}</div>
+                          </button>
+                        ))}
+                      </>
+                    )}
                   </div>
-                  {modelList.map((m) => (
+
+                  {/* Footer shortcut to open left sidebar Workflows workspace */}
+                  <div className="mt-1 border-t border-white/[0.08] pt-1.5">
                     <button
-                      key={m.id}
                       type="button"
                       onClick={() => {
-                        const isHqPreset = isVideo && (m.id === 'h3-cinema-pro' || m.id === 'h3-fl2va-quality20');
-                        const shouldBumpRes = isHqPreset && (!node.resolutionTier || node.resolutionTier === '384P' || node.resolutionTier === '480P');
-                        const shouldTrimDur = isHqPreset && (node.clipDuration || 5) >= 15;
-                        updateNode(node.id, {
-                          modelPreset: m.id,
-                          videoMode: isVideo && m.id.includes('ref2va') ? 'ref2va' : node.videoMode,
-                          ...(shouldBumpRes ? { resolutionTier: '768P' as const } : {}),
-                          ...(shouldTrimDur ? { clipDuration: 5 } : {}),
-                          advanced: {
-                            ...(node.advanced!),
-                            steps: m.steps,
-                            cfg: m.id.startsWith('moss') ? 3.0 : 1.0,
-                            ...(isHqPreset ? { loraName: '' } : {}),
-                          },
-                        });
-                        if (shouldBumpRes || shouldTrimDur) {
-                          pushToast('已自动将草稿参数升至 原生 768P · 5s（防止 480P/15s 导致糊脸）', 'info');
-                        }
                         setOpenMenu(null);
+                        if (activeSidebarTab !== 'workflows') setSidebarTab('workflows');
                       }}
-                      className={`mb-0.5 flex w-full flex-col rounded-xl px-2.5 py-2 text-left transition-colors ${
-                        activeModel.id === m.id ? 'bg-sky-500/18 text-white' : 'text-zinc-200 hover:bg-white/[0.07]'
-                      }`}
+                      className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-sky-400/35 bg-sky-500/10 px-2.5 py-1.5 text-[11.5px] font-medium text-sky-200 transition-colors hover:bg-sky-500/20"
                     >
-                      <div className="flex items-center justify-between text-[12px] font-medium">
-                        <span>{m.label}</span>
-                        <span className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-sky-300">{m.tag}</span>
-                      </div>
-                      <div className="mt-0.5 text-[10.5px] text-zinc-400">{m.desc}</div>
+                      <Plus className="h-3.5 w-3.5" />
+                      <span>导入 / 管理自定义工作流</span>
                     </button>
-                  ))}
+                  </div>
                 </div>
               )}
             </div>
@@ -1162,6 +1255,7 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
                               videoMode: k,
                               modelPreset:
                                 k === 'ref2va' &&
+                                !(node.modelPreset || '').startsWith('custom:') &&
                                 !['h3-cinema-pro', 'h3-fl2va-quality20', 'h3-singularity', 'h3-singularity-pika', 'h3-ref2va-turbo4', 'h3-hybrid'].includes(node.modelPreset || '')
                                   ? 'h3-cinema-pro'
                                   : node.modelPreset,
@@ -1246,7 +1340,15 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
 
                   <div>
                     <div className="mb-1.5 flex items-center justify-between text-[11px] text-zinc-400">
-                      <span>分辨率档位 (RTX 4080S 16G)</span>
+                      <span>
+                        分辨率档位 (
+                        {comfy.mode === 'cloud' && comfy.remoteGpu
+                          ? `${comfy.remoteGpu.name.replace(/^NVIDIA\s+(GeForce\s+)?/i, '')} ${Math.round(comfy.remoteGpu.vramTotalMB / 1024)}G`
+                          : hardware?.gpu?.name && !/unknown/i.test(hardware.gpu.name)
+                            ? `${hardware.gpu.name.replace(/^NVIDIA\s+(GeForce\s+)?/i, '')} ${Math.round(hardware.gpu.vramTotalMB / 1024)}G`
+                            : '当前显卡'}
+                        )
+                      </span>
                       <span className="text-sky-400">~{vramEstimate} GB</span>
                     </div>
                     <div className="grid grid-cols-4 gap-1">
@@ -1270,17 +1372,65 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
                   {isVideo && (
                     <div>
                       <div className="mb-1.5 flex items-center justify-between text-[11px] text-zinc-400">
-                        <span>单镜头时长 (对齐 17k+5 帧)</span>
-                        <span className="text-zinc-300">{alignedFrames} 帧 / 24fps</span>
+                        <span>单镜头时长 (1–15s 自由调节)</span>
+                        <span className="text-zinc-300 tabular-nums">{alignedFrames} 帧 / 24fps</span>
                       </div>
-                      <div className="grid grid-cols-5 gap-1">
-                        {[2, 5, 8, 10, 15].map((sec) => (
+
+                      {/* 1–15s Interactive Slider + Stepper & Direct Numeric Input */}
+                      <div className="mb-2 flex items-center gap-2">
+                        <input
+                          type="range"
+                          min={1}
+                          max={15}
+                          step={1}
+                          value={Math.max(1, Math.min(15, Math.round(node.clipDuration || 5)))}
+                          onChange={(e) => updateNode(node.id, { clipDuration: Math.max(1, Math.min(15, Number(e.target.value))) })}
+                          className="h-1.5 flex-1 cursor-pointer accent-sky-400"
+                        />
+                        <div className="flex shrink-0 items-center rounded-lg border border-white/[0.1] bg-black/40">
+                          <button
+                            type="button"
+                            onClick={() => updateNode(node.id, { clipDuration: Math.max(1, Math.round((node.clipDuration || 5) - 1)) })}
+                            className="px-1.5 py-0.5 text-[12px] text-zinc-300 hover:text-white"
+                          >
+                            −
+                          </button>
+                          <input
+                            type="number"
+                            min={1}
+                            max={15}
+                            step={1}
+                            value={Math.max(1, Math.min(15, Math.round(node.clipDuration || 5)))}
+                            onChange={(e) => {
+                              const v = Math.round(Number(e.target.value));
+                              if (Number.isFinite(v)) {
+                                updateNode(node.id, { clipDuration: Math.max(1, Math.min(15, v)) });
+                              }
+                            }}
+                            className="w-8 bg-transparent py-0.5 text-center font-mono text-[11.5px] text-sky-200 outline-none select-text [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+                          />
+                          <span className="pr-1 text-[10.5px] text-zinc-400">s</span>
+                          <button
+                            type="button"
+                            onClick={() => updateNode(node.id, { clipDuration: Math.min(15, Math.round((node.clipDuration || 5) + 1)) })}
+                            className="px-1.5 py-0.5 text-[12px] text-zinc-300 hover:text-white"
+                          >
+                            +
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Quick-Jump Common Presets */}
+                      <div className="grid grid-cols-6 gap-1">
+                        {[1, 3, 5, 8, 10, 15].map((sec) => (
                           <button
                             key={sec}
                             type="button"
                             onClick={() => updateNode(node.id, { clipDuration: sec })}
-                            className={`rounded-lg py-1 text-[11px] ${
-                              (node.clipDuration || 5) === sec ? 'bg-sky-500/25 text-sky-200 border border-sky-400/50' : 'bg-white/[0.05] text-zinc-300'
+                            className={`rounded-lg py-1 text-[10.5px] transition-colors ${
+                              Math.round(node.clipDuration || 5) === sec
+                                ? 'bg-sky-500/25 text-sky-200 border border-sky-400/50'
+                                : 'bg-white/[0.05] text-zinc-400 hover:bg-white/[0.09] hover:text-zinc-200'
                             }`}
                           >
                             {sec}s
@@ -1385,7 +1535,13 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
                 <div className={`absolute ${bottomPopDir} right-0 z-50 w-[310px] rounded-[16px] libtv-glass p-3.5 text-[12px] space-y-3`}>
                   <div className="flex items-center justify-between text-[11.5px] font-medium text-zinc-200">
                     <span>高级采样与显存策略</span>
-                    <span className="text-[10.5px] text-sky-400">RTX 4080S 16G</span>
+                    <span className="text-[10.5px] text-sky-400">
+                      {comfy.mode === 'cloud' && comfy.remoteGpu
+                        ? `${comfy.remoteGpu.name.replace(/^NVIDIA\s+(GeForce\s+)?/i, '')} ${Math.round(comfy.remoteGpu.vramTotalMB / 1024)}G`
+                        : hardware?.gpu?.name && !/unknown/i.test(hardware.gpu.name)
+                          ? `${hardware.gpu.name.replace(/^NVIDIA\s+(GeForce\s+)?/i, '')} ${Math.round(hardware.gpu.vramTotalMB / 1024)}G`
+                          : '当前显卡'}
+                    </span>
                   </div>
 
                   <div className="grid grid-cols-2 gap-2">

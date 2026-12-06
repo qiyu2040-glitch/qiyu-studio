@@ -79,12 +79,18 @@ export async function getHardwareTelemetry() {
   const totalRamGB = Number((os.totalmem() / 1024 ** 3).toFixed(1));
   const freeRamGB = Number((os.freemem() / 1024 ** 3).toFixed(1));
 
+  const shortGpu = gpu.name && !/unknown/i.test(gpu.name)
+    ? gpu.name.replace(/^NVIDIA\s+(GeForce\s+)?/i, '').trim()
+    : '本地 GPU';
+  const vramGB = Math.round(gpu.vramTotalMB / 1024);
   const tier =
     gpu.vramTotalMB >= 24000
-      ? '24GB+ High-VRAM'
+      ? `${shortGpu} · ${vramGB}GB 高显存满血适配`
       : gpu.vramTotalMB >= 15000
-        ? 'RTX 4080 SUPER · 16GB VRAM 黄金适配'
-        : 'Low-VRAM Offload';
+        ? `${shortGpu} · ${vramGB}GB VRAM 黄金适配`
+        : gpu.vramTotalMB > 0
+          ? `${shortGpu} · ${vramGB}GB Low-VRAM Offload`
+          : 'CPU / Low-VRAM Offload';
 
   return {
     gpu,

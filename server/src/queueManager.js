@@ -7,10 +7,11 @@ import { callConfiguredLLM } from './scriptEngine.js';
 import { localVlm } from './localVlmService.js';
 
 export class QueueManager {
-  constructor({ comfyBridge, assetStore, skillManager, broadcast }) {
+  constructor({ comfyBridge, assetStore, skillManager, customWorkflowStore, broadcast }) {
     this.comfyBridge = comfyBridge;
     this.assetStore = assetStore;
     this.skillManager = skillManager;
+    this.customWorkflowStore = customWorkflowStore;
     this.broadcast = broadcast;
     this.persistPath = path.join(assetStore.dataDir, 'queue_state.json');
     this.jobs = [];
@@ -27,7 +28,7 @@ export class QueueManager {
         target.progress = Math.max(target.progress || 12, Math.min(98, patch.progress));
       }
       if (patch.message) target.message = patch.message;
-      this.broadcast({ type: 'queue_update', jobs: this.list(), activeJob: target });
+      this.broadcastQueue('queue_update', { activeJob: target });
     };
   }
 
@@ -55,11 +56,64 @@ export class QueueManager {
     }
   }
 
+  serializeJob(j) {
+    if (!j) return null;
+    const res = j.result
+      ? {
+          url: j.result.url || null,
+          lastFrameUrl: j.result.lastFrameUrl || null,
+          sourceMediaUrl: j.result.sourceMediaUrl || null,
+          mediaMeta: j.result.mediaMeta
+            ? {
+                width: j.result.mediaMeta.width,
+                height: j.result.mediaMeta.height,
+                duration: j.result.mediaMeta.duration,
+              }
+            : null,
+          meta: j.result.meta
+            ? {
+                width: j.result.meta.width,
+                height: j.result.meta.height,
+                durationSec: j.result.meta.durationSec,
+                engine: j.result.meta.engine,
+              }
+            : null,
+        }
+      : null;
+    return {
+      id: j.id,
+      chainId: j.chainId,
+      chainIndex: j.chainIndex,
+      chainTotal: j.chainTotal,
+      nodeId: j.nodeId,
+      kind: j.kind,
+      title: j.title,
+      status: j.status,
+      progress: j.progress,
+      message: j.message,
+      createdAt: j.createdAt,
+      promptId: j.promptId,
+      error: j.error || null,
+      result: res,
+    };
+  }
+
+  broadcastQueue(type, extra = {}) {
+    const payload = { type, jobs: this.list(), ...extra };
+    if (extra.activeJob) payload.activeJob = this.serializeJob(extra.activeJob);
+    if (extra.job) payload.job = this.serializeJob(extra.job);
+    this.broadcast(payload);
+  }
+
   saveState() {
     try {
       const snapshot = {
         savedAt: new Date().toISOString(),
-        jobs: this.jobs.slice(-40),
+        jobs: this.jobs.slice(-40).map((j) =>
+          j.status === 'queued' || j.status === 'running' || j.status === 'paused_recovery'
+            ? j
+            : this.serializeJob(j)
+        ),
         chainOutputs: Object.fromEntries(this.chainOutputs.entries()),
       };
       const tmp = `${this.persistPath}.tmp`;
@@ -70,18 +124,31 @@ export class QueueManager {
     }
   }
 
+  getRenderTargetLabel() {
+    const rawName = this.comfyBridge?.remoteGpu?.name || '';
+    const shortGpu = rawName && !/unknown|remote gpu/i.test(rawName)
+      ? rawName.replace(/^NVIDIA\s+(GeForce\s+)?/i, '').trim()
+      : '';
+    if (this.comfyBridge?.mode === 'cloud') {
+      const profileName = this.comfyBridge.getActiveProfile?.()?.name || '云端算力';
+      return shortGpu ? `云端 ${shortGpu}` : `云端 (${profileName})`;
+    }
+    return shortGpu ? `本地 ${shortGpu}` : '本地 GPU';
+  }
+
   resumeRecovered() {
     let count = 0;
+    const targetLabel = this.getRenderTargetLabel();
     for (const j of this.jobs) {
       if (j.status === 'paused_recovery') {
         j.status = 'queued';
         j.progress = 0;
-        j.message = '已恢复排队，等待本地 RTX 4080S 渲染…';
+        j.message = `已恢复排队，等待${targetLabel}渲染…`;
         count += 1;
       }
     }
     this.saveState();
-    this.broadcast({ type: 'queue_update', jobs: this.list(), activeJob: this.activeJob });
+    this.broadcastQueue('queue_update', { activeJob: this.activeJob });
     if (count > 0) this.pump();
     return { resumed: count, jobs: this.list() };
   }
@@ -90,12 +157,12 @@ export class QueueManager {
     const before = this.jobs.length;
     this.jobs = this.jobs.filter((j) => j.status === 'running' || j.status === 'queued' || j.status === 'paused_recovery');
     this.saveState();
-    this.broadcast({ type: 'queue_update', jobs: this.list(), activeJob: this.activeJob });
+    this.broadcastQueue('queue_update', { activeJob: this.activeJob });
     return { removed: before - this.jobs.length, jobs: this.list() };
   }
 
   list() {
-    return this.jobs.slice(-40);
+    return this.jobs.slice(-40).map((j) => this.serializeJob(j));
   }
 
   enqueue(jobSpec) {
@@ -106,7 +173,7 @@ export class QueueManager {
       title: jobSpec.title || '未命名任务',
       status: 'queued',
       progress: 0,
-      message: '排队等待本地 RTX 4080S 渲染…',
+      message: `排队等待${this.getRenderTargetLabel()}渲染…`,
       createdAt: new Date().toISOString(),
       promptId: null,
       spec: jobSpec,
@@ -115,9 +182,9 @@ export class QueueManager {
     };
     this.jobs.push(job);
     this.saveState();
-    this.broadcast({ type: 'queue_update', jobs: this.list(), activeJob: job });
+    this.broadcastQueue('queue_update', { activeJob: job });
     this.pump();
-    return job;
+    return this.serializeJob(job);
   }
 
   enqueueChain(steps = []) {
@@ -145,9 +212,9 @@ export class QueueManager {
       created.push(job);
     });
     this.saveState();
-    this.broadcast({ type: 'queue_update', jobs: this.list(), activeJob: this.activeJob || created[0] });
+    this.broadcastQueue('queue_update', { activeJob: this.activeJob || created[0] });
     this.pump();
-    return { chainId, jobs: created };
+    return { chainId, jobs: created.map((j) => this.serializeJob(j)) };
   }
 
   async cancel({ jobId, nodeId, cancelAll } = {}) {
@@ -161,13 +228,13 @@ export class QueueManager {
         j.status = 'cancelled';
         j.progress = 0;
         j.message = '已取消排队';
-        this.broadcast({ type: 'job_cancelled', job: j, jobs: this.list() });
+        this.broadcastQueue('job_cancelled', { job: j });
       } else if (j.status === 'running') {
         j.status = 'cancelled';
         j.progress = 0;
         j.message = '已手动停止渲染';
         interruptedRunning = true;
-        this.broadcast({ type: 'job_cancelled', job: j, jobs: this.list() });
+        this.broadcastQueue('job_cancelled', { job: j });
       }
     }
     this.saveState();
@@ -187,7 +254,7 @@ export class QueueManager {
     next.status = 'running';
     next.progress = 5;
     next.message = '校验本地 ComfyUI 与模型状态…';
-    this.broadcast({ type: 'queue_update', jobs: this.list(), activeJob: next });
+    this.broadcastQueue('queue_update', { activeJob: next });
 
     try {
       // Unload local Qwen2.5-VL from VRAM before ComfyUI renders so MiniMax H3 gets full 16GB!
@@ -236,7 +303,7 @@ export class QueueManager {
           if (p) {
             next.progress = 9;
             next.message = '正在上传源素材至本地 ComfyUI 超分引擎…';
-            this.broadcast({ type: 'queue_update', jobs: this.list(), activeJob: next });
+            this.broadcastQueue('queue_update', { activeJob: next });
             sourceComfyName = await this.comfyBridge.uploadFileToComfy(p);
           }
         }
@@ -275,7 +342,7 @@ export class QueueManager {
       if (this.skillManager && Array.isArray(spec.skillRefs) && spec.skillRefs.length > 0) {
         next.progress = 10;
         next.message = `正在注入 ${spec.skillRefs.length} 个 Skill 技能规则…`;
-        this.broadcast({ type: 'queue_update', jobs: this.list(), activeJob: next });
+        this.broadcastQueue('queue_update', { activeJob: next });
         const compiledSkills = await this.skillManager.compileForGeneration({
           basePrompt: spec.prompt || '',
           negativePrompt: spec.negativePrompt || '',
@@ -314,8 +381,20 @@ export class QueueManager {
 
       if (next.status === 'cancelled') return;
 
-      const compiled =
-        next.kind === 'image'
+      const isCustomWorkflow =
+        this.customWorkflowStore &&
+        typeof effectiveSpec.modelPreset === 'string' &&
+        effectiveSpec.modelPreset.startsWith('custom:');
+
+      const compiled = isCustomWorkflow
+        ? this.customWorkflowStore.buildPrompt(effectiveSpec.modelPreset, {
+            ...effectiveSpec,
+            firstFrameComfyName,
+            lastFrameComfyName,
+            refImageComfyNames,
+            refAudioComfyName,
+          })
+        : next.kind === 'image'
           ? buildImageApiPrompt({ ...effectiveSpec, refImageComfyNames, sourceComfyName, depthMapComfyName }, this.comfyBridge.availableModels)
           : buildVideoApiPrompt(
               { ...effectiveSpec, firstFrameComfyName, lastFrameComfyName, refImageComfyNames, refAudioComfyName, sourceComfyName, controlImageComfyName: controlImageComfyName || depthMapComfyName },
@@ -335,7 +414,7 @@ export class QueueManager {
         : '';
       next.progress = 12;
       next.message = `已提交至 ComfyUI (${compiled.meta.engine || 'MiniMax-H3'}${loraSuffix}${skillSuffix} · ${compiled.meta.width}×${compiled.meta.height}, ${compiled.meta.steps}步)…`;
-      this.broadcast({ type: 'queue_update', jobs: this.list(), activeJob: next });
+      this.broadcastQueue('queue_update', { activeJob: next });
 
       const dynamicTimeoutMs =
         next.kind === 'video' && (Number(effectiveSpec.duration || 5) >= 10 || effectiveSpec.resolution === '768P')
@@ -360,6 +439,8 @@ export class QueueManager {
         } catch {
           // non-fatal
         }
+      } else if (primary.mediaType === 'image' && primary.width > 0 && primary.height > 0) {
+        mediaMeta = { width: primary.width, height: primary.height };
       }
 
       const resLabel = mediaMeta?.width
@@ -398,17 +479,17 @@ export class QueueManager {
         this.chainOutputs.set(next.nodeId, { url: primary.url, lastFrameUrl, kind: next.kind });
       }
       this.saveState();
-      this.broadcast({ type: 'job_completed', job: next, jobs: this.list() });
+      this.broadcastQueue('job_completed', { job: next });
     } catch (err) {
       if (next.status === 'cancelled') {
         this.saveState();
-        this.broadcast({ type: 'job_cancelled', job: next, jobs: this.list() });
+        this.broadcastQueue('job_cancelled', { job: next });
       } else {
         next.status = 'failed';
         next.error = err.message || String(err);
         next.message = next.error;
         this.saveState();
-        this.broadcast({ type: 'job_failed', job: next, jobs: this.list() });
+        this.broadcastQueue('job_failed', { job: next });
       }
     } finally {
       this.running = false;

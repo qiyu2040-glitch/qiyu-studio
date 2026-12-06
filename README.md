@@ -17,18 +17,24 @@
   - **Skill 技能节点**：支持 `.md / .txt / .json` 技能文件热加载，内置 MiniMax H3 官方三段式正向提示词编排与防否定词反噬护栏。
 - **长视频脚本生成器（支持 Word / Excel / PDF 导入导出）**：一键拆解多镜头分镜并批量生成已连线的画布流水线。
 - **3D 导演台 & 多轨剪辑器**：内置 Three.js 交互式机位与骨骼摆姿参考、时间线多轨合成与 MP4 导出。
+- **自定义工作流 & 云端算力直连**：
+  - **左侧「工作流」工作区**：直接拖入普通 ComfyUI 画布 `.json` 或 API `.json`（自动转 API、智能映射提示词/首尾帧/种子/分辨率），内置缺失插件一键安装与缺失权重自动归位/直链下载，展开节点模型下拉框即可一键切换。
+  - **左侧「云端算力」工作区**：支持本地 ComfyUI 与 **仙宫云 / AutoDL / RunPod** 等任意远程 ComfyUI 一键切换，无高配本地显卡也可流畅使用。
 - **本地多模态视觉反推 + 创作 Agent**：支持对接任意 OpenAI 兼容 API、本地 Ollama 或本地 `Qwen2.5-VL-3B-Instruct`（渲染前自动彻底释放显存，绝不与 ComfyUI 抢 VRAM）。
 
 ---
 
-## 环境要求
+## 环境要求（按 MiniMax H3 ComfyUI 量化版标准）
 
-| 项目 | 最低 / 推荐配置 |
+> 如果你使用 **云端算力**（在左侧「云端算力」连接仙宫云 / AutoDL / RunPod 等远程 ComfyUI），本地电脑**无需独立显卡**，只需安装 Node.js 18+ 即可运行画布工作台。
+
+| 项目 | 最低 / 推荐配置（本地运行 MiniMax H3） |
 | --- | --- |
-| **显卡 (GPU)** | NVIDIA RTX 显卡，推荐 **16GB+ VRAM**（如 RTX 4080 / 4080 SUPER / 4090 / 5080 / 5090；12GB 可跑 480P/544P + 4/8 步 Turbo） |
-| **系统内存** | 推荐 32GB–64GB RAM（配合 ComfyUI `--async-offload` 流畅流转权重） |
+| **显卡 (GPU)** | • **推荐**：**24GB+ VRAM**（原生分辨率流畅出片）<br>• **可用**：**12GB–16GB VRAM**（配合 ComfyUI 动态显存管理 / CPU Offload 运行量化版）<br>• **极限低显存**：**8GB VRAM** 需配合强 Offload 与低分辨率 / 蒸馏加速 LoRA（生成耗时较长）<br>• *(注：未量化全精度 BF16 权重超 120GB，仅适用于 80GB+ 服务器卡或多卡环境)* |
+| **系统内存 (RAM)** | **32GB 起步，推荐 64GB+**（本地运行量化版时，Qwen3-VL-32B 编码器与 Offload 权重依赖大内存缓冲） |
+| **磁盘空间** | 预留 **45GB+ 可用空间**（MiniMax H3 核心剪枝量化套件约 42.5GB，不含额外 LoRA/超分模型） |
 | **Node.js** | **Node.js 18+**（[nodejs.org](https://nodejs.org/)） |
-| **ComfyUI** | **ComfyUI v0.45.0+**（需含原生 `MiniMaxH3ReferenceToVideo` / `BlockSparseAttention` / `MiniMaxH3LatentUpscaleWithModel` 节点） |
+| **ComfyUI** | **ComfyUI v0.45.0+**（需含原生 `MiniMaxH3ReferenceToVideo` / `BlockSparseAttention` / `MiniMaxH3LatentUpscaleWithModel` 节点；也支持导入其他自定义 ComfyUI 工作流） |
 | **FFmpeg**（可选） | 加入系统 `PATH` 或在 `.env` 配置路径，用于视频裁切、抽帧、音轨提取与时间线导出 |
 
 ---

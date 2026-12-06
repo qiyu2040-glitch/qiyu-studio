@@ -1,4 +1,19 @@
-import type { AssetItem, CharacterItem, ComfyStatus, HardwareInfo, LlmConfig, PromptSkillItem, QueueJobItem, SkillTemplate } from '../types/canvas';
+import type {
+  AssetItem,
+  CharacterItem,
+  ComfyEndpointProfile,
+  ComfyStatus,
+  CustomWorkflowAnalysis,
+  CustomWorkflowItem,
+  CustomWorkflowMappings,
+  HardwareInfo,
+  LlmConfig,
+  PromptSkillItem,
+  QueueJobItem,
+  RemoteGpuInfo,
+  SkillTemplate,
+  WorkflowDepsReport,
+} from '../types/canvas';
 
 async function jsonReq<T>(url: string, options?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -62,13 +77,13 @@ export const api = {
     }),
 
   generate: (payload: Record<string, unknown>) =>
-    jsonReq<{ job: { id: string; status: string }; estimatedVramGB: number }>('/api/generate', {
+    jsonReq<{ job: QueueJobItem; estimatedVramGB: number }>('/api/generate', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
   generateBatch: (items: Array<Record<string, unknown>>) =>
-    jsonReq<{ jobs: Array<{ id: string }>; count: number }>('/api/generate/batch', {
+    jsonReq<{ jobs: QueueJobItem[]; count: number }>('/api/generate/batch', {
       method: 'POST',
       body: JSON.stringify({ items }),
     }),
@@ -298,4 +313,102 @@ export const api = {
     if (!res.ok) throw new Error(data.error || 'LoRA 上传失败');
     return data as { ok: boolean; loraName: string; filename: string; sizeGB: number; lorasDir: string; availableLoras: string[] };
   },
+
+  getCustomWorkflows: () => jsonReq<{ workflows: CustomWorkflowItem[] }>('/api/custom-workflows'),
+  analyzeCustomWorkflow: (promptGraph: unknown) =>
+    jsonReq<{
+      ok: boolean;
+      convertedFromUi?: boolean;
+      missingNodes?: string[];
+      promptGraph?: unknown;
+      analysis: CustomWorkflowAnalysis;
+    }>('/api/custom-workflows/analyze', {
+      method: 'POST',
+      body: JSON.stringify({ promptGraph }),
+    }),
+  saveCustomWorkflow: (payload: {
+    id?: string;
+    kind: 'image' | 'video';
+    label: string;
+    tag?: string;
+    desc?: string;
+    defaultSteps?: number;
+    mappings?: CustomWorkflowMappings;
+    promptGraph?: unknown;
+  }) =>
+    jsonReq<{ ok: boolean; workflow: CustomWorkflowItem; workflows: CustomWorkflowItem[] }>('/api/custom-workflows', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteCustomWorkflow: (id: string) =>
+    jsonReq<{ ok: boolean; workflows: CustomWorkflowItem[] }>(`/api/custom-workflows/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  importCustomWorkflowPack: (pack: unknown) =>
+    jsonReq<{ ok: boolean; count: number; imported: CustomWorkflowItem[]; workflows: CustomWorkflowItem[] }>(
+      '/api/custom-workflows/import-pack',
+      {
+        method: 'POST',
+        body: JSON.stringify({ pack }),
+      }
+    ),
+  inspectCustomWorkflowDeps: (id: string) =>
+    jsonReq<{ ok: boolean; report: WorkflowDepsReport }>(`/api/custom-workflows/${encodeURIComponent(id)}/deps`),
+  installCustomWorkflowPlugins: (repoUrls: string[]) =>
+    jsonReq<{ ok: boolean; results: Array<{ repoUrl: string; repoName: string; status: string; message: string }> }>(
+      '/api/custom-workflows/install-plugins',
+      {
+        method: 'POST',
+        body: JSON.stringify({ repoUrls }),
+      }
+    ),
+  downloadCustomWorkflowModel: (payload: { url: string; filename: string; targetDir: string }) =>
+    jsonReq<{ ok: boolean; filename: string; destPath: string; sizeMB: number }>(
+      '/api/custom-workflows/download-model',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+  uploadCustomWorkflowModel: async (file: File, targetDir: string, filename: string) => {
+    const form = new FormData();
+    form.append('file', file);
+    const qs = new URLSearchParams({ targetDir, filename });
+    const res = await fetch(`/api/custom-workflows/upload-model?${qs.toString()}`, {
+      method: 'POST',
+      body: form,
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || '模型权重归位失败');
+    return data as { ok: boolean; filename: string; destPath: string; sizeMB: number };
+  },
+
+  getComfyEndpoints: () => jsonReq<ComfyStatus>('/api/comfy/endpoints'),
+  testComfyEndpoint: (payload: {
+    url: string;
+    authType?: 'none' | 'bearer' | 'basic' | 'header';
+    authToken?: string;
+    customHeaderName?: string;
+  }) =>
+    jsonReq<{ ok: boolean; latencyMs?: number; url?: string; remoteGpu?: RemoteGpuInfo | null; unetCount?: number; error?: string }>(
+      '/api/comfy/endpoints/test',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+  saveComfyProfile: (payload: Partial<ComfyEndpointProfile> & { activate?: boolean }) =>
+    jsonReq<{ ok: boolean; profile: ComfyEndpointProfile; state: ComfyStatus }>('/api/comfy/endpoints/profile', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  activateComfyProfile: (id: string) =>
+    jsonReq<{ ok: boolean; state: ComfyStatus }>('/api/comfy/endpoints/activate', {
+      method: 'POST',
+      body: JSON.stringify({ id }),
+    }),
+  deleteComfyProfile: (id: string) =>
+    jsonReq<{ ok: boolean; state: ComfyStatus }>(`/api/comfy/endpoints/profile/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
 };

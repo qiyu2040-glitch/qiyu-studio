@@ -532,7 +532,7 @@ export async function runCreationAgent({ message = '', canvasSummary = {}, llmCo
     const shotCount = Math.max(4, Math.min(8, Math.round(targetSec / 5)));
     const breakdown = await breakdownScript({ story: text, targetDurationSec: targetSec, shotCount, llmConfig, activeSkills });
     return {
-      reply: `已为你规划《${breakdown.title}》的完整长视频方案（共 ${breakdown.shotCount} 个连贯镜头，目标总时长约 ${breakdown.totalDurationSec} 秒，适配 RTX 4080 SUPER 16GB 显存 544P+8步Turbo 队列渲染）。${skillTagLine}\n\n已准备一键搭建画布流水线：\n• 1 个「脚本 NEW」分镜主控节点\n• 1 个角色锚点「图片」节点（用于 Ref2VA 一致性锁定）\n• ${breakdown.shotCount} 个已连线的「MiniMax H3 视频」节点（支持首尾帧接力）\n• 1 个「剪辑器」多轨合成节点`,
+      reply: `已为你规划《${breakdown.title}》的完整长视频方案（共 ${breakdown.shotCount} 个连贯镜头，目标总时长约 ${breakdown.totalDurationSec} 秒，适配当前显卡显存预算与 544P+8步Turbo 队列渲染）。${skillTagLine}\n\n已准备一键搭建画布流水线：\n• 1 个「脚本 NEW」分镜主控节点\n• 1 个角色锚点「图片」节点（用于 Ref2VA 一致性锁定）\n• ${breakdown.shotCount} 个已连线的「MiniMax H3 视频」节点（支持首尾帧接力）\n• 1 个「剪辑器」多轨合成节点`,
       actions: [
         {
           type: 'spawn_pipeline',

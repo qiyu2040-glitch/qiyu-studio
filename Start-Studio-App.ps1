@@ -10,7 +10,7 @@ param(
     [switch]$NoWindow
 )
 
-$ErrorActionPreference = "SilentlyContinue"
+$ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $logsDir = Join-Path $root "data\logs"
 $profileDir = Join-Path $root "data\app_profile"
@@ -36,11 +36,21 @@ if (Test-Path $envFile) {
 
 $studioPort = if ($env:PORT) { $env:PORT } else { "3090" }
 $appUrl = "http://127.0.0.1:$studioPort"
+$healthUrl = "$appUrl/api/health"
 
 $comfyLog = Join-Path $logsDir "comfyui.log"
 $comfyErr = Join-Path $logsDir "comfyui_err.log"
 $studioLog = Join-Path $logsDir "studio.log"
 $studioErr = Join-Path $logsDir "studio_err.log"
+$launcherErr = Join-Path $logsDir 'launcher_err.log'
+
+try {
+    & (Join-Path $root 'scripts\Initialize-Studio.ps1')
+    Set-Content -LiteralPath $launcherErr -Value '' -Encoding UTF8
+} catch {
+    Set-Content -LiteralPath $launcherErr -Value $_.Exception.Message -Encoding UTF8
+    throw
+}
 
 # 1. Start local ComfyUI silently on 8189 (if COMFYUI_DIR is configured and not already listening)
 if (-not $SkipComfyUI) {
@@ -91,41 +101,40 @@ if (-not $SkipComfyUI) {
     }
 }
 
-# 2. Ensure frontend dist exists
-$distIdx = Join-Path $root "web\dist\index.html"
-if (-not (Test-Path $distIdx)) {
-    Push-Location (Join-Path $root "web")
-    if (-not (Test-Path (Join-Path $root "web\node_modules"))) {
-        & npm.cmd install | Out-Null
-    }
-    & npm.cmd run build | Out-Null
-    Pop-Location
-}
-
-# 3. Start Studio Node Backend silently if not already listening
+# 2. Start Studio Node Backend silently if not already listening
 $studioUp = $false
 try {
-    $sr = Invoke-WebRequest -Uri "$appUrl/api/comfy/status" -TimeoutSec 2 -UseBasicParsing
-    if ($sr.StatusCode -eq 200) { $studioUp = $true }
+    $health = Invoke-RestMethod -Uri $healthUrl -TimeoutSec 2 -UseBasicParsing
+    $studioUp = $health.ok -and $health.service -eq 'LibTV H3 Studio Server'
 } catch {}
 
 if (-not $studioUp) {
     $nodeExe = (Get-Command node.exe -ErrorAction SilentlyContinue).Source
     if (-not $nodeExe) { $nodeExe = "node.exe" }
-    Start-Process -FilePath $nodeExe -WorkingDirectory (Join-Path $root "server") -WindowStyle Hidden `
+    $studioProcess = Start-Process -FilePath $nodeExe -WorkingDirectory (Join-Path $root "server") -WindowStyle Hidden -PassThru `
         -RedirectStandardOutput $studioLog -RedirectStandardError $studioErr `
         -ArgumentList @("src/index.js")
 
     for ($i = 0; $i -lt 24; $i++) {
+        if ($studioProcess.HasExited) { break }
         Start-Sleep -Milliseconds 500
         try {
-            $sr = Invoke-WebRequest -Uri "$appUrl/api/comfy/status" -TimeoutSec 2 -UseBasicParsing
-            if ($sr.StatusCode -eq 200) { $studioUp = $true; break }
+            $health = Invoke-RestMethod -Uri $healthUrl -TimeoutSec 2 -UseBasicParsing
+            if ($health.ok -and $health.service -eq 'LibTV H3 Studio Server') {
+                $studioUp = $true
+                break
+            }
         } catch {}
     }
 }
 
-# 4. Launch dedicated frameless desktop application window (Chrome preferred, Edge fallback)
+if (-not $studioUp) {
+    $message = "Qiyu Studio did not start at $appUrl. See $studioErr for backend errors."
+    Set-Content -LiteralPath $launcherErr -Value $message -Encoding UTF8
+    throw $message
+}
+
+# 3. Launch dedicated frameless desktop application window (Chrome preferred, Edge fallback)
 if (-not $NoWindow) {
     $browserExe = $null
     foreach ($cand in @(
@@ -140,7 +149,7 @@ if (-not $NoWindow) {
     if ($browserExe) {
         Start-Process -FilePath $browserExe -ArgumentList @(
             "--app=$appUrl",
-            "--user-data-dir=$profileDir",
+            ('--user-data-dir="{0}"' -f $profileDir),
             "--window-size=1520,920",
             "--no-first-run",
             "--no-default-browser-check"

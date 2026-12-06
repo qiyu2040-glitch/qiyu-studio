@@ -45,11 +45,15 @@ import {
   Mic,
   Archive,
   X,
+  Workflow,
+  Cloud,
 } from 'lucide-react';
 import { useStudioStore, type SidebarTab } from '../store/studioStore';
 import type { AssetItem, CanvasNode, NodeKind } from '../types/canvas';
 import { VIDEO_PRESET_CATEGORIES } from '../data/presets';
 import { NewBadge } from './NewBadge';
+import { CustomWorkflowsDrawer } from './CustomWorkflowsDrawer';
+import { CloudComputeDrawer } from './CloudComputeDrawer';
 import { api } from '../services/api';
 
 interface Props {
@@ -433,6 +437,8 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
     { id: 'add', label: '添加节点', Icon: Share2 },
     { id: 'tools', label: '全部功能', Icon: Grid },
     { id: 'editor_dock', label: '剪辑器', Icon: Clapperboard },
+    { id: 'workflows', label: '工作流', Icon: Workflow },
+    { id: 'cloud', label: '云端算力', Icon: Cloud },
   ];
 
   const filteredNodes = nodes.filter((n) => !nodeSearch.trim() || n.title.toLowerCase().includes(nodeSearch.toLowerCase()));
@@ -511,7 +517,7 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
         { id: 'tool_director', label: '3D 骨骼导演台 (3ds Max)', badge: 'NEW', Icon: Clapperboard, desc: '19关节可动骨骼摆姿 + Q/W/E/R 操控' },
         { id: 'tool_characters', label: '角色造型库', Icon: UserPlus, desc: '管理主角定妆照与 Ref2VA 绑定' },
         { id: 'tool_script', label: 'AI 剧本拆镜头', badge: 'NEW', Icon: FileText, desc: '一键拆解长剧本并批量建节点' },
-        { id: 'tool_hardware', label: '本机环境 & 12套工作流', Icon: Cpu, desc: 'RTX 4080S 显存监控 / 导出 JSON' },
+        { id: 'tool_hardware', label: '本机环境 & 12套工作流', Icon: Cpu, desc: '本机显存监控 / 导出 JSON' },
       ],
     },
   ];
@@ -688,16 +694,39 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
 
           <button
             type="button"
-            onClick={() => setHardwareModalOpen(true)}
-            className="flex items-center gap-1.5 rounded-full border border-white/[0.08] bg-white/[0.04] px-3 py-1 text-[11.5px] text-zinc-200 transition-colors hover:border-sky-400/40 hover:bg-white/[0.08]"
+            onClick={() => (comfy.mode === 'cloud' ? setSidebarTab('cloud') : setHardwareModalOpen(true))}
+            className={`flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11.5px] transition-colors ${
+              comfy.mode === 'cloud'
+                ? 'border-violet-400/40 bg-violet-500/15 text-violet-100 hover:bg-violet-500/25'
+                : 'border-white/[0.08] bg-white/[0.04] text-zinc-200 hover:border-sky-400/40 hover:bg-white/[0.08]'
+            }`}
           >
             <span className={`h-2 w-2 rounded-full ${comfy.connected ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]' : 'bg-amber-400'}`} />
-            <Cpu className="h-3.5 w-3.5 text-sky-400" />
-            <span>{comfy.connected ? 'ComfyUI 就绪' : '点击启动 ComfyUI'}</span>
-            {hardware && (
-              <span className="text-zinc-400 hidden lg:inline">
-                · 4080S {(hardware.gpu.vramFreeMB / 1024).toFixed(1)}G可用
+            {comfy.mode === 'cloud' ? (
+              <Cloud className="h-3.5 w-3.5 text-violet-300" />
+            ) : (
+              <Cpu className="h-3.5 w-3.5 text-sky-400" />
+            )}
+            <span>
+              {comfy.mode === 'cloud'
+                ? comfy.connected
+                  ? `云端 · ${comfy.activeProfileName || '已就绪'}`
+                  : `云端未连通 · ${comfy.activeProfileName || ''}`
+                : comfy.connected
+                  ? 'ComfyUI 就绪'
+                  : '点击启动 ComfyUI'}
+            </span>
+            {comfy.mode === 'cloud' && comfy.remoteGpu ? (
+              <span className="text-violet-200/80 hidden lg:inline">
+                · {comfy.remoteGpu.name.replace(/^NVIDIA\s+(GeForce\s+)?/i, '')} {(comfy.remoteGpu.vramFreeMB / 1024).toFixed(1)}G可用
               </span>
+            ) : (
+              hardware && (
+                <span className="text-zinc-400 hidden lg:inline">
+                  · {hardware.gpu.name && !/unknown/i.test(hardware.gpu.name) ? hardware.gpu.name.replace(/^NVIDIA\s+(GeForce\s+)?/i, '') : '本机GPU'}{' '}
+                  {(hardware.gpu.vramFreeMB / 1024).toFixed(1)}G可用
+                </span>
+              )
             )}
           </button>
 
@@ -778,7 +807,11 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
           onMouseDown={(e) => e.stopPropagation()}
           onDoubleClick={(e) => e.stopPropagation()}
           className={`fixed bottom-4 left-[66px] top-[56px] z-[45] flex flex-col overflow-hidden rounded-[18px] border border-white/[0.09] bg-[#18181A]/96 shadow-[0_24px_64px_rgba(0,0,0,0.72)] backdrop-blur-2xl transition-all duration-200 ${
-            activeSidebarTab === 'assets' && sidebarExpanded ? 'w-[660px]' : 'w-[312px]'
+            activeSidebarTab === 'assets' && sidebarExpanded
+              ? 'w-[660px]'
+              : activeSidebarTab === 'workflows' || activeSidebarTab === 'cloud'
+                ? 'w-[372px]'
+                : 'w-[312px]'
           }`}
         >
           {/* TAB 1: 节点列表 */}
@@ -1442,6 +1475,12 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
               </div>
             </>
           )}
+
+          {/* TAB 6: 自定义工作流工作区 */}
+          {activeSidebarTab === 'workflows' && <CustomWorkflowsDrawer />}
+
+          {/* TAB 7: 云端算力工作区 */}
+          {activeSidebarTab === 'cloud' && <CloudComputeDrawer />}
         </div>
       )}
 

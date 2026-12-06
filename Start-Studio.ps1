@@ -31,8 +31,12 @@ if (Test-Path $envFile) {
 
 $studioPort = if ($env:PORT) { $env:PORT } else { "3090" }
 $studioUrl = "http://127.0.0.1:$studioPort"
+$healthUrl = "$studioUrl/api/health"
 
 Write-Host "=== Qiyu Studio · 本地 ComfyUI + MiniMax H3 无限画布长视频工作台 ===" -ForegroundColor Cyan
+
+# Install and validate the Studio setup before starting any services.
+& (Join-Path $root 'scripts\Initialize-Studio.ps1')
 
 # 1. Start local ComfyUI if COMFYUI_DIR is configured and not already listening (auto-reuses 8189/8000/8188/8190!)
 if (-not $SkipComfyUI) {
@@ -88,30 +92,11 @@ if (-not $SkipComfyUI) {
     }
 }
 
-# 2. Auto-install dependencies & build frontend if missing
-if (-not (Test-Path (Join-Path $root "server\node_modules"))) {
-    Write-Host "[SETUP] 首次运行，正在安装后端依赖..." -ForegroundColor Yellow
-    Push-Location (Join-Path $root "server")
-    npm.cmd install
-    Pop-Location
-}
-$distIdx = Join-Path $root "web\dist\index.html"
-if (-not (Test-Path $distIdx)) {
-    Push-Location (Join-Path $root "web")
-    if (-not (Test-Path (Join-Path $root "web\node_modules"))) {
-        Write-Host "[SETUP] 首次运行，正在安装前端依赖..." -ForegroundColor Yellow
-        npm.cmd install
-    }
-    Write-Host "[BUILD] 首次运行正在构建前端界面..." -ForegroundColor Yellow
-    npm.cmd run build
-    Pop-Location
-}
-
-# 3. Start Backend Server (or reuse if already running!)
+# 2. Start Backend Server (or reuse if already running!)
 $studioUp = $false
 try {
-    $sr = Invoke-WebRequest -Uri "$studioUrl/api/comfy/status" -TimeoutSec 2 -UseBasicParsing
-    if ($sr.StatusCode -eq 200) { $studioUp = $true }
+    $health = Invoke-RestMethod -Uri $healthUrl -TimeoutSec 2 -UseBasicParsing
+    $studioUp = $health.ok -and $health.service -eq 'LibTV H3 Studio Server'
 } catch {}
 
 if ($studioUp) {
@@ -125,11 +110,22 @@ if ($studioUp) {
 Write-Host "[START] 启动 Qiyu Studio 服务: $studioUrl" -ForegroundColor Green
 if (-not $NoBrowser) {
     Start-Job -ScriptBlock {
-        param($url)
-        Start-Sleep -Seconds 2
-        Start-Process $url
-    } -ArgumentList $studioUrl | Out-Null
+        param($url, $healthUrl)
+        for ($i = 0; $i -lt 24; $i++) {
+            Start-Sleep -Milliseconds 500
+            try {
+                $health = Invoke-RestMethod -Uri $healthUrl -TimeoutSec 2 -UseBasicParsing
+            } catch {
+                continue
+            }
+            if ($health.ok -and $health.service -eq 'LibTV H3 Studio Server') {
+                Start-Process $url
+                break
+            }
+        }
+    } -ArgumentList $studioUrl, $healthUrl | Out-Null
 }
 
 Set-Location (Join-Path $root "server")
 node src/index.js
+exit $LASTEXITCODE

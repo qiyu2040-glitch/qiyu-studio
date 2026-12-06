@@ -14,6 +14,8 @@ import { STUDIO_CONFIG, PROJECT_ROOT } from './config.js';
 import { getHardwareTelemetry, scanDuplicateModels, removeVerifiedDuplicates } from './hardware.js';
 import { ComfyBridge } from './comfyBridge.js';
 import { AssetStore } from './assetStore.js';
+import { CustomWorkflowStore, analyzeComfyApiWorkflow, convertUiWorkflowToApi, isUiWorkflowGraph } from './customWorkflowStore.js';
+import { inspectWorkflowDeps, installComfyPlugins, downloadModelFile } from './workflowDepsService.js';
 import { SkillManager } from './skillManager.js';
 import { QueueManager } from './queueManager.js';
 import { localVlm } from './localVlmService.js';
@@ -73,9 +75,10 @@ function broadcast(payload) {
 }
 
 const assetStore = new AssetStore(DATA_DIR);
+const customWorkflowStore = new CustomWorkflowStore(DATA_DIR);
 const skillManager = new SkillManager(SKILLS_DIR);
-const comfyBridge = new ComfyBridge({ projectRoot: PROJECT_ROOT, mediaDir: assetStore.mediaDir, broadcast });
-const queueManager = new QueueManager({ comfyBridge, assetStore, skillManager, broadcast });
+const comfyBridge = new ComfyBridge({ projectRoot: PROJECT_ROOT, mediaDir: assetStore.mediaDir, dataDir: DATA_DIR, broadcast });
+const queueManager = new QueueManager({ comfyBridge, assetStore, skillManager, customWorkflowStore, broadcast });
 
 const skillUpload = multer({
   storage: multer.memoryStorage(),
@@ -98,6 +101,31 @@ const loraUpload = multer({
     },
   }),
   limits: { fileSize: 6 * 1024 * 1024 * 1024 },
+});
+
+const MODELS_BASE_DIR =
+  STUDIO_CONFIG.modelsRoot && fs.existsSync(STUDIO_CONFIG.modelsRoot)
+    ? STUDIO_CONFIG.modelsRoot
+    : STUDIO_CONFIG.comfyDir
+      ? path.join(STUDIO_CONFIG.comfyDir, 'models')
+      : path.join(PROJECT_ROOT, 'data', 'models');
+
+const workflowModelUpload = multer({
+  storage: multer.diskStorage({
+    destination: (req, _file, cb) => {
+      const safeSub = String(req.query.targetDir || 'diffusion_models').replace(/[^a-zA-Z0-9_-]/g, '') || 'diffusion_models';
+      const destDir = path.join(MODELS_BASE_DIR, safeSub);
+      fs.mkdirSync(destDir, { recursive: true });
+      cb(null, destDir);
+    },
+    filename: (req, file, cb) => {
+      const requested = req.query.filename ? String(req.query.filename) : '';
+      const fallback = Buffer.from(file.originalname || 'model.safetensors', 'latin1').toString('utf8');
+      const safe = path.basename(requested || fallback).replace(/[<>:"/\\|?*]/g, '_');
+      cb(null, safe);
+    },
+  }),
+  limits: { fileSize: 32 * 1024 * 1024 * 1024 },
 });
 
 // Static serving for media & exports
@@ -169,6 +197,52 @@ app.get('/api/comfy/status', async (req, res) => {
   res.json(status);
 });
 
+app.get('/api/comfy/endpoints', (_req, res) => {
+  res.json(comfyBridge.getEndpointState());
+});
+
+app.post('/api/comfy/endpoints/test', async (req, res) => {
+  try {
+    const result = await comfyBridge.testProfile(req.body || {});
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err.message });
+  }
+});
+
+app.post('/api/comfy/endpoints/profile', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const saved = comfyBridge.saveProfile(body);
+    if (body.activate) {
+      const state = await comfyBridge.activateProfile(saved.id);
+      return res.json({ ok: true, profile: saved, state });
+    }
+    res.json({ ok: true, profile: saved, state: comfyBridge.getEndpointState() });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/comfy/endpoints/activate', async (req, res) => {
+  try {
+    const id = req.body?.id ? String(req.body.id) : 'local-default';
+    const state = await comfyBridge.activateProfile(id);
+    res.json({ ok: true, state });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.delete('/api/comfy/endpoints/profile/:id', async (req, res) => {
+  try {
+    const state = await comfyBridge.deleteProfile(req.params.id);
+    res.json({ ok: true, state });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
 app.post('/api/loras/upload', loraUpload.single('file'), async (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ error: '请选择 .safetensors LoRA 权重文件' });
@@ -238,9 +312,11 @@ app.get('/api/system/logs', (_req, res) => {
 
 app.post('/api/system/shutdown', async (_req, res) => {
   try {
-    // 1. Unload local Qwen2.5-VL-3B worker and flush ComfyUI GPU VRAM
+    // 1. Unload local Qwen2.5-VL-3B worker and flush local ComfyUI GPU VRAM (skip remote cloud instances!)
     await localVlm.unload().catch(() => {});
-    await comfyBridge.freeVram({ unloadModels: true, freeMemory: true }).catch(() => {});
+    if (comfyBridge.mode !== 'cloud') {
+      await comfyBridge.freeVram({ unloadModels: true, freeMemory: true }).catch(() => {});
+    }
 
     // 2. Gracefully stop local ComfyUI listening on 8189 (if owned locally)
     try {
@@ -301,6 +377,120 @@ app.post('/api/workflows/validate', async (_req, res) => {
   res.json({ connected: comfyBridge.connected, comfyUrl: comfyBridge.baseUrl, reports });
 });
 
+// ---- User Custom ComfyUI API Workflows (Import / Smart Map / Switch / Share Pack) ----
+app.get('/api/custom-workflows', (_req, res) => {
+  res.json({ workflows: customWorkflowStore.list() });
+});
+
+app.post('/api/custom-workflows/analyze', async (req, res) => {
+  try {
+    const raw = req.body?.promptGraph ?? req.body?.json ?? req.body;
+    const { promptGraph, convertedFromUi, missingNodes, embeddedModels } = await convertUiWorkflowToApi(raw, comfyBridge);
+    const analysis = analyzeComfyApiWorkflow(promptGraph);
+    res.json({ ok: true, convertedFromUi, missingNodes, embeddedModels: embeddedModels || [], promptGraph, analysis });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/custom-workflows', async (req, res) => {
+  try {
+    const body = { ...(req.body || {}) };
+    let convertedFromUi = false;
+    let missingNodes = [];
+    if (body.promptGraph && isUiWorkflowGraph(body.promptGraph)) {
+      const conv = await convertUiWorkflowToApi(body.promptGraph, comfyBridge);
+      body.promptGraph = conv.promptGraph;
+      convertedFromUi = conv.convertedFromUi;
+      missingNodes = conv.missingNodes;
+      if (conv.embeddedModels?.length) body.embeddedModels = conv.embeddedModels;
+    }
+    const saved = customWorkflowStore.upsert(body);
+    res.json({ ok: true, convertedFromUi, missingNodes, workflow: saved, workflows: customWorkflowStore.list() });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.get('/api/custom-workflows/:id/deps', async (req, res) => {
+  try {
+    const wf = customWorkflowStore.getByIdOrPreset(req.params.id);
+    if (!wf) return res.status(404).json({ error: '未找到该自定义工作流' });
+    const report = await inspectWorkflowDeps(wf, comfyBridge);
+    res.json({ ok: true, report });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/custom-workflows/install-plugins', async (req, res) => {
+  try {
+    if (comfyBridge.mode === 'cloud') {
+      return res.status(400).json({ error: '当前处于云端算力模式，不支持直接安装到远程服务器，请在云端控制台安装插件' });
+    }
+    const repoUrls = Array.isArray(req.body?.repoUrls) ? req.body.repoUrls : [];
+    if (!repoUrls.length) return res.status(400).json({ error: '请提供要安装的插件仓库地址' });
+    const result = await installComfyPlugins(repoUrls);
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/custom-workflows/download-model', async (req, res) => {
+  try {
+    if (comfyBridge.mode === 'cloud') {
+      return res.status(400).json({ error: '当前处于云端算力模式，请在云端环境下载模型' });
+    }
+    const { url, filename, targetDir } = req.body || {};
+    const result = await downloadModelFile({ url, filename, targetDir });
+    await comfyBridge.probe().catch(() => {});
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/custom-workflows/upload-model', workflowModelUpload.single('file'), async (req, res) => {
+  try {
+    if (comfyBridge.mode === 'cloud') {
+      return res.status(400).json({ error: '当前处于云端算力模式，不支持上传到本地模型目录' });
+    }
+    if (!req.file) return res.status(400).json({ error: '请选择要归位的模型权重文件' });
+    await comfyBridge.probe().catch(() => {});
+    res.json({
+      ok: true,
+      filename: req.file.filename,
+      destPath: req.file.path,
+      sizeMB: Number((req.file.size / (1024 * 1024)).toFixed(1)),
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/custom-workflows/:id', (req, res) => {
+  const removed = customWorkflowStore.remove(req.params.id);
+  res.json({ ok: removed, workflows: customWorkflowStore.list() });
+});
+
+app.get('/api/custom-workflows/export', (req, res) => {
+  const id = req.query.id ? String(req.query.id) : undefined;
+  const pack = customWorkflowStore.exportPack(id);
+  const safeName = id ? `workflow_${id}.json` : `qiyu_custom_workflows_${Date.now()}.json`;
+  res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+  res.json(pack);
+});
+
+app.post('/api/custom-workflows/import-pack', (req, res) => {
+  try {
+    const imported = customWorkflowStore.importPack(req.body?.pack ?? req.body);
+    res.json({ ok: true, count: imported.length, imported, workflows: customWorkflowStore.list() });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
 // ---- Generation & Preview Compile ----
 app.post('/api/generate/preview-graph', async (req, res) => {
   try {
@@ -338,8 +528,10 @@ app.post('/api/generate/preview-graph', async (req, res) => {
         compiledPrompt: compiledSkills.prompt,
       };
     }
-    const compiled =
-      effectiveSpec.kind === 'image'
+    const isCustomPreset = typeof effectiveSpec.modelPreset === 'string' && effectiveSpec.modelPreset.startsWith('custom:');
+    const compiled = isCustomPreset
+      ? customWorkflowStore.buildPrompt(effectiveSpec.modelPreset, effectiveSpec)
+      : effectiveSpec.kind === 'image'
         ? buildImageApiPrompt(effectiveSpec, comfyBridge.availableModels)
         : buildVideoApiPrompt(effectiveSpec, comfyBridge.availableModels);
     const vramGB = estimateVramGB(effectiveSpec);

@@ -6,6 +6,7 @@ import type {
   CanvasTabPage,
   CharacterItem,
   ComfyStatus,
+  CustomWorkflowItem,
   HardwareInfo,
   LlmConfig,
   NodeGroup,
@@ -22,7 +23,7 @@ let idSeq = 1;
 const uid = (prefix: string) => `${prefix}-${Date.now().toString(36)}-${idSeq++}`;
 
 export type ToolMode = 'select' | 'connect';
-export type SidebarTab = null | 'nodes' | 'plaza' | 'assets' | 'add' | 'tools';
+export type SidebarTab = null | 'nodes' | 'plaza' | 'assets' | 'add' | 'tools' | 'workflows' | 'cloud';
 
 interface ToastMsg {
   id: string;
@@ -81,6 +82,7 @@ interface StudioState {
   characters: CharacterItem[];
   skills: SkillTemplate[];
   promptSkills: PromptSkillItem[];
+  customWorkflows: CustomWorkflowItem[];
   skillsDir: string;
   llmConfig: LlmConfig | null;
   queueJobs: QueueJobItem[];
@@ -95,6 +97,7 @@ interface StudioState {
   refreshCharacters: () => Promise<void>;
   refreshSkills: () => Promise<void>;
   refreshPromptSkills: () => Promise<void>;
+  refreshCustomWorkflows: () => Promise<void>;
   refreshQueue: () => Promise<void>;
   saveLlmConfig: (patch: Partial<LlmConfig>) => Promise<void>;
 
@@ -278,6 +281,207 @@ function createInitialNode(kind: NodeKind, x: number, y: number, existingNodes: 
 let wsRef: WebSocket | null = null;
 let autoSaveTimer: number | null = null;
 let isBootstrapped = false;
+const pendingSubmitNodeIds = new Set<string>();
+
+export function setNodesSubmitting(ids: string[], submitting: boolean) {
+  for (const id of ids) {
+    if (submitting) pendingSubmitNodeIds.add(id);
+    else pendingSubmitNodeIds.delete(id);
+  }
+}
+
+function applyCompletedJobToNode(n: CanvasNode, job: QueueJobItem): CanvasNode {
+  return {
+    ...n,
+    status: 'completed',
+    progress: 100,
+    statusMessage: '本地渲染完成',
+    activeJobId: null,
+    mediaUrl: job.result?.url || n.mediaUrl,
+    sourceMediaUrl: job.result?.sourceMediaUrl || n.sourceMediaUrl,
+    lastFrameUrl: job.result?.lastFrameUrl || n.lastFrameUrl,
+    duration: job.result?.mediaMeta?.duration || job.result?.meta?.durationSec || n.duration,
+    resolution: job.result?.mediaMeta?.width
+      ? `${job.result.mediaMeta.width}×${job.result.mediaMeta.height}`
+      : job.result?.meta?.width && job.result?.meta?.height
+        ? `${job.result.meta.width}×${job.result.meta.height}`
+        : n.resolution,
+  };
+}
+
+function reconcileNodeList(
+  nodes: CanvasNode[],
+  jobs: QueueJobItem[],
+  forceJob?: QueueJobItem | null
+): { nodes: CanvasNode[]; changed: boolean; newlyCompleted: number } {
+  if (!nodes.length || (!jobs.length && !forceJob)) {
+    return { nodes, changed: false, newlyCompleted: 0 };
+  }
+
+  const jobById = new Map<string, QueueJobItem>();
+  const latestJobByNodeId = new Map<string, QueueJobItem>();
+
+  const registerJob = (j: QueueJobItem) => {
+    if (!j || !j.id) return;
+    jobById.set(j.id, j);
+    if (!j.nodeId) return;
+    const prev = latestJobByNodeId.get(j.nodeId);
+    if (!prev || (j.createdAt || '') >= (prev.createdAt || '')) {
+      latestJobByNodeId.set(j.nodeId, j);
+    }
+  };
+
+  for (const j of jobs) registerJob(j);
+  if (forceJob) registerJob(forceJob);
+
+  let changed = false;
+  let newlyCompleted = 0;
+
+  const nextNodes: CanvasNode[] = nodes.map((n): CanvasNode => {
+    if (pendingSubmitNodeIds.has(n.id)) return n;
+
+    const isPendingOnCanvas = n.status === 'queued' || n.status === 'running' || Boolean(n.activeJobId);
+    const isForcedTarget = Boolean(forceJob && forceJob.nodeId === n.id);
+    if (!isPendingOnCanvas && !isForcedTarget) return n;
+
+    let job: QueueJobItem | undefined;
+    if (isForcedTarget && forceJob) {
+      job = forceJob;
+    } else if (n.activeJobId) {
+      const exact = jobById.get(n.activeJobId);
+      const latest = latestJobByNodeId.get(n.id);
+      if (exact && latest && latest.id !== exact.id && (latest.createdAt || '') > (exact.createdAt || '')) {
+        job = latest;
+      } else {
+        job = exact || latest;
+      }
+    } else {
+      job = latestJobByNodeId.get(n.id);
+    }
+
+    if (!job) return n;
+
+    if (job.status === 'completed') {
+      const updated = applyCompletedJobToNode(n, job);
+      if (
+        n.status !== 'completed' ||
+        n.mediaUrl !== updated.mediaUrl ||
+        n.lastFrameUrl !== updated.lastFrameUrl ||
+        n.activeJobId
+      ) {
+        changed = true;
+        if (n.status !== 'completed') newlyCompleted += 1;
+        return updated;
+      }
+      return n;
+    }
+
+    if (job.status === 'failed') {
+      const errMsg = job.error || job.message || '生成失败';
+      if (n.status !== 'failed' || n.statusMessage !== errMsg || n.activeJobId) {
+        changed = true;
+        return { ...n, status: 'failed', progress: 0, statusMessage: errMsg, activeJobId: null };
+      }
+      return n;
+    }
+
+    if (job.status === 'cancelled') {
+      const nextStatus: CanvasNode['status'] = n.mediaUrl ? 'completed' : 'idle';
+      const nextProgress = n.mediaUrl ? 100 : 0;
+      if (n.status !== nextStatus || n.progress !== nextProgress || n.statusMessage !== '' || n.activeJobId) {
+        changed = true;
+        return { ...n, status: nextStatus, progress: nextProgress, statusMessage: '', activeJobId: null };
+      }
+      return n;
+    }
+
+    if (job.status === 'paused_recovery') {
+      const msg = job.message || '上次服务重启中断，请在队列顶部恢复';
+      if (n.status !== 'idle' || n.statusMessage !== msg || n.activeJobId !== job.id) {
+        changed = true;
+        return { ...n, status: 'idle', progress: 0, statusMessage: msg, activeJobId: job.id };
+      }
+      return n;
+    }
+
+    if (job.status === 'running') {
+      const nextProgress =
+        n.status === 'running' ? Math.max(n.progress || 0, job.progress || 0) : job.progress || 5;
+      const nextMsg = job.message || n.statusMessage;
+      if (
+        n.status !== 'running' ||
+        n.progress !== nextProgress ||
+        n.statusMessage !== nextMsg ||
+        n.activeJobId !== job.id
+      ) {
+        changed = true;
+        return { ...n, status: 'running', progress: nextProgress, statusMessage: nextMsg, activeJobId: job.id };
+      }
+      return n;
+    }
+
+    if (job.status === 'queued') {
+      const nextMsg = job.message || n.statusMessage;
+      const nextProgress = job.progress || n.progress || 0;
+      if (n.status !== 'queued' || n.statusMessage !== nextMsg || n.activeJobId !== job.id) {
+        changed = true;
+        return { ...n, status: 'queued', progress: nextProgress, statusMessage: nextMsg, activeJobId: job.id };
+      }
+      return n;
+    }
+
+    return n;
+  });
+
+  return { nodes: changed ? nextNodes : nodes, changed, newlyCompleted };
+}
+
+function reconcileAllCanvases(
+  nodes: CanvasNode[],
+  canvases: CanvasTabPage[],
+  activeCanvasId: string,
+  jobs: QueueJobItem[],
+  forceJob?: QueueJobItem | null
+): { nodes: CanvasNode[]; canvases: CanvasTabPage[]; changed: boolean; newlyCompleted: number } {
+  const activeRes = reconcileNodeList(nodes, jobs, forceJob);
+  let anyChanged = activeRes.changed;
+  let totalCompleted = activeRes.newlyCompleted;
+
+  let canvasesChanged = false;
+  const nextCanvases = canvases.map((c) => {
+    if (c.id === activeCanvasId) {
+      if (activeRes.changed) {
+        canvasesChanged = true;
+        return { ...c, nodes: activeRes.nodes };
+      }
+      return c;
+    }
+    const r = reconcileNodeList(c.nodes || [], jobs, forceJob);
+    if (r.changed) {
+      canvasesChanged = true;
+      anyChanged = true;
+      totalCompleted += r.newlyCompleted;
+      return { ...c, nodes: r.nodes };
+    }
+    return c;
+  });
+
+  return {
+    nodes: activeRes.nodes,
+    canvases: canvasesChanged ? nextCanvases : canvases,
+    changed: anyChanged,
+    newlyCompleted: totalCompleted,
+  };
+}
+
+function hasAnyPendingNodes(nodes: CanvasNode[], canvases: CanvasTabPage[], activeCanvasId: string): boolean {
+  if (nodes.some((n) => n.status === 'queued' || n.status === 'running')) return true;
+  for (const c of canvases) {
+    if (c.id === activeCanvasId) continue;
+    if ((c.nodes || []).some((n) => n.status === 'queued' || n.status === 'running')) return true;
+  }
+  return false;
+}
 
 export const useStudioStore = create<StudioState>((set, get) => ({
   projectName: '未命名项目',
@@ -321,6 +525,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   characters: [],
   skills: [],
   promptSkills: [],
+  customWorkflows: [],
   skillsDir: '',
   llmConfig: null,
   queueJobs: [],
@@ -336,13 +541,14 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   bootstrap: async () => {
     try {
-      const [hw, comfy, assetRes, charRes, skillRes, pSkillRes, llmRes, projRes, queueRes] = await Promise.all([
+      const [hw, comfy, assetRes, charRes, skillRes, pSkillRes, customWfRes, llmRes, projRes, queueRes] = await Promise.all([
         api.getHardware().catch(() => null),
         api.getComfyStatus().catch(() => ({ connected: false, baseUrl: 'http://127.0.0.1:8189' })),
         api.getAssets().catch(() => ({ assets: [] })),
         api.getCharacters().catch(() => ({ characters: [] })),
         api.getSkills().catch(() => ({ skills: [] })),
         api.getPromptSkills().catch(() => ({ skillsDir: '', skills: [] })),
+        api.getCustomWorkflows().catch(() => ({ workflows: [] })),
         api.getLlmConfig().catch(() => ({ config: null })),
         api.getProject().catch(() => ({ project: null })),
         api.getQueue().catch(() => ({ jobs: [] })),
@@ -355,6 +561,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         characters: charRes.characters || [],
         skills: skillRes.skills || [],
         promptSkills: pSkillRes.skills || [],
+        customWorkflows: customWfRes.workflows || [],
         skillsDir: pSkillRes.skillsDir || '',
         llmConfig: llmRes.config || null,
         queueJobs: queueRes.jobs || [],
@@ -390,6 +597,17 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         }
       }
 
+      // Reconcile restored nodes & canvases immediately with latest server queue results
+      const restoredJobs = (queueRes.jobs || []) as QueueJobItem[];
+      const targetNodes = patch.nodes ?? get().nodes;
+      const targetCanvases = patch.canvases ?? get().canvases;
+      const targetActiveId = patch.activeCanvasId ?? get().activeCanvasId;
+      const rec = reconcileAllCanvases(targetNodes, targetCanvases, targetActiveId, restoredJobs);
+      if (rec.changed) {
+        patch.nodes = rec.nodes;
+        patch.canvases = rec.canvases;
+      }
+
       set(patch);
       isBootstrapped = true;
     } catch {
@@ -412,83 +630,93 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       ws.onmessage = (ev) => {
         try {
           const msg = JSON.parse(ev.data);
-          if (msg.type === 'comfy_progress') {
-            set((s) => ({
-              nodes: s.nodes.map((n) =>
-                n.status === 'running'
-                  ? { ...n, progress: Math.max(n.progress || 15, Math.min(95, msg.percent || 45)), statusMessage: `扩散采样 ${msg.value}/${msg.max} 步…` }
-                  : n
-              ),
-            }));
+          if (msg.type === 'hello' && Array.isArray(msg.jobs)) {
+            let completedNow = 0;
+            set((s) => {
+              const rec = reconcileAllCanvases(s.nodes, s.canvases, s.activeCanvasId, msg.jobs);
+              completedNow = rec.newlyCompleted;
+              return {
+                queueJobs: msg.jobs,
+                ...(rec.changed ? { nodes: rec.nodes, canvases: rec.canvases } : {}),
+              };
+            });
+            if (completedNow > 0) get().refreshAssets();
+          } else if (msg.type === 'comfy_progress') {
+            set((s) => {
+              const matchedJob = msg.promptId
+                ? s.queueJobs.find((j) => j.promptId === msg.promptId && j.status === 'running')
+                : null;
+              const targetNodeId = matchedJob?.nodeId;
+              const updateProgress = (list: CanvasNode[]) =>
+                list.map((n) =>
+                  (targetNodeId ? n.id === targetNodeId : n.status === 'running') && n.status === 'running'
+                    ? { ...n, progress: Math.max(n.progress || 15, Math.min(95, msg.percent || 45)), statusMessage: `扩散采样 ${msg.value}/${msg.max} 步…` }
+                    : n
+                );
+              return { nodes: updateProgress(s.nodes) };
+            });
           } else if (msg.type === 'comfy_executing' && msg.label) {
-            set((s) => ({
-              nodes: s.nodes.map((n) =>
-                n.status === 'running'
-                  ? { ...n, progress: Math.max(n.progress || 12, msg.percent || n.progress || 18), statusMessage: msg.label }
-                  : n
-              ),
-            }));
+            set((s) => {
+              const matchedJob = msg.promptId
+                ? s.queueJobs.find((j) => j.promptId === msg.promptId && j.status === 'running')
+                : null;
+              const targetNodeId = matchedJob?.nodeId;
+              return {
+                nodes: s.nodes.map((n) =>
+                  (targetNodeId ? n.id === targetNodeId : n.status === 'running') && n.status === 'running'
+                    ? { ...n, progress: Math.max(n.progress || 12, msg.percent || n.progress || 18), statusMessage: msg.label }
+                    : n
+                ),
+              };
+            });
           } else if (msg.type === 'queue_update') {
-            const job = msg.activeJob;
-            set((s) => ({
-              queueJobs: Array.isArray(msg.jobs) ? msg.jobs : s.queueJobs,
-              nodes:
-                job && job.status !== 'cancelled'
-                  ? s.nodes.map((n) =>
-                      n.id === job.nodeId
-                        ? { ...n, status: job.status, progress: job.progress, statusMessage: job.message }
-                        : n
-                    )
-                  : s.nodes,
-            }));
+            let completedNow = 0;
+            set((s) => {
+              const nextJobs: QueueJobItem[] = Array.isArray(msg.jobs) ? msg.jobs : s.queueJobs;
+              const rec = reconcileAllCanvases(s.nodes, s.canvases, s.activeCanvasId, nextJobs, msg.activeJob || null);
+              completedNow = rec.newlyCompleted;
+              return {
+                queueJobs: nextJobs,
+                ...(rec.changed ? { nodes: rec.nodes, canvases: rec.canvases } : {}),
+              };
+            });
+            if (completedNow > 0) get().refreshAssets();
           } else if (msg.type === 'job_cancelled' && msg.job) {
-            const job = msg.job;
-            set((s) => ({
-              queueJobs: Array.isArray(msg.jobs) ? msg.jobs : s.queueJobs,
-              nodes: s.nodes.map((n) =>
-                n.id === job.nodeId
-                  ? { ...n, status: 'idle', progress: 0, statusMessage: '' }
-                  : n
-              ),
-            }));
+            const job = msg.job as QueueJobItem;
+            set((s) => {
+              const nextJobs: QueueJobItem[] = Array.isArray(msg.jobs) ? msg.jobs : s.queueJobs;
+              const rec = reconcileAllCanvases(s.nodes, s.canvases, s.activeCanvasId, nextJobs, job);
+              return {
+                queueJobs: nextJobs,
+                ...(rec.changed ? { nodes: rec.nodes, canvases: rec.canvases } : {}),
+              };
+            });
             get().pushToast(`已停止「${job.title}」的本地渲染`, 'info');
           } else if (msg.type === 'job_completed' && msg.job) {
-            const job = msg.job;
-            set((s) => ({
-              queueJobs: Array.isArray(msg.jobs) ? msg.jobs : s.queueJobs,
-              nodes: s.nodes.map((n) =>
-                n.id === job.nodeId
-                  ? {
-                      ...n,
-                      status: 'completed',
-                      progress: 100,
-                      statusMessage: '本地渲染完成',
-                      mediaUrl: job.result?.url || n.mediaUrl,
-                      sourceMediaUrl: job.result?.sourceMediaUrl || n.sourceMediaUrl,
-                      lastFrameUrl: job.result?.lastFrameUrl || n.lastFrameUrl,
-                      duration: job.result?.mediaMeta?.duration || job.result?.meta?.durationSec || n.duration,
-                      resolution: job.result?.mediaMeta?.width
-                        ? `${job.result.mediaMeta.width}×${job.result.mediaMeta.height}`
-                        : job.result?.meta
-                          ? `${job.result.meta.width}×${job.result.meta.height}`
-                          : n.resolution,
-                    }
-                  : n
-              ),
-            }));
+            const job = msg.job as QueueJobItem;
+            set((s) => {
+              const nextJobs: QueueJobItem[] = Array.isArray(msg.jobs) ? msg.jobs : s.queueJobs;
+              const rec = reconcileAllCanvases(s.nodes, s.canvases, s.activeCanvasId, nextJobs, job);
+              return {
+                queueJobs: nextJobs,
+                ...(rec.changed ? { nodes: rec.nodes, canvases: rec.canvases } : {}),
+              };
+            });
             get().refreshAssets();
             get().pushToast(`「${job.title}」生成完成，已自动释放显存缓存`, 'success');
           } else if (msg.type === 'job_failed' && msg.job) {
-            const job = msg.job;
-            set((s) => ({
-              queueJobs: Array.isArray(msg.jobs) ? msg.jobs : s.queueJobs,
-              nodes: s.nodes.map((n) =>
-                n.id === job.nodeId
-                  ? { ...n, status: 'failed', progress: 0, statusMessage: job.error || '生成失败' }
-                  : n
-              ),
-            }));
+            const job = msg.job as QueueJobItem;
+            set((s) => {
+              const nextJobs: QueueJobItem[] = Array.isArray(msg.jobs) ? msg.jobs : s.queueJobs;
+              const rec = reconcileAllCanvases(s.nodes, s.canvases, s.activeCanvasId, nextJobs, job);
+              return {
+                queueJobs: nextJobs,
+                ...(rec.changed ? { nodes: rec.nodes, canvases: rec.canvases } : {}),
+              };
+            });
             get().pushToast(job.error || '本地生成失败', 'error');
+          } else if (msg.type === 'comfy_status' && msg.status) {
+            set({ comfy: msg.status });
           }
         } catch {
           // ignore
@@ -504,6 +732,29 @@ export const useStudioStore = create<StudioState>((set, get) => ({
           get().refreshHardware();
         }
       }, 6000);
+    }
+
+    // Safety-net 2.5s queue reconciliation poller (active ONLY while any canvas node is queued/running)
+    if (!(window as unknown as { __libtvQueueSyncTimer?: number }).__libtvQueueSyncTimer) {
+      (window as unknown as { __libtvQueueSyncTimer?: number }).__libtvQueueSyncTimer = window.setInterval(() => {
+        const s = get();
+        if (!document.hidden && hasAnyPendingNodes(s.nodes, s.canvases, s.activeCanvasId)) {
+          s.refreshQueue();
+        }
+      }, 2500);
+    }
+
+    // Re-sync immediately when returning to the tab if any node is still showing loading
+    if (!(window as unknown as { __libtvVisBound?: boolean }).__libtvVisBound) {
+      (window as unknown as { __libtvVisBound?: boolean }).__libtvVisBound = true;
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) {
+          const s = get();
+          if (hasAnyPendingNodes(s.nodes, s.canvases, s.activeCanvasId)) {
+            s.refreshQueue();
+          }
+        }
+      });
     }
   },
 
@@ -537,9 +788,27 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     set({ promptSkills: res.skills || [], skillsDir: res.skillsDir || '' });
   },
 
+  refreshCustomWorkflows: async () => {
+    const res = await api.getCustomWorkflows().catch(() => ({ workflows: [] }));
+    set({ customWorkflows: res.workflows || [] });
+  },
+
   refreshQueue: async () => {
-    const res = await api.getQueue().catch(() => ({ jobs: [] }));
-    set({ queueJobs: res.jobs || [] });
+    const res = await api.getQueue().catch(() => null);
+    if (!res) return;
+    const jobs = res.jobs || [];
+    let completedNow = 0;
+    set((s) => {
+      const rec = reconcileAllCanvases(s.nodes, s.canvases, s.activeCanvasId, jobs);
+      completedNow = rec.newlyCompleted;
+      return {
+        queueJobs: jobs,
+        ...(rec.changed ? { nodes: rec.nodes, canvases: rec.canvases } : {}),
+      };
+    });
+    if (completedNow > 0) {
+      get().refreshAssets();
+    }
   },
 
   saveLlmConfig: async (patch) => {
@@ -842,17 +1111,36 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       };
     });
 
+    const targetNodeIds = Array.from(idSet);
+    setNodesSubmitting(targetNodeIds, true);
     try {
       set((st) => ({
         queueDrawerOpen: true,
         nodes: st.nodes.map((n) =>
-          idSet.has(n.id) ? { ...n, status: 'queued', progress: 4, statusMessage: '已加入串行接力队列…' } : n
+          idSet.has(n.id) ? { ...n, status: 'queued', progress: 4, statusMessage: '已加入串行接力队列…', activeJobId: null } : n
         ),
       }));
       const res = await api.generateChain(steps);
-      set({ queueJobs: res.jobs });
+      const jobByNode = new Map<string, QueueJobItem>();
+      for (const j of res.jobs || []) {
+        if (j.nodeId) jobByNode.set(j.nodeId, j);
+      }
+      set((st) => ({
+        nodes: st.nodes.map((n) => {
+          const j = jobByNode.get(n.id);
+          return j ? { ...n, activeJobId: j.id } : n;
+        }),
+      }));
+      setNodesSubmitting(targetNodeIds, false);
+      await get().refreshQueue();
       get().pushToast(`已启动 ${res.count} 个节点的拓扑串行渲染（自动尾帧接力 + 显存清理）`, 'success');
     } catch (err) {
+      setNodesSubmitting(targetNodeIds, false);
+      set((st) => ({
+        nodes: st.nodes.map((n) =>
+          idSet.has(n.id) ? { ...n, status: 'failed', progress: 0, statusMessage: (err as Error).message, activeJobId: null } : n
+        ),
+      }));
       get().pushToast((err as Error).message, 'error');
     }
   },

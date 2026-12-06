@@ -159,7 +159,7 @@ class LocalVlmService {
     const res = await this.send({ cmd: 'vision', imagePath, system, prompt, maxTokens }, 90000);
     this.loaded = true;
     this.scheduleIdleUnload();
-    return { text: res.text, provider: `本地视觉大脑 (${this.modelName} · RTX 4080S)` };
+    return { text: res.text, provider: `本地视觉大脑 (${this.modelName})` };
   }
 
   async chatText(system, prompt, { maxTokens = 512 } = {}) {
@@ -167,7 +167,7 @@ class LocalVlmService {
     const res = await this.send({ cmd: 'text', system, prompt, maxTokens }, 90000);
     this.loaded = true;
     this.scheduleIdleUnload();
-    return { text: res.text, provider: `本地大脑 (${this.modelName} · RTX 4080S)` };
+    return { text: res.text, provider: `本地大脑 (${this.modelName})` };
   }
 
   async unload({ terminate = true } = {}) {

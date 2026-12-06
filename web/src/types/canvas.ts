@@ -162,6 +162,23 @@ export interface EditorState {
   exportedDuration?: number;
 }
 
+export interface QueueJobResult {
+  url?: string | null;
+  lastFrameUrl?: string | null;
+  sourceMediaUrl?: string | null;
+  mediaMeta?: {
+    width?: number;
+    height?: number;
+    duration?: number;
+  } | null;
+  meta?: {
+    width?: number;
+    height?: number;
+    durationSec?: number;
+    engine?: string;
+  } | null;
+}
+
 export interface QueueJobItem {
   id: string;
   chainId?: string;
@@ -174,7 +191,9 @@ export interface QueueJobItem {
   progress: number;
   message: string;
   createdAt: string;
+  promptId?: string | null;
   error?: string | null;
+  result?: QueueJobResult | null;
 }
 
 export interface CanvasTabPage {
@@ -266,6 +285,7 @@ export interface CanvasNode {
   status?: 'idle' | 'queued' | 'running' | 'completed' | 'failed';
   progress?: number;
   statusMessage?: string;
+  activeJobId?: string | null;
 
   // Decoupled domain data for Script / Director / Editor / Audio
   scriptData?: {
@@ -363,9 +383,36 @@ export interface HardwareInfo {
   };
 }
 
+export interface ComfyEndpointProfile {
+  id: string;
+  name: string;
+  mode: 'local' | 'cloud';
+  provider?: string;
+  url: string;
+  authType?: 'none' | 'bearer' | 'basic' | 'header';
+  authToken?: string;
+  customHeaderName?: string;
+  hasAuth?: boolean;
+}
+
+export interface RemoteGpuInfo {
+  name: string;
+  vramTotalMB: number;
+  vramFreeMB: number;
+  vramUsedMB: number;
+  torchVersion?: string;
+  comfyVersion?: string;
+}
+
 export interface ComfyStatus {
   connected: boolean;
   baseUrl: string;
+  mode?: 'local' | 'cloud';
+  activeProfileId?: string;
+  activeProfileName?: string;
+  activeProvider?: string;
+  remoteGpu?: RemoteGpuInfo | null;
+  profiles?: ComfyEndpointProfile[];
   stats?: unknown;
   availableModels?: {
     unets: string[];
@@ -382,4 +429,79 @@ export interface ComfyStatus {
     supportsKandinskyVideoSR?: boolean;
     supportedNodes: Record<string, boolean>;
   };
+}
+
+export interface CustomWorkflowFieldMap {
+  nodeId: string;
+  field: string;
+}
+
+export interface CustomWorkflowMappings {
+  prompt?: CustomWorkflowFieldMap | null;
+  negativePrompt?: CustomWorkflowFieldMap | null;
+  firstFrame?: CustomWorkflowFieldMap | null;
+  lastFrame?: CustomWorkflowFieldMap | null;
+  refAudio?: CustomWorkflowFieldMap | null;
+  seed?: CustomWorkflowFieldMap | null;
+  steps?: CustomWorkflowFieldMap | null;
+  width?: CustomWorkflowFieldMap | null;
+  height?: CustomWorkflowFieldMap | null;
+}
+
+export interface CustomWorkflowNodeSummary {
+  id: string;
+  classType: string;
+  title: string;
+  inputs: Array<{
+    field: string;
+    valueType: 'string' | 'number' | 'boolean';
+    sample: string | number | boolean;
+  }>;
+}
+
+export interface CustomWorkflowAnalysis {
+  kind: 'image' | 'video';
+  nodeCount: number;
+  defaultSteps: number;
+  nodes: CustomWorkflowNodeSummary[];
+  mappings: CustomWorkflowMappings;
+}
+
+export interface CustomWorkflowItem {
+  id: string;
+  presetId: string; // "custom:<id>"
+  kind: 'image' | 'video';
+  label: string;
+  tag: string;
+  desc: string;
+  defaultSteps: number;
+  nodeCount: number;
+  mappings: CustomWorkflowMappings;
+  nodes: CustomWorkflowNodeSummary[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WorkflowDepsReport {
+  comfyConnected: boolean;
+  isLocal: boolean;
+  canInstallLocally: boolean;
+  comfyDir: string;
+  modelsRoot: string;
+  missingNodes: string[];
+  missingPlugins: Array<{
+    repoUrl: string;
+    repoName: string;
+    nodes: string[];
+    installedOnDisk: boolean;
+  }>;
+  unmappedNodes: string[];
+  missingModels: Array<{
+    filename: string;
+    rawRef: string;
+    targetDir: string;
+    url?: string | null;
+    modelScopeSearchUrl: string;
+    huggingFaceSearchUrl: string;
+  }>;
 }

@@ -492,6 +492,87 @@ export const InfiniteCanvas: React.FC = () => {
           }
           placedCount += 1;
         } else if (isSkillFile) {
+          // Smart JSON classifier: never misclassify ComfyUI workflow JSONs or workflow packs as Skills!
+          if (/\.json$/i.test(file.name)) {
+            let parsedJson: Record<string, unknown> | null = null;
+            try {
+              parsedJson = JSON.parse(await file.text()) as Record<string, unknown>;
+            } catch {
+              parsedJson = null;
+            }
+
+            if (parsedJson && typeof parsedJson === 'object' && !Array.isArray(parsedJson)) {
+              // 1) Shareable Qiyu Studio workflow pack
+              if (parsedJson.format === 'qiyu-studio-workflow-pack' && Array.isArray(parsedJson.workflows)) {
+                const packRes = await api.importCustomWorkflowPack(parsedJson);
+                await useStudioStore.getState().refreshCustomWorkflows();
+                useStudioStore.getState().setSidebarTab('workflows');
+                pushToast(`已导入工作流分享包（共 ${packRes.count} 套），可在左侧「工作流」或节点模型下拉框切换`, 'success');
+                placedCount += 1;
+                continue;
+              }
+
+              // 2) ComfyUI Standard UI-Format workflow JSON OR API-Format workflow JSON
+              const looksLikeComfyUi =
+                Array.isArray(parsedJson.nodes) && (Array.isArray(parsedJson.links) || parsedJson.last_node_id !== undefined);
+              const looksLikeComfyApi =
+                !looksLikeComfyUi &&
+                Object.values(parsedJson).some(
+                  (v) =>
+                    Boolean(v) &&
+                    typeof v === 'object' &&
+                    !Array.isArray(v) &&
+                    typeof (v as Record<string, unknown>).class_type === 'string' &&
+                    Boolean((v as Record<string, unknown>).inputs)
+                );
+              if (looksLikeComfyUi || looksLikeComfyApi) {
+                const analyzed = await api.analyzeCustomWorkflow(parsedJson);
+                const a = analyzed.analysis;
+                const effectiveGraph = analyzed.promptGraph ?? parsedJson;
+                const wfLabel =
+                  file.name.replace(/\.json$/i, '').slice(0, 40) ||
+                  (a.kind === 'video' ? '自定义视频工作流' : '自定义生图工作流');
+                const savedRes = await api.saveCustomWorkflow({
+                  kind: a.kind,
+                  label: wfLabel,
+                  tag: '自定义',
+                  desc: analyzed.convertedFromUi
+                    ? `画布 JSON 自动转换导入（${a.nodeCount} 节点）`
+                    : `拖入画布自动导入（${a.nodeCount} 节点）`,
+                  defaultSteps: a.defaultSteps,
+                  mappings: a.mappings,
+                  promptGraph: effectiveGraph,
+                });
+                await useStudioStore.getState().refreshCustomWorkflows();
+                const wf = savedRes.workflow;
+                const created = addNode(wf.kind, wx - 160, wy - 100, {
+                  title: wf.label,
+                  modelPreset: wf.presetId,
+                });
+                if (created.advanced) {
+                  useStudioStore.getState().updateNode(created.id, {
+                    advanced: { ...created.advanced, steps: wf.defaultSteps },
+                  });
+                }
+                if (analyzed.missingNodes && analyzed.missingNodes.length > 0) {
+                  pushToast(
+                    `已自动转换并导入「${wf.label}」！（注意：当前 ComfyUI 缺少 ${analyzed.missingNodes.length} 个插件节点：${analyzed.missingNodes.slice(0, 3).join(', ')}）`,
+                    'info'
+                  );
+                } else {
+                  pushToast(
+                    analyzed.convertedFromUi
+                      ? `已自动将 ComfyUI 画布 JSON 转为 API 工作流「${wf.label}」并在画布创建节点！`
+                      : `已识别为 ComfyUI API 工作流「${wf.label}」并自动映射端口，已在画布创建节点！`,
+                    'success'
+                  );
+                }
+                placedCount += 1;
+                continue;
+              }
+            }
+          }
+
           const { skill } = await api.uploadPromptSkill(file);
           uploadedSkills = true;
           // If dropped directly onto an existing Image or Video node, place to its left & auto-wire!
@@ -705,7 +786,7 @@ export const InfiniteCanvas: React.FC = () => {
             </div>
             <div className="text-[15px] font-semibold text-white">松开鼠标，直接拖入画布创建节点</div>
             <div className="text-[12px] text-zinc-400">
-              支持图片 / 视频 / 音频 / <span className="text-emerald-300">.md · .txt · .json Skill 技能文件</span>（支持一次多拖；Skill 拖到图片/视频上自动连线）
+              支持图片 / 视频 / 音频 / <span className="text-sky-300">ComfyUI 工作流 .json (自动转API)</span> / <span className="text-emerald-300">.md · .txt Skill</span>（Skill 拖到图片/视频上自动连线）
             </div>
           </div>
         </div>

@@ -228,11 +228,13 @@ export const HardwareWorkflowModal: React.FC = () => {
           <div className="grid grid-cols-3 gap-3">
             <div className="rounded-2xl border border-white/[0.07] bg-[#18181A] p-3.5">
               <div className="text-[11px] text-zinc-500">GPU & 显存</div>
-              <div className="mt-1 text-[13px] font-semibold text-white">{hardware?.gpu.name || 'RTX 4080 SUPER'}</div>
+              <div className="mt-1 text-[13px] font-semibold text-white">{hardware?.gpu.name || '检测本机 GPU 中…'}</div>
               <div className="mt-1 text-[11.5px] text-sky-300">
                 {hardware ? `${(hardware.gpu.vramTotalMB / 1024).toFixed(1)} GB VRAM · 可用 ${(hardware.gpu.vramFreeMB / 1024).toFixed(1)} GB` : '检测中…'}
               </div>
-              <div className="mt-0.5 text-[10.5px] text-zinc-500">Ada sm_{hardware?.gpu.computeCap || '8.9'} · Driver {hardware?.gpu.driver || '-'}</div>
+              <div className="mt-0.5 text-[10.5px] text-zinc-500">
+                CUDA sm_{hardware?.gpu.computeCap || '-'} · Driver {hardware?.gpu.driver || '-'}
+              </div>
             </div>
 
             <div className="rounded-2xl border border-white/[0.07] bg-[#18181A] p-3.5">
@@ -240,20 +242,22 @@ export const HardwareWorkflowModal: React.FC = () => {
               <div className="mt-1 truncate text-[13px] font-semibold text-white">
                 {hardware?.cpu.model
                   ? `${hardware.cpu.model.replace(/\s+\d+-Core Processor/i, '').trim()} (${hardware.cpu.threads}T)`
-                  : 'AMD Ryzen 9 9950X (32T)'}
+                  : '检测本机 CPU 中…'}
               </div>
               <div className="mt-1 text-[11.5px] text-emerald-300">
                 {hardware ? `${hardware.ram.totalGB} GB RAM · 可用 ${hardware.ram.freeGB} GB` : '检测中…'}
               </div>
-              <div className="mt-0.5 text-[10.5px] text-zinc-400">{hardware?.tier || '16GB 显存黄金配置'}</div>
+              <div className="mt-0.5 text-[10.5px] text-zinc-400">{hardware?.tier || '正在识别硬件档位…'}</div>
             </div>
 
             <div className="flex flex-col justify-between rounded-2xl border border-white/[0.07] bg-[#18181A] p-3.5">
               <div>
                 <div className="text-[11px] text-zinc-500">本地 ComfyUI 引擎</div>
                 <div className="mt-1 flex items-center gap-1.5 text-[13px] font-semibold text-white">
-                  <span className={`h-2 w-2 rounded-full ${comfy.connected ? 'bg-emerald-400' : 'bg-amber-400'}`} />
-                  {comfy.connected ? `已连接 (${comfy.baseUrl.replace('http://', '')})` : '未启动'}
+                  <span className={`h-2 w-2 shrink-0 rounded-full ${comfy.connected ? 'bg-emerald-400' : 'bg-amber-400'}`} />
+                  <span className="truncate">
+                    {comfy.connected ? `已连接 (${comfy.baseUrl.replace(/^https?:\/\//, '')})` : '未启动'}
+                  </span>
                 </div>
               </div>
               <div className="mt-2 flex items-center gap-1.5">

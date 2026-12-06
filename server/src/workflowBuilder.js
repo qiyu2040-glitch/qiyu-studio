@@ -9,10 +9,10 @@
  */
 
 export function alignMiniMaxFrames(seconds) {
-  const raw = Math.max(5, Math.round(Number(seconds || 5) * 24));
-  let n = raw;
-  while (n % 17 !== 5) n += 1;
-  return n;
+  const clamped = Math.max(1, Math.min(15, Number(seconds || 5)));
+  const raw = Math.round(clamped * 24);
+  const k = Math.max(1, Math.round((raw - 5) / 17));
+  return k * 17 + 5;
 }
 
 export function resolveDimensions(aspect = '16:9', resolutionTier = '544P') {

@@ -98,7 +98,7 @@ export const AgentDrawer: React.FC = () => {
     {
       id: 'welcome',
       role: 'assistant',
-      text: '我是你的本地 MiniMax H3 创作Agent。告诉我你的剧情创意，我能帮你写剧本、按 RTX 4080S 16G 显存预算拆分多镜头并一键铺画布；点击右上角「API / Skill」可接入自定义满血大模型 API 与外部 .md 技能包。',
+      text: '我是你的本地 MiniMax H3 创作Agent。告诉我你的剧情创意，我能帮你写剧本、按当前显卡显存预算拆分多镜头并一键铺画布；点击右上角「API / Skill」可接入自定义满血大模型 API 与外部 .md 技能包。',
     },
   ]);
 

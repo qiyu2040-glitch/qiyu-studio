@@ -45,15 +45,131 @@ function extractComboOptions(inputSpec) {
   return [];
 }
 
+export function normalizeComfyUrl(raw = '') {
+  let u = String(raw || '').trim();
+  if (!u) return '';
+  if (!/^https?:\/\//i.test(u)) u = `http://${u}`;
+  return u.replace(/\/+$/, '');
+}
+
+export function readImageDimensionsFromBuffer(buf) {
+  if (!buf || buf.length < 24) return null;
+  // PNG: signature 89 50 4E 47 0D 0A 1A 0A, IHDR width@16, height@20 (big-endian uint32)
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    const width = buf.readUInt32BE(16);
+    const height = buf.readUInt32BE(20);
+    if (width > 0 && height > 0) return { width, height };
+  }
+  // WebP: RIFF....WEBP
+  if (buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') {
+    const chunk = buf.toString('ascii', 12, 16);
+    if (chunk === 'VP8X' && buf.length >= 30) {
+      const width = 1 + buf.readUIntLE(24, 3);
+      const height = 1 + buf.readUIntLE(27, 3);
+      if (width > 0 && height > 0) return { width, height };
+    } else if (chunk === 'VP8 ' && buf.length >= 30) {
+      const width = buf.readUInt16LE(26) & 0x3fff;
+      const height = buf.readUInt16LE(28) & 0x3fff;
+      if (width > 0 && height > 0) return { width, height };
+    } else if (chunk === 'VP8L' && buf.length >= 25) {
+      const bits = buf.readUInt32LE(21);
+      const width = (bits & 0x3fff) + 1;
+      const height = ((bits >> 14) & 0x3fff) + 1;
+      if (width > 0 && height > 0) return { width, height };
+    }
+  }
+  // JPEG: scan SOF0..SOF3 / SOF5..SOF7 / SOF9..SOF11 / SOF13..SOF15 markers
+  if (buf[0] === 0xff && buf[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 8 < buf.length) {
+      if (buf[offset] !== 0xff) break;
+      const marker = buf[offset + 1];
+      offset += 2;
+      if (marker === 0xd9 || marker === 0xda) break;
+      const segLen = buf.readUInt16BE(offset);
+      if (
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf)
+      ) {
+        if (offset + 7 <= buf.length) {
+          const height = buf.readUInt16BE(offset + 3);
+          const width = buf.readUInt16BE(offset + 5);
+          if (width > 0 && height > 0) return { width, height };
+        }
+        break;
+      }
+      if (segLen < 2) break;
+      offset += segLen;
+    }
+  }
+  return null;
+}
+
+function buildAuthHeaders(profile) {
+  if (!profile || !profile.authType || profile.authType === 'none') return {};
+  const token = String(profile.authToken || '').trim();
+  if (!token) return {};
+  if (profile.authType === 'bearer') {
+    return { Authorization: token.startsWith('Bearer ') ? token : `Bearer ${token}` };
+  }
+  if (profile.authType === 'basic') {
+    const encoded = token.includes(':') ? Buffer.from(token, 'utf8').toString('base64') : token;
+    return { Authorization: `Basic ${encoded}` };
+  }
+  if (profile.authType === 'header') {
+    const hdrName = String(profile.customHeaderName || 'X-API-Key').trim();
+    if (hdrName) return { [hdrName]: token };
+  }
+  return {};
+}
+
+function extractRemoteGpu(stats) {
+  const dev = Array.isArray(stats?.devices) ? stats.devices[0] : null;
+  if (!dev) return null;
+  const totalBytes = Number(dev.vram_total || 0);
+  const freeBytes = Number(dev.vram_free || 0);
+  const totalMB = Math.round(totalBytes / (1024 * 1024));
+  const freeMB = Math.round(freeBytes / (1024 * 1024));
+  const usedMB = Math.max(0, totalMB - freeMB);
+  return {
+    name: String(dev.name || 'Remote GPU').replace(/^cuda:\d+\s*/i, '').trim(),
+    vramTotalMB: totalMB,
+    vramFreeMB: freeMB,
+    vramUsedMB: usedMB,
+    torchVersion: stats?.system?.pytorch_version || '',
+    comfyVersion: stats?.system?.comfyui_version || '',
+  };
+}
+
 export class ComfyBridge {
-  constructor({ projectRoot, mediaDir, broadcast }) {
+  constructor({ projectRoot, mediaDir, dataDir, broadcast }) {
     this.projectRoot = projectRoot;
     this.mediaDir = mediaDir;
+    this.dataDir = dataDir || path.join(projectRoot, 'server', 'data');
+    this.endpointsPath = path.join(this.dataDir, 'comfy_endpoints.json');
     this.broadcast = broadcast;
-    this.baseUrl = process.env.COMFYUI_URL || 'http://127.0.0.1:8189';
+    this.baseUrl = normalizeComfyUrl(process.env.COMFYUI_URL || 'http://127.0.0.1:8189');
+    this.mode = 'local';
+    this.activeProfileId = 'local-default';
+    this.profiles = [
+      {
+        id: 'local-default',
+        name: '本地 ComfyUI',
+        mode: 'local',
+        provider: 'local',
+        url: normalizeComfyUrl(STUDIO_CONFIG.comfyUrl || 'http://127.0.0.1:8189'),
+        authType: 'none',
+        authToken: '',
+        customHeaderName: '',
+      },
+    ];
+    this.loadEndpoints();
     this.clientId = `libtv-h3-${uuidv4().slice(0, 8)}`;
     this.connected = false;
     this.systemStats = null;
+    this.remoteGpu = null;
     this.availableModels = {
       unets: [],
       clips: [],
@@ -82,26 +198,222 @@ export class ComfyBridge {
     this.onStageUpdate = null; // optional hook set by QueueManager
   }
 
+  loadEndpoints() {
+    try {
+      if (!fs.existsSync(this.endpointsPath)) return;
+      const raw = JSON.parse(fs.readFileSync(this.endpointsPath, 'utf8'));
+      if (Array.isArray(raw.profiles) && raw.profiles.length > 0) {
+        const hasLocal = raw.profiles.some((p) => p.id === 'local-default');
+        this.profiles = hasLocal ? raw.profiles : [this.profiles[0], ...raw.profiles];
+      }
+      if (raw.activeProfileId && this.profiles.some((p) => p.id === raw.activeProfileId)) {
+        this.activeProfileId = raw.activeProfileId;
+      }
+      const active = this.getActiveProfile();
+      this.mode = active?.mode === 'cloud' ? 'cloud' : 'local';
+      if (active?.url) this.baseUrl = normalizeComfyUrl(active.url);
+    } catch {
+      // ignore corrupted endpoint file
+    }
+  }
+
+  saveEndpoints() {
+    try {
+      fs.mkdirSync(this.dataDir, { recursive: true });
+      const tmp = `${this.endpointsPath}.tmp`;
+      fs.writeFileSync(
+        tmp,
+        JSON.stringify(
+          {
+            savedAt: new Date().toISOString(),
+            mode: this.mode,
+            activeProfileId: this.activeProfileId,
+            profiles: this.profiles,
+          },
+          null,
+          2
+        ),
+        'utf8'
+      );
+      fs.renameSync(tmp, this.endpointsPath);
+    } catch {
+      // non-fatal
+    }
+  }
+
+  getActiveProfile() {
+    return this.profiles.find((p) => p.id === this.activeProfileId) || this.profiles[0];
+  }
+
+  getRequestHeaders(extra = {}) {
+    return { ...buildAuthHeaders(this.getActiveProfile()), ...extra };
+  }
+
+  getEndpointState() {
+    const active = this.getActiveProfile();
+    return {
+      connected: this.connected,
+      mode: this.mode,
+      baseUrl: this.baseUrl,
+      activeProfileId: this.activeProfileId,
+      activeProfileName: active?.name || (this.mode === 'cloud' ? '云端 ComfyUI' : '本地 ComfyUI'),
+      activeProvider: active?.provider || 'local',
+      remoteGpu: this.remoteGpu,
+      profiles: this.profiles.map((p) => ({
+        ...p,
+        hasAuth: Boolean(p.authType && p.authType !== 'none' && p.authToken),
+      })),
+      availableModels: this.availableModels,
+    };
+  }
+
+  closeWebSocket() {
+    if (this.ws) {
+      try {
+        this.ws.close();
+      } catch {
+        // ignore
+      }
+      this.ws = null;
+    }
+  }
+
+  async testProfile({ url, authType = 'none', authToken = '', customHeaderName = '' } = {}) {
+    const cleanUrl = normalizeComfyUrl(url);
+    if (!cleanUrl) throw new Error('请输入有效的 ComfyUI 地址（如 https://xxxx.container.x-gpu.com）');
+    const headers = buildAuthHeaders({ authType, authToken, customHeaderName });
+    const t0 = Date.now();
+    try {
+      const res = await fetch(`${cleanUrl}/system_stats`, {
+        headers,
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) {
+        return {
+          ok: false,
+          latencyMs: Date.now() - t0,
+          error: `目标服务返回 HTTP ${res.status}（如平台开启了鉴权，请检查 Token / Header）`,
+        };
+      }
+      const stats = await res.json();
+      const latencyMs = Date.now() - t0;
+      const remoteGpu = extractRemoteGpu(stats);
+
+      let unetCount = 0;
+      try {
+        const or = await fetch(`${cleanUrl}/object_info/UNETLoader`, {
+          headers,
+          signal: AbortSignal.timeout(5000),
+        });
+        if (or.ok) {
+          const od = await or.json();
+          unetCount = extractComboOptions(od?.UNETLoader?.input?.required?.unet_name).length;
+        }
+      } catch {
+        // non-fatal
+      }
+
+      return { ok: true, latencyMs, url: cleanUrl, remoteGpu, unetCount };
+    } catch (err) {
+      return {
+        ok: false,
+        latencyMs: Date.now() - t0,
+        error: `连接失败：${err?.name === 'TimeoutError' ? '请求超时 (8s)，请确认云端实例已开机且端口开放' : err?.message || String(err)}`,
+      };
+    }
+  }
+
+  saveProfile(input = {}) {
+    const cleanUrl = normalizeComfyUrl(input.url);
+    if (!cleanUrl) throw new Error('请输入有效的 ComfyUI 服务地址');
+    const isLocal = input.id === 'local-default' || input.mode === 'local';
+    const existing = input.id ? this.profiles.find((p) => p.id === input.id) : null;
+    const record = {
+      id: existing ? existing.id : `ep-${uuidv4().slice(0, 8)}`,
+      name: String(input.name || existing?.name || (isLocal ? '本地 ComfyUI' : '云端算力节点')).trim().slice(0, 40),
+      mode: isLocal ? 'local' : 'cloud',
+      provider: String(input.provider || existing?.provider || (isLocal ? 'local' : 'xiangongyun')).trim(),
+      url: cleanUrl,
+      authType: input.authType || existing?.authType || 'none',
+      authToken: input.authToken !== undefined ? String(input.authToken) : existing?.authToken || '',
+      customHeaderName: input.customHeaderName !== undefined ? String(input.customHeaderName) : existing?.customHeaderName || '',
+    };
+
+    if (existing) {
+      this.profiles = this.profiles.map((p) => (p.id === existing.id ? record : p));
+    } else {
+      this.profiles.push(record);
+    }
+    this.saveEndpoints();
+    return record;
+  }
+
+  async activateProfile(id) {
+    const target = this.profiles.find((p) => p.id === id);
+    if (!target) throw new Error('未找到对应的算力配置');
+    const prevUrl = this.baseUrl;
+    this.activeProfileId = target.id;
+    this.mode = target.mode === 'cloud' ? 'cloud' : 'local';
+    this.baseUrl = normalizeComfyUrl(target.url);
+    if (prevUrl !== this.baseUrl) {
+      this.closeWebSocket();
+    }
+    this.saveEndpoints();
+    const probeRes = await this.probe();
+    this.broadcast?.({ type: 'comfy_status', status: this.getEndpointState() });
+    return { ...this.getEndpointState(), stats: probeRes.stats };
+  }
+
+  async deleteProfile(id) {
+    if (id === 'local-default') throw new Error('不能删除默认本地配置');
+    const before = this.profiles.length;
+    this.profiles = this.profiles.filter((p) => p.id !== id);
+    if (this.profiles.length === before) return this.getEndpointState();
+    if (this.activeProfileId === id) {
+      await this.activateProfile('local-default');
+    } else {
+      this.saveEndpoints();
+    }
+    return this.getEndpointState();
+  }
+
   async probe(preferredUrl) {
-    const urls = preferredUrl ? [preferredUrl, ...CANDIDATE_URLS.filter((u) => u !== preferredUrl)] : CANDIDATE_URLS;
+    const active = this.getActiveProfile();
+    const isCloud = !preferredUrl && this.mode === 'cloud';
+    const urls = preferredUrl
+      ? [normalizeComfyUrl(preferredUrl)]
+      : isCloud
+        ? [normalizeComfyUrl(active?.url || this.baseUrl)].filter(Boolean)
+        : Array.from(
+            new Set(
+              [normalizeComfyUrl(active?.url || ''), ...CANDIDATE_URLS.map(normalizeComfyUrl)].filter(Boolean)
+            )
+          );
+
+    const headers = this.getRequestHeaders();
+    const timeoutMs = isCloud ? 7000 : 2500;
+
     for (const url of urls) {
       try {
-        const res = await fetch(`${url}/system_stats`, { signal: AbortSignal.timeout(2500) });
+        const res = await fetch(`${url}/system_stats`, { headers, signal: AbortSignal.timeout(timeoutMs) });
         if (res.ok) {
           const stats = await res.json();
+          if (this.baseUrl !== url) this.closeWebSocket();
           this.baseUrl = url;
           this.connected = true;
           this.systemStats = stats;
+          this.remoteGpu = extractRemoteGpu(stats);
           await this.refreshObjectInfo();
           this.ensureWebSocket();
-          return { connected: true, baseUrl: this.baseUrl, stats, availableModels: this.availableModels };
+          return { ...this.getEndpointState(), stats };
         }
       } catch {
-        // try next port
+        // try next candidate
       }
     }
     this.connected = false;
-    return { connected: false, baseUrl: this.baseUrl, stats: null, availableModels: this.availableModels };
+    this.remoteGpu = null;
+    return { ...this.getEndpointState(), stats: null };
   }
 
   async refreshObjectInfo() {
@@ -109,9 +421,11 @@ export class ComfyBridge {
     try {
       const queries = ['UNETLoader', 'CLIPLoader', 'VAELoader', 'LoraLoaderModelOnly', 'LatentUpscaleModelLoader', 'ModelPatchLoader', ...REQUIRED_NODES];
       const supportedNodes = {};
+      const headers = this.getRequestHeaders();
+      const timeoutMs = this.mode === 'cloud' ? 6000 : 3000;
       for (const cls of queries) {
         try {
-          const r = await fetch(`${this.baseUrl}/object_info/${encodeURIComponent(cls)}`, { signal: AbortSignal.timeout(3000) });
+          const r = await fetch(`${this.baseUrl}/object_info/${encodeURIComponent(cls)}`, { headers, signal: AbortSignal.timeout(timeoutMs) });
           if (r.ok) {
             const data = await r.json();
             const spec = data[cls];
@@ -161,7 +475,8 @@ export class ComfyBridge {
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) return;
     const wsUrl = this.baseUrl.replace(/^http/, 'ws') + `/ws?clientId=${this.clientId}`;
     try {
-      const ws = new WebSocket(wsUrl);
+      const headers = this.getRequestHeaders();
+      const ws = Object.keys(headers).length > 0 ? new WebSocket(wsUrl, { headers }) : new WebSocket(wsUrl);
       this.ws = ws;
       ws.on('message', (raw) => {
         if (typeof raw !== 'string' && !(raw instanceof Buffer)) return;
@@ -259,8 +574,9 @@ export class ComfyBridge {
   async interrupt() {
     let ok = false;
     if (this.connected) {
+      const headers = this.getRequestHeaders();
       try {
-        const r = await fetch(`${this.baseUrl}/interrupt`, { method: 'POST', signal: AbortSignal.timeout(4000) });
+        const r = await fetch(`${this.baseUrl}/interrupt`, { method: 'POST', headers, signal: AbortSignal.timeout(5000) });
         ok = r.ok;
       } catch {
         // ignore
@@ -268,9 +584,9 @@ export class ComfyBridge {
       try {
         await fetch(`${this.baseUrl}/queue`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: this.getRequestHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({ clear: true }),
-          signal: AbortSignal.timeout(3000),
+          signal: AbortSignal.timeout(5000),
         });
       } catch {
         // ignore
@@ -289,9 +605,9 @@ export class ComfyBridge {
     try {
       const r = await fetch(`${this.baseUrl}/free`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.getRequestHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ unload_models: unloadModels, free_memory: freeMemory }),
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(6000),
       });
       return r.ok;
     } catch {
@@ -309,8 +625,9 @@ export class ComfyBridge {
     form.append('overwrite', 'true');
     const res = await fetch(`${this.baseUrl}/upload/image`, {
       method: 'POST',
+      headers: this.getRequestHeaders(),
       body: form,
-      signal: AbortSignal.timeout(60000),
+      signal: AbortSignal.timeout(this.mode === 'cloud' ? 120000 : 60000),
     });
     if (!res.ok) throw new Error(`上传素材至 ComfyUI 失败: HTTP ${res.status}`);
     const data = await res.json();
@@ -326,9 +643,9 @@ export class ComfyBridge {
 
     const res = await fetch(`${this.baseUrl}/prompt`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: this.getRequestHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ prompt: promptGraph, client_id: this.clientId }),
-      signal: AbortSignal.timeout(20000),
+      signal: AbortSignal.timeout(this.mode === 'cloud' ? 30000 : 20000),
     });
     const payload = await res.json();
     if (!res.ok || payload.error || (payload.node_errors && Object.keys(payload.node_errors).length > 0)) {
@@ -344,7 +661,10 @@ export class ComfyBridge {
           return;
         }
         try {
-          const hr = await fetch(`${this.baseUrl}/history/${promptId}`, { signal: AbortSignal.timeout(4000) });
+          const hr = await fetch(`${this.baseUrl}/history/${promptId}`, {
+            headers: this.getRequestHeaders(),
+            signal: AbortSignal.timeout(this.mode === 'cloud' ? 8000 : 4000),
+          });
           if (hr.ok) {
             const hdata = await hr.json();
             const statusObj = hdata[promptId]?.status;
@@ -391,7 +711,10 @@ export class ComfyBridge {
     // Fetch history & download generated media locally (prioritize Save* output nodes, skip LoadVideo/LoadImage input previews)
     let histJson;
     try {
-      const histRes = await fetch(`${this.baseUrl}/history/${promptId}`, { signal: AbortSignal.timeout(15000) });
+      const histRes = await fetch(`${this.baseUrl}/history/${promptId}`, {
+        headers: this.getRequestHeaders(),
+        signal: AbortSignal.timeout(this.mode === 'cloud' ? 25000 : 15000),
+      });
       histJson = await histRes.json();
     } catch (err) {
       throw new Error(`无法读取 ComfyUI 渲染产物 (${err.message || err})，请检查 ComfyUI 服务是否正常运行`);
@@ -420,28 +743,47 @@ export class ComfyBridge {
 
     candidates.sort((a, b) => b.priority - a.priority);
     const downloaded = [];
-    for (const { item, itemType } of candidates) {
+    for (const { item, itemType, isSaveNode, priority } of candidates) {
       const qs = new URLSearchParams({
         filename: item.filename,
         subfolder: item.subfolder || '',
         type: itemType,
       });
-      const fileRes = await fetch(`${this.baseUrl}/view?${qs.toString()}`);
+      const fileRes = await fetch(`${this.baseUrl}/view?${qs.toString()}`, {
+        headers: this.getRequestHeaders(),
+        signal: AbortSignal.timeout(this.mode === 'cloud' ? 90000 : 30000),
+      });
       if (fileRes.ok) {
         const arr = Buffer.from(await fileRes.arrayBuffer());
         const ext = path.extname(item.filename) || '.mp4';
         const localName = `comfy_${uuidv4().slice(0, 8)}${ext}`;
         const dest = path.join(this.mediaDir, localName);
         fs.writeFileSync(dest, arr);
+        const mediaType = /\.(mp4|webm|mov|mkv)$/i.test(ext) ? 'video' : /\.(wav|mp3|flac|ogg)$/i.test(ext) ? 'audio' : 'image';
+        const dims = mediaType === 'image' ? readImageDimensionsFromBuffer(arr) : null;
         downloaded.push({
           localName,
           url: `/media/${localName}`,
           fullPath: dest,
           originalFilename: item.filename,
-          mediaType: /\.(mp4|webm|mov|mkv)$/i.test(ext) ? 'video' : /\.(wav|mp3|flac|ogg)$/i.test(ext) ? 'audio' : 'image',
+          mediaType,
+          width: dims?.width || 0,
+          height: dims?.height || 0,
+          _tier: (isSaveNode ? 100 : 0) + (itemType === 'output' ? 50 : 0),
+          _priority: priority,
         });
       }
     }
+
+    // Within the same output tier (e.g. multiple SaveImage nodes in an upscaling workflow),
+    // prefer the highest-resolution output so the final upscaled image wins over intermediate saves!
+    downloaded.sort((a, b) => {
+      if (b._tier !== a._tier) return b._tier - a._tier;
+      const areaA = (a.width || 0) * (a.height || 0);
+      const areaB = (b.width || 0) * (b.height || 0);
+      if (areaB !== areaA) return areaB - areaA;
+      return b._priority - a._priority;
+    });
 
     return { promptId, files: downloaded };
   }
@@ -459,9 +801,11 @@ export class ComfyBridge {
       checkedNodes: [],
     };
     if (!this.connected) return report;
+    const headers = this.getRequestHeaders();
+    const timeoutMs = this.mode === 'cloud' ? 6000 : 3000;
     for (const t of nodeTypes) {
       if (t === 'MarkdownNote') continue;
-      const r = await fetch(`${this.baseUrl}/object_info/${encodeURIComponent(t)}`, { signal: AbortSignal.timeout(3000) });
+      const r = await fetch(`${this.baseUrl}/object_info/${encodeURIComponent(t)}`, { headers, signal: AbortSignal.timeout(timeoutMs) });
       const ok = r.ok && Boolean((await r.json())[t]);
       report.checkedNodes.push({ type: t, available: ok });
       if (!ok) report.missingNodes.push(t);
