@@ -1,3 +1,4 @@
+import {PackButton} from './Maintenance';
 import {recordDownload} from './DownloadHistory';
 import { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
@@ -223,6 +224,7 @@ function Library({ insert }: { insert?: (v: string) => void }) {
         <p>按清单中的组 ID 和序号合并。非方形图片会居中裁切至 160 × 160。</p>
         <div className="flex flex-wrap items-center gap-2">
           {select}
+          <PackButton action="expressions" onDone={()=>void refresh()}/>
           <label className={button + ' cursor-pointer bg-sky-600 text-white'}>
             导入表情包
             <input

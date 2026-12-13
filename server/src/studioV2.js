@@ -139,7 +139,7 @@ export function installV2(app, a, q, bridge, w, config, zip) {
   const python = async (...args) => {
     try {
       const r = await promisify(execFile)(
-        config.pythonExe,
+        (args[0]==='export'||args[0]==='import') ? config.toolsPython || config.pythonExe : config.pythonExe,
         [path.join(config.projectRoot, 'server/src/studio_archive.py'), ...args],
         { windowsHide: true, timeout: 600000 },
       );

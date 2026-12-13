@@ -15,7 +15,7 @@ import { STUDIO_CONFIG } from './config.js';
 import { auditStoryboardForH3 } from './storyboardAudit.js';
 
 const execFileAsync = promisify(execFile);
-const PYTHON_EXE = STUDIO_CONFIG.pythonExe;
+const PYTHON_EXE = STUDIO_CONFIG.toolsPython;
 
 const SHOT_SCALES = ['远景 Establishing', '全景 Wide', '中景 Medium', '中近景 Medium Close-Up', '特写 Close-Up', '推轨跟拍 Tracking'];
 const CAMERA_MOVES = [
@@ -1099,7 +1099,7 @@ ratio = w / max(1, h)
 aspect = '9:16 竖屏特写构图' if ratio < 0.8 else ('1:1 方形居中构图' if ratio < 1.15 else '16:9 宽银幕电影构图')
 print(json.dumps({'width': w, 'height': h, 'tone': tone, 'lighting': lighting, 'aspect': aspect}, ensure_ascii=False))
 `;
-    const { stdout } = await execFileAsync(PYTHON_EXE, ['-c', pyCode, imagePath], { timeout: 10000 });
+    const { stdout } = await execFileAsync(PYTHON_EXE, ['-X','utf8','-c', pyCode, imagePath], { timeout: 10000 });
     stats = JSON.parse(stdout.trim());
   } catch {
     // ignore

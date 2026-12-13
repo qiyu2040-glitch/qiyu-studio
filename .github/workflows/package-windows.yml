@@ -1,0 +1,28 @@
+name: Windows release archives
+on:
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: Numeric GitHub draft release ID
+        type: string
+        required: true
+permissions:
+  contents: write
+jobs:
+  package:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.16.0'
+      - run: npm ci --prefix web --no-audit --no-fund && npm run build --prefix web
+      - run: python3 -m pip install --user requests --break-system-packages
+      - run: python3 scripts/package_release.py "$RUNNER_TEMP/archives"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          QIYU_DRAFT: ${{ inputs.draft }}

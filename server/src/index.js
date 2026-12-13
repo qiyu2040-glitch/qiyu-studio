@@ -1,3 +1,4 @@
+import { maintenance } from './maintenance.js';
 import {gallery} from './gallery.js'
 import {installV2} from './studioV2.js'
 import {localStudio,applyPorts,inspectGraph} from './localStudio.js';
@@ -70,7 +71,7 @@ import { synthesizeVoiceover, synthesizeBatchVoiceover, TTS_VOICES } from './tts
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PYTHON_EXE = STUDIO_CONFIG.pythonExe;
+const PYTHON_EXE = STUDIO_CONFIG.toolsPython;
 
 const DATA_DIR = path.join(PROJECT_ROOT, 'server', 'data');
 const SKILLS_DIR = path.join(PROJECT_ROOT, 'skills');
@@ -1395,6 +1396,7 @@ const zipUpload = multer({
 });
 
 installV2(app,assetStore,queueManager,comfyBridge,customWorkflowStore,STUDIO_CONFIG,zipUpload)
+maintenance(app,{queueManager,agentTaskManager,comfyBridge,config:STUDIO_CONFIG,releaseVersion,server})
 gallery(app,assetStore,STUDIO_CONFIG)
 
 app.get('/api/backup/export-zip', async (_req, res) => {

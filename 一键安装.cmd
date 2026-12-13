@@ -1,6 +1,8 @@
 @echo off
 setlocal
 chcp 65001 >nul
+if exist "%~dp0.qiyu-maintenance\pending.json" goto :online
+if not exist "%~dp0runtime\release.json" goto :online
 echo ============================================================
 echo   Qiyu Studio Setup ^(Windows x64^)
 echo ============================================================
@@ -36,3 +38,8 @@ echo.
 echo [ERROR] Setup stopped with exit code %studio_exit%. See the error above.
 pause
 exit /b %studio_exit%
+
+:online
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\Maintain-Studio.ps1" -Action install
+if errorlevel 1 pause
+exit /b %errorlevel%

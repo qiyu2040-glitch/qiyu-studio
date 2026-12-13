@@ -1,3 +1,4 @@
+import {Maintenance} from './Maintenance';
 import {Gallery} from './Gallery'
 import {Locations,ExpressionSettings} from './StudioExtras';
 import React, { useEffect, useState } from 'react';
@@ -28,7 +29,7 @@ import { useStudioStore } from '../store/studioStore';
 import { api } from '../services/api';
 import type { CacheSettings } from '../types/canvas';
 
-export type SettingsModalTab = 'expressions' | 'autosave' | 'vram' | 'canvas' | 'engine';
+export type SettingsModalTab = 'expressions' | 'autosave' | 'vram' | 'canvas' | 'engine' | 'maintenance';
 
 interface SettingsModalProps {
   open: boolean;
@@ -218,6 +219,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   const navItems: Array<{ id: SettingsModalTab; label: string; Icon: React.ComponentType<{ className?: string }> }> = [
+    { id:'maintenance',label:'更新与修复',Icon:Download },
     { id:'expressions',label:'表情与图库',Icon:SlidersHorizontal },
     { id: 'autosave', label: '自动保存与目录', Icon: Clock },
     { id: 'vram', label: '显存与缓存', Icon: Eraser },
@@ -276,6 +278,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           {/* Right Content Panel */}
           <div className="flex-1 overflow-y-auto p-5 text-[12px] space-y-4">
             {/* TAB 1: AUTOSAVE & PATHS */}
+            {tab==='maintenance'&&<Maintenance/>}
             {tab==='expressions'&&<><Gallery/><ExpressionSettings/></>}
             {tab === 'autosave' && (
               <>

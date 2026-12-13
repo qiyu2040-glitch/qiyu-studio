@@ -1,3 +1,4 @@
+import {PackButton} from './Maintenance';
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { BookImage, ChevronLeft, ChevronRight, Heart, Search, Upload, X, Copy } from 'lucide-react';
@@ -436,7 +437,8 @@ function Browser({ node, add, insert, count = 0, close }: Props & { close: () =>
                     <div className="g-empty-icon">
                       <BookImage size={26} />
                     </div>
-                    <h3>尚未导入本地参考图库包</h3>
+                    <h3>安装本地参考图库</h3>
+                    <PackButton action="gallery" onDone={()=>refresh(r=>r+1)}/>
                     <p>
                       本地参考图库包含 6,162 条素材（姿势、深度图、肖像、穿搭、历史服饰与二次元词条，约 1.1 GB）。源码版用户可自行选择 <code>Qiyu-Gallery-Pack.zip</code> 后导入。完整版请确认 assets/gallery 已完整解压。
                     </p>

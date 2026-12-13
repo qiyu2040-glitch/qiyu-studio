@@ -1,6 +1,6 @@
 {
   "name": "qiyu-studio",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "private": true,
   "description": "Qiyu Studio — Local ComfyUI + MiniMax H3 Infinite Canvas AI Video & Storyboard Workstation",
   "scripts": {

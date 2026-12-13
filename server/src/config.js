@@ -75,7 +75,7 @@ function resolveBinary(envKey, fallbackCmd) {
   const custom = process.env[envKey];
   if (custom && fs.existsSync(custom)) return custom;
   const exe = process.platform === 'win32' ? fallbackCmd + '.exe' : fallbackCmd;
-  const dirs = [path.join(PROJECT_ROOT,'ffmpeg','bin'),path.join(PROJECT_ROOT,'ffmpeg'),
+  const dirs = [path.join(PROJECT_ROOT,'runtime','ffmpeg','bin'),path.join(PROJECT_ROOT,'ffmpeg','bin'),path.join(PROJECT_ROOT,'ffmpeg'),
     process.env.FFMPEG_PATH && path.dirname(process.env.FFMPEG_PATH),
     comfyDir && path.join(comfyDir,'ffmpeg','bin'),comfyDir && path.join(comfyDir,'..','ffmpeg','bin'),comfyDir && path.dirname(comfyDir)];
   for (const dir of dirs.filter(Boolean)) {
@@ -92,6 +92,7 @@ export const STUDIO_CONFIG = {
   comfyDir,
   comfyExtraArgs: process.env.COMFYUI_EXTRA_ARGS || '',
   pythonExe: resolvePythonExe(),
+  toolsPython: fs.existsSync(path.join(PROJECT_ROOT,'runtime','python','python.exe')) ? path.join(PROJECT_ROOT,'runtime','python','python.exe') : resolvePythonExe(),
   modelsRoot: resolveModelsRoot(),
   ffmpegPath: resolveBinary('FFMPEG_PATH', 'ffmpeg'),
   ffprobePath: resolveBinary('FFPROBE_PATH', 'ffprobe'),

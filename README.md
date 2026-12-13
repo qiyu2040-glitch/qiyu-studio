@@ -2,13 +2,19 @@
 
 基于本地 ComfyUI 的无限画布工作台。可以在同一个项目里拆分剧本、组织角色和参考图、批量生成分镜，并把结果送入时间线。
 
-**版本 2.0.1 · 源码版**　[升级与备份](./docs/UPGRADE.md) · [开发说明](./DEV_NOTES.md) · [MIT 许可](./LICENSE)
+**版本 2.1.0**　[下载 Windows x64 完整版](https://github.com/qiyu2040-glitch/qiyu-studio/releases/download/v2.1.0/Qiyu-Studio-v2.1.0-Win-x64-Full.zip) · [老用户升级工具](https://github.com/qiyu2040-glitch/qiyu-studio/releases/latest/download/Qiyu-Setup.zip) · [升级与备份](./docs/UPGRADE.md) · [开发说明](./DEV_NOTES.md) · [MIT 许可](./LICENSE)
 
-## 从这里开始
+## Windows 用户从这里开始
 
-1. 下载源码 ZIP 并完整解压，或克隆仓库。建议使用 Node.js 22 或 24，安装时保留 npm。
-2. Windows 用户双击「一键安装.cmd」，等待依赖安装和前端构建完成。首次安装需能访问 npm。命令行用户可执行下方命令。
-3. 启动自己的 ComfyUI，再双击「启动工作台.cmd」，浏览器默认访问 http://127.0.0.1:3090 。未连接引擎时可以编辑画布。
+- **全新安装**　下载上面的完整版，完整解压到可写的短路径，例如 `D:\Qiyu`，启动自己的 ComfyUI，双击「启动工作台.cmd」。浏览器默认访问 http://127.0.0.1:3090 。初次启动自动离线安装图片组件。
+- **升级 1.x 或 2.0.x**　先保存并关闭旧版工作台后台。将升级工具单独解压，双击「安装或升级到指定目录.cmd」，选择原来有「启动工作台.cmd」的文件夹。不要直接合并覆盖两个安装包。工具需要联网访问 GitHub。
+- **以后更新**　打开「系统设置 → 更新与修复」，可检查更新、一键升级、修复运行组件或补齐图库与表情。旧版备份留在本地，回退只切换程序。
+
+完整版已含 Node.js、Windows 图片组件、FFmpeg、FFprobe、独立文档 Python、参考图库和表情包。工作台安装不会向 ComfyUI 的 Python 写入依赖。生成仍由自己的 ComfyUI、模型及对应节点完成。第三方工作流可能要另装插件，联网 AI 服务需自行配置。
+
+## 开发者源码安装
+
+GitHub 的 Code → Download ZIP 和 Source code 是源码。Windows 源码目录双击「一键安装.cmd」可联网切换到整合版。保留源码开发模式请安装 Node.js 22 或 24 及 npm，使用以下命令。
 
 ~~~sh
 git clone https://github.com/qiyu2040-glitch/qiyu-studio.git
@@ -19,7 +25,7 @@ npm start
 
 命令行方式只启动工作台。使用 Windows 启动器自动拉起 ComfyUI 时，可复制 `.env.example` 为 `.env` 并填写 `COMFYUI_DIR` 和 `COMFYUI_PYTHON`。已有 `.env` 请保留。引擎使用其他地址时填写 `COMFYUI_URL`。
 
-## 2.0.1 有哪些变化
+## 画布主要功能
 
 - 首页与项目管理支持多画布、历史版本、自动保存及项目迁移。
 - 画布支持组合拖动、提示词引用、缩放预览、参考图库、表情库和同景对照。
@@ -27,7 +33,7 @@ npm start
 - 可以调整工作流参数、检查缺失模型和插件，使用渲染队列、任务重试和结果预览。
 - 启动器会检查图片处理组件、端口及运行目录。关闭时保留用户单独启动的 ComfyUI。
 
-## 选配资源
+## 源码模式与可选服务
 
 | 功能 | 需要准备的内容 |
 | --- | --- |

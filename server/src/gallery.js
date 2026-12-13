@@ -14,9 +14,12 @@ export function gallery(app, assets, config) {
   const builtin = path.join(config.projectRoot || assets.dataDir, 'assets', 'gallery');
   const localPath = name => path.join(dir, name.slice(0, 2), name);
   const filePath = name => fs.existsSync(localPath(name)) ? localPath(name) : path.join(builtin, name.slice(0, 2), name);
+  let lastSource;
   function load() {
-    if (!catalog) {
-      const source = fs.existsSync(index) ? index : path.join(builtin, 'index.json');
+    const source = fs.existsSync(index) ? index : path.join(builtin, 'index.json');
+    const stamp = source + ':' + fs.statSync(source,{throwIfNoEntry:false})?.mtimeMs;
+    if (!catalog || stamp!==lastSource) {
+      lastSource=stamp;
       if (!fs.existsSync(source)) return { summary: null, rows: [] };
       const { summary, entries } = JSON.parse(fs.readFileSync(source, 'utf8'));
       const extras=readExtras();
@@ -264,7 +267,7 @@ export function gallery(app, assets, config) {
       try {
         if (err || !req.file) throw Error(err?.message || '请选择图库 ZIP');
         const { stdout } = await promisify(execFile)(
-          config.pythonExe,
+          config.toolsPython || config.pythonExe,
           [path.join(config.projectRoot, 'server/src/gallery_import.py'), req.file.path, dir],
           { windowsHide: true, timeout: 600000 },
         );

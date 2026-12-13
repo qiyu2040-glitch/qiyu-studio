@@ -12,7 +12,7 @@ foreach ($dir in @($server, $web)) {
 if ($portable) {
     $release = Get-Content -LiteralPath (Join-Path $runtime 'release.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     $node = Join-Path $runtime 'node.exe'
-    if (!(Test-Path -LiteralPath $node)) { throw '缺少 runtime\node.exe，请重新完整解压 Windows x64 整合包。' }
+    if (!(Test-Path -LiteralPath $node)) { throw '缺少 runtime\node.exe，请运行「更新与修复.cmd」。' }
     $env:Path = "$runtime;$env:Path"
 } else {
     $node = (Get-Command node.exe -ErrorAction SilentlyContinue).Source
@@ -37,7 +37,7 @@ if ($portable) {
     foreach ($file in $release.files.PSObject.Properties) {
         $full = Join-Path $root $file.Name
         if (!(Test-Path -LiteralPath $full -PathType Leaf) -or (Get-FileHash -LiteralPath $full -Algorithm SHA256).Hash -ne $file.Value) {
-            throw "整合包不完整或混入其他版本：$($file.Name)。请重新完整解压，选择替换所有同名文件。"
+            throw "整合包不完整或混入其他版本：$($file.Name)。请关闭工作台并运行「更新与修复.cmd」，不要混合覆盖。"
         }
     }
     $modules = Join-Path $server 'node_modules'

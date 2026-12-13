@@ -98,7 +98,10 @@ export function expressions(app, data, root, assets) {
   );
   app.post(
     '/api/expressions/repair',
-    route(async (_, res) => res.json({ count: await merge(readPack(builtin), true) })),
+    route(async (_, res) => {
+      if (!fs.existsSync(builtin)) return res.status(409).json({error:'请先在系统设置 → 更新与修复下载表情包。'});
+      res.json({ count: await merge(readPack(builtin), true) });
+    }),
   );
   app.post(
     '/api/expressions/custom',
