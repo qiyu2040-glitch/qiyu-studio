@@ -53,7 +53,8 @@ def download(file, expected, url=None):
                 with requests.get(url, headers=auth, stream=True, timeout=100) as response:
                     response.raise_for_status()
                     with file.open('wb') as dest:
-                        shutil.copyfileobj(response.raw, dest, 1024*1024)
+                        for block in response.iter_content(1024*1024):
+                            dest.write(block)
                 if sha(file) == expected:
                     break
             except requests.RequestException:
@@ -102,7 +103,7 @@ ff = download(base/'ffmpeg.zip','b9bbbb3acece000cbeec994f856649354e52c773807841e
 node = download(base/'node.exe','b3094d0b49f9ad602262a9921551737bb97637c05dd357a06ae98188d7290aa3',
                 'https://nodejs.org/dist/v24.16.0/win-x64/node.exe')
 license_file = download(base/'node-LICENSE.txt','4573185d56580da2b890ba34a85a409257640f1c5632eade4300137266194d18',
-                        'https://raw.githubusercontent.com/nodejs/node/v24.16.0/LICENSE')
+                        None if 'node-LICENSE.txt' in remote else 'https://raw.githubusercontent.com/nodejs/node/v24.16.0/LICENSE')
 
 def add(z, name, data, compress=True):
     from zipfile import ZipInfo
