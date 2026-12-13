@@ -225,7 +225,7 @@ export const SkillPanel: React.FC<Props> = ({ node, onClose }) => {
                     onClick={() => applySkillItem(sk)}
                     className={`group cursor-pointer rounded-xl border p-2.5 transition-all ${
                       active
-                        ? 'border-emerald-400/55 bg-emerald-500/12'
+                        ? 'border-emerald-400/55 bg-emerald-500/[0.12]'
                         : 'border-white/[0.06] bg-white/[0.02] hover:border-white/[0.15] hover:bg-white/[0.05]'
                     }`}
                   >

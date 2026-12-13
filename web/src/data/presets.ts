@@ -1,4 +1,4 @@
-import type { NodeKind } from '../types/canvas';
+import type { NodeKind, PresetSelection } from '../types/canvas';
 
 export interface VisualPresetOption {
   id: string;
@@ -96,22 +96,109 @@ export const VIDEO_PRESET_CATEGORIES: PresetCategory[] = [
 
 export const IMAGE_PRESET_CATEGORIES = VIDEO_PRESET_CATEGORIES.slice(0, 3);
 
-export const VIDEO_MODEL_PRESETS = [
-  { id: 'h3-cinema-pro', label: 'H3 电影满血 · 原生768P 20步', tag: '原生画质天花板', steps: 20, desc: '官方原版 20 步无蒸馏 + 原生 1344×768 (0.98MP) + beta 参考调度 + max 2048px 参考图 + sol-attn 稀疏加速 + CRF 17（544P/480P 自动二阶段 3D Latent 重绘至 768P，比纯像素超分更保五官）' },
-  { id: 'h3-fl2va-quality20', label: 'MiniMax H3 · 20步原版精修', tag: '无蒸馏原版', steps: 20, desc: '纯原版 20 步无加速 LoRA + beta 参考调度 + sol-attn 稀疏加速 + CRF 17 高码率，原生分辨率直出（强烈建议配 768P · 5s–8s）' },
-  { id: 'h3-fl2va-turbo8', label: 'MiniMax H3 · 8步Turbo', tag: '快速出片', steps: 8, desc: '本地 FL2VA INT8 + 8步 Turbo LoRA + Sparse 加速，适合单图/首尾帧快速试片' },
-  { id: 'h3-singularity', label: 'H3 Singularity Ref v2 · 20步', tag: '社区精调20步', steps: 20, desc: '社区 Singularity Ref2VA v2 INT8 完整 20 步无蒸馏采样 + max 参考图' },
-  { id: 'h3-singularity-pika', label: 'Pika H3 Flex · 6步快速预览', tag: '仅限快速预览', steps: 6, desc: 'Pika 6步 LCM 蒸馏（速度约2分钟，但长镜头与剧烈打斗易发软；追求质感请用第1档 原生768P 20步电影满血）' },
-  { id: 'h3-ref2va-turbo4', label: 'H3 Ref2VA · 4步极速抽卡', tag: '抽卡测构图', steps: 4, desc: '多图参考 4 步极速抽卡，仅推荐用于快速测试构图与站位' },
-  { id: 'h3-fl2va-turbo4', label: 'MiniMax H3 · 4步极速抽卡', tag: '抽卡测构图', steps: 4, desc: '本地 FL2VA 4 步极速抽卡，仅推荐用于快速测提示词' },
-  { id: 'h3-hybrid', label: 'H3 Hybrid · 双模融合', tag: 'FL2VA+Ref', steps: 8, desc: '本地 b25-49 INT8 融合权重，兼顾首尾帧与参考一致性' },
+export interface ResolvedPresetEntry {
+  key: PresetCategory['key'];
+  categoryLabel: string;
+  label: string;
+  promptToken: string;
+  swatch: string;
+}
+
+export function resolvePresetPromptTokens(presets?: PresetSelection): {
+  entries: ResolvedPresetEntry[];
+  joinedTokens: string;
+} {
+  if (!presets) return { entries: [], joinedTokens: '' };
+  const entries: ResolvedPresetEntry[] = [];
+  for (const cat of VIDEO_PRESET_CATEGORIES) {
+    const pickedLabel = presets[cat.key];
+    if (!pickedLabel) continue;
+    const opt = cat.options.find((o) => o.label === pickedLabel);
+    if (!opt) continue;
+    entries.push({
+      key: cat.key,
+      categoryLabel: cat.label,
+      label: opt.label,
+      promptToken: opt.promptToken,
+      swatch: opt.swatch,
+    });
+  }
+  return {
+    entries,
+    joinedTokens: entries.map((e) => e.promptToken).join(', '),
+  };
+}
+
+export function stripPresetTokenFromPrompt(prompt: string, catKey: PresetCategory['key']): string {
+  if (!prompt) return prompt;
+  const cat = VIDEO_PRESET_CATEGORIES.find((c) => c.key === catKey);
+  if (!cat) return prompt;
+  let out = prompt;
+  for (const opt of cat.options) {
+    if (!out.includes(opt.promptToken)) continue;
+    const escaped = opt.promptToken.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    out = out.replace(new RegExp(`(?:[，,]\\s*)?${escaped}(?:\\s*[，,])?`, 'g'), (match, offset, str) => {
+      const before = str.slice(0, offset).trim();
+      const after = str.slice(offset + match.length).trim();
+      return before && after ? '，' : '';
+    });
+  }
+  return out.replace(/^[，,\s]+|[，,\s]+$/g, '').trim();
+}
+
+export interface BuiltinModelPreset {
+  id: string;
+  label: string;
+  tag: string;
+  steps: number;
+  desc: string;
+  featured?: boolean;
+}
+
+export const VIDEO_MODEL_PRESETS: BuiltinModelPreset[] = [
+  {
+    id: 'h3-fl2va-turbo8',
+    label: 'MiniMax H3 · 8步快速',
+    tag: '默认推荐',
+    steps: 8,
+    featured: true,
+    desc: '8 步 Turbo 快速出片，兼顾单图/首尾帧与文生视频，通用低显存首选',
+  },
+  {
+    id: 'h3-cinema-pro',
+    label: 'MiniMax H3 · 20步精修',
+    tag: '高清电影',
+    steps: 20,
+    featured: true,
+    desc: '20 步无蒸馏原生高画质采样 + beta 参考调度，适合成片精修（建议 768P · 5s–8s）',
+  },
+  { id: 'h3-fl2va-quality20', label: 'MiniMax H3 · 20步原版', tag: '无蒸馏原版', steps: 20, desc: '纯原版 20 步无加速 LoRA 直出，适合对质感要求极高的单镜精修' },
+  { id: 'h3-singularity', label: 'H3 Singularity Ref v2 · 20步', tag: '社区精调', steps: 20, desc: '社区 Singularity Ref2VA v2 INT8 20 步多图参考采样' },
+  { id: 'h3-singularity-pika', label: 'Pika H3 Flex · 6步预览', tag: '快速预览', steps: 6, desc: 'Pika 6 步 LCM 蒸馏，适合快速看构图和运镜节奏' },
+  { id: 'h3-ref2va-turbo4', label: 'H3 Ref2VA · 4步抽卡', tag: '抽卡测构图', steps: 4, desc: '多图参考 4 步极速抽卡，仅推荐用于快速测试构图与站位' },
+  { id: 'h3-fl2va-turbo4', label: 'MiniMax H3 · 4步抽卡', tag: '抽卡测构图', steps: 4, desc: 'FL2VA 4 步极速抽卡，仅推荐用于快速测试提示词' },
+  { id: 'h3-hybrid', label: 'H3 Hybrid · 双模融合', tag: 'FL2VA+Ref', steps: 8, desc: 'b25-49 INT8 融合权重，兼顾首尾帧与参考一致性' },
 ];
 
-export const IMAGE_MODEL_PRESETS = [
-  { id: 'moss-sft-int8', label: 'MOSS Image · INT8', tag: '文生图极速', steps: 24, desc: '本地模型库 5.04G INT8 + Qwen3.5-9B，中文海报/角色文生图极速低显存 (~8.8G)' },
-  { id: 'moss-sft-bf16-hq', label: 'MOSS BF16 + 观澜 · 电影生图', tag: '电影首帧推荐', steps: 32, desc: 'BF16 全精度 + 观澜电影质感 LoRA + Qwen3.5 9B INT8 + 全精度 Flux2 VAE，给 H3 做高质量首帧锚点' },
-  { id: 'moss-sft-bf16', label: 'MOSS Image · BF16', tag: '文生图全精', steps: 25, desc: '本机 9.47G 全精度 BF16 + Flux2 VAE，原生无滤镜高写实' },
-  { id: 'h3-image-int8', label: 'MiniMax H3 Image', tag: '文生/图生双能', steps: 16, desc: '本机 19.54G 原生模型，同时支持高质量文生图 (T2I) 与 <Picture 1..N> 图生图编辑' },
+export const IMAGE_MODEL_PRESETS: BuiltinModelPreset[] = [
+  {
+    id: 'moss-sft-int8',
+    label: 'MOSS Image · INT8',
+    tag: '默认极速',
+    steps: 24,
+    featured: true,
+    desc: '轻量化 INT8 中文生图，低显存快速生成角色与场景首帧',
+  },
+  {
+    id: 'h3-image-int8',
+    label: 'MiniMax H3 Image',
+    tag: '文生/图生',
+    steps: 16,
+    featured: true,
+    desc: '原生生图与 <Picture 1..N> 多图一致性参考编辑双能模型',
+  },
+  { id: 'moss-sft-bf16-hq', label: 'MOSS BF16 + 观澜 · 电影生图', tag: '电影首帧', steps: 32, desc: 'BF16 全精度 + 观澜电影质感 LoRA，适合高细节电影首帧锚点' },
+  { id: 'moss-sft-bf16', label: 'MOSS Image · BF16', tag: '全精度', steps: 25, desc: '全精度 BF16 + Flux2 VAE，原生无滤镜高写实' },
 ];
 
 export const PROMPT_TEMPLATES = [
@@ -240,3 +327,29 @@ export const NODE_DEFAULTS: Record<NodeKind, { title: string; width: number; hei
   skill: { title: 'Skill 技能', width: 332, height: 226 },
   lora: { title: 'LoRA 权重', width: 332, height: 230 },
 };
+
+export function composeStudioPrompt(node:import('../types/canvas').CanvasNode,textParts:string[]){
+ const tokens=resolvePresetPromptTokens(node.presets).entries
+   .filter(e=>node.kind==='video'||['style','palette','composition'].includes(e.key))
+   .map(e=>e.promptToken).filter(tok=>!(node.prompt||'').includes(tok));
+ const raw=node.prompt||'';
+ const at=node.kind==='video'?raw.search(/^\s*(?:overall_soundscape|non_diegetic_music):/im):-1;
+ return [at<0?raw:raw.slice(0,at).trimEnd(),...textParts,...tokens,at<0?'':raw.slice(at).trimStart()].filter(Boolean).join('\n').trim()||
+  'Cinematic live-action film shot, natural daylight, smooth camera movement, native 32kHz stereo ambience.';
+}
+
+export function generationSettings(node:import('../types/canvas').CanvasNode,modelPreset:string,defaultSteps:number){
+ const video=node.kind==='video',a=node.advanced,values=a?.workflowValues?.[modelPreset];
+ return {
+   modelPreset,experimentAxis:a?.experiment?.preset===modelPreset?a.experiment.axis:undefined,workflowControls:{preset:modelPreset,values},negativePrompt:values?.$negative,
+   aspect:node.aspect||'16:9',resolution:node.resolutionTier||(video?'544P':'1K'),
+   duration:node.clipDuration||5,nativeAudio:node.nativeAudio!==false,
+   steps:a?.steps||defaultSteps,cfg:a?.cfg??(modelPreset.startsWith('moss')?3:1),
+   seed:a?.seedLocked?a.seed:Math.floor(Math.random()*99999999),
+   shiftVideo:a?.shiftVideo??12,shiftAudio:a?.shiftAudio??3,
+   loraName:a?.loraName,loraStrength:a?.loraStrength??1,
+   latentUpscale:Boolean(a?.latentUpscale),upscaleTarget:a?.upscaleTarget||'768P',
+   upscaleScale:a?.upscaleScale||2,creativity:a?.kandinskyCreativity??4,
+   colorCorrection:a?.seedvrColorCorrection||'none',autoFreeVram:a?.autoFreeVram!==false,
+ };
+}

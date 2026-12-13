@@ -1,3 +1,11 @@
+import {Gallery} from './Gallery'
+import {PreviewTile} from './PreviewTile'
+import {Shortcuts} from './Shortcuts';
+import {DownloadHistory} from './DownloadHistory';
+import {RecipeActions} from './LocalStudio';
+import { ProjectMenu } from './ProjectMenu';
+import { Contributors } from './Contributors';
+import { captions, PlazaPreview } from './PlazaPreview';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Layers,
@@ -47,13 +55,24 @@ import {
   X,
   Workflow,
   Cloud,
+  Activity,
+  Eraser,
+  ChevronDown,
+  Loader2,
+  Clock,
+  RotateCcw,
+  FolderOpen,
+  Settings,
 } from 'lucide-react';
 import { useStudioStore, type SidebarTab } from '../store/studioStore';
-import type { AssetItem, CanvasNode, NodeKind } from '../types/canvas';
-import { VIDEO_PRESET_CATEGORIES } from '../data/presets';
+import type { AssetItem, CacheSettings, CanvasNode, NodeKind } from '../types/canvas';
+import { VIDEO_PRESET_CATEGORIES, stripPresetTokenFromPrompt } from '../data/presets';
 import { NewBadge } from './NewBadge';
-import { CustomWorkflowsDrawer } from './CustomWorkflowsDrawer';
-import { CloudComputeDrawer } from './CloudComputeDrawer';
+import type { SettingsModalTab } from './SettingsModal';
+const CustomWorkflowsDrawer = React.lazy(() => import('./CustomWorkflowsDrawer').then(({ CustomWorkflowsDrawer }) => ({ default: CustomWorkflowsDrawer })));
+const CloudComputeDrawer = React.lazy(() => import('./CloudComputeDrawer').then(({ CloudComputeDrawer }) => ({ default: CloudComputeDrawer })));
+const SettingsModal = React.lazy(() => import('./SettingsModal').then(({ SettingsModal }) => ({ default: SettingsModal })));
+import { FolderPickerModal } from './FolderPickerModal';
 import { api } from '../services/api';
 
 interface Props {
@@ -80,8 +99,11 @@ const NODE_ICON_MAP: Record<NodeKind, React.ComponentType<{ className?: string }
  *   4. 添加节点  5. 全部功能 (SeedVR2 / Kandinsky SR / FFmpeg / H3 / MOSS / 3D骨骼导演台)  6. 剪辑器
  */
 export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
+  const assetProjectId=useStudioStore(s=>s.projectId);
   const projectName = useStudioStore((s) => s.projectName);
   const setProjectName = useStudioStore((s) => s.setProjectName);
+  const [editingCanvas,editCanvas]=useState('');
+  const [batch,setBatch]=useState<string[]|null>(null);
   const canvases = useStudioStore((s) => s.canvases);
   const activeCanvasId = useStudioStore((s) => s.activeCanvasId);
   const switchCanvas = useStudioStore((s) => s.switchCanvas);
@@ -100,6 +122,16 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
   const nodes = useStudioStore((s) => s.nodes);
   const selectedNodeIds = useStudioStore((s) => s.selectedNodeIds);
   const assets = useStudioStore((s) => s.assets);
+  const [removedCast,setRemovedCast]=useState<ReturnType<typeof useStudioStore.getState>['characters']>([])
+  const [restoring,setRestoring]=useState(false)
+  const [characterMenu,openCharacterMenu]=useState<{id:string;name:string;x:number;y:number}|null>(null)
+  useEffect(()=>{
+    if(!characterMenu)return
+    const dismiss=(e:PointerEvent)=>{if(!(e.target as Element)?.closest('[data-character-menu]'))openCharacterMenu(null)}
+    const escape=(e:KeyboardEvent)=>{if(e.key==='Escape')openCharacterMenu(null)}
+    window.addEventListener('pointerdown',dismiss,true);window.addEventListener('keydown',escape)
+    return ()=>{window.removeEventListener('pointerdown',dismiss,true);window.removeEventListener('keydown',escape)}
+  },[characterMenu])
   const characters = useStudioStore((s) => s.characters);
   const skills = useStudioStore((s) => s.skills);
   const promptSkills = useStudioStore((s) => s.promptSkills);
@@ -129,12 +161,143 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
   const refreshSkills = useStudioStore((s) => s.refreshSkills);
   const refreshPromptSkills = useStudioStore((s) => s.refreshPromptSkills);
   const refreshAssets = useStudioStore((s) => s.refreshAssets);
+  const refreshHardware = useStudioStore((s) => s.refreshHardware);
   const saveToServer = useStudioStore((s) => s.saveToServer);
+  const autosaveSettings = useStudioStore((s) => s.autosaveSettings);
+  const autosaveSnapshots = useStudioStore((s) => s.autosaveSnapshots);
+  const autosavesDir = useStudioStore((s) => s.autosavesDir);
+  const refreshAutosave = useStudioStore((s) => s.refreshAutosave);
+  const updateAutosaveSettings = useStudioStore((s) => s.updateAutosaveSettings);
+  const triggerAutosaveSnapshot = useStudioStore((s) => s.triggerAutosaveSnapshot);
+  const restoreAutosaveSnapshot = useStudioStore((s) => s.restoreAutosaveSnapshot);
+  const deleteAutosaveSnapshot = useStudioStore((s) => s.deleteAutosaveSnapshot);
   const pushToast = useStudioStore((s) => s.pushToast);
 
+  const [cacheSettings, setCacheSettings] = useState<CacheSettings>({
+    autoClearAfterVideo: true,
+    unloadModelsOnClear: false,
+  });
+  const [cacheMenuOpen, setCacheMenuOpen] = useState(false);
+  const [autosaveMenuOpen, setAutosaveMenuOpen] = useState(false);
+  const [autosaveDirDraft, setAutosaveDirDraft] = useState('');
+  useEffect(()=>{
+    const open=()=>{setSettingsTab('engine');setSettingsOpen(true)};
+    window.addEventListener('studio-api-settings',open);
+    return ()=>window.removeEventListener('studio-api-settings',open);
+  },[]);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsModalTab>('autosave');
+  const [folderPicker, setFolderPicker] = useState<{
+    open: boolean;
+    initialDir: string;
+    onPicked: (dir: string) => void;
+  } | null>(null);
+  const [clearingCache, setClearingCache] = useState(false);
+
+  useEffect(() => {
+    setAutosaveDirDraft(autosavesDir || autosaveSettings.customDir || '');
+  }, [autosavesDir, autosaveSettings.customDir]);
+
+  useEffect(() => {
+    api.getCacheSettings().then((r) => {
+      if (r?.settings) setCacheSettings(r.settings);
+    }).catch(() => {});
+  }, []);
+
+  // Poll real-time local CPU / RAM / GPU telemetry every 4s while tab is visible
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        refreshHardware().catch(() => {});
+      }
+    }, 4000);
+    return () => window.clearInterval(timer);
+  }, [refreshHardware]);
+
+  useEffect(() => {
+    if (!cacheMenuOpen && !autosaveMenuOpen) return;
+    const onOutside = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (cacheMenuOpen && !target?.closest('[data-cache-menu]')) {
+        setCacheMenuOpen(false);
+      }
+      if (autosaveMenuOpen && !target?.closest('[data-autosave-menu]') && !target?.closest('[data-folder-picker]')) {
+        setAutosaveMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setCacheMenuOpen(false);
+        setAutosaveMenuOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onOutside, true);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onOutside, true);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [cacheMenuOpen, autosaveMenuOpen]);
+
+  const handleManualClearCache = async (forceUnloadModels?: boolean) => {
+    setClearingCache(true);
+    try {
+      const unload = forceUnloadModels !== undefined ? forceUnloadModels : cacheSettings.unloadModelsOnClear;
+      const res = await api.freeVram(unload);
+      if (res.comfy) {
+        useStudioStore.setState({ comfy: res.comfy });
+      }
+      await refreshHardware();
+      const freeGB = res.vramFreeMB ? (res.vramFreeMB / 1024).toFixed(1) : null;
+      const freedGB = res.freedMB && res.freedMB >= 50 ? (res.freedMB / 1024).toFixed(2) : null;
+      pushToast(
+        `${unload ? '已深度清理显存与模型缓存' : '已清理显存临时缓存'}${freedGB ? `（释放 ${freedGB} GB` : ''}${freeGB ? `${freedGB ? ' · ' : '（'}当前可用 ${freeGB} GB）` : freedGB ? '）' : ''}`,
+        'success'
+      );
+      setCacheMenuOpen(false);
+    } catch (err) {
+      pushToast(`清理缓存失败: ${(err as Error).message}`, 'error');
+    } finally {
+      setClearingCache(false);
+    }
+  };
+
+  const handleUpdateCacheSettings = async (patch: Partial<CacheSettings>) => {
+    const optimistic = { ...cacheSettings, ...patch };
+    setCacheSettings(optimistic);
+    try {
+      const res = await api.saveCacheSettings(patch);
+      if (res?.settings) setCacheSettings(res.settings);
+      if (patch.autoClearAfterVideo !== undefined) {
+        pushToast(
+          patch.autoClearAfterVideo
+            ? '已开启「生成后自动清缓存」'
+            : '已切换为「手动清缓存」（连续出片不重新加载模型）',
+          'info'
+        );
+      }
+    } catch (err) {
+      pushToast((err as Error).message, 'error');
+    }
+  };
+
   const [nodeSearch, setNodeSearch] = useState('');
+  const [study,showStudy]=useState(false);
+  const [plazaSpawnKind, setPlazaSpawnKind] = useState<'image' | 'video'>(() => {
+    try {
+      return localStorage.getItem('qiyu.plaza.spawnKind') === 'video' ? 'video' : 'image';
+    } catch {
+      return 'image';
+    }
+  });
+  const choosePlazaSpawnKind = (k: 'image' | 'video') => {
+    setPlazaSpawnKind(k);
+    try {
+      localStorage.setItem('qiyu.plaza.spawnKind', k);
+    } catch {}
+  };
   const [plazaTab, setPlazaTab] = useState<'character' | 'style' | 'palette' | 'composition' | 'rhythm' | 'camera' | 'vfx' | 'skill'>('style');
-  const [assetTab, setAssetTab] = useState<'history' | 'saved' | 'uploaded'>('history');
+  const [assetTab, setAssetTab] = useState<'all' | 'history' | 'saved' | 'uploaded'>('history');
   const [assetScope, setAssetScope] = useState<'project' | 'all'>('all');
   const [assetTypeFilter, setAssetTypeFilter] = useState<'all' | 'video' | 'image' | 'audio'>('all');
   const [assetSortOrder, setAssetSortOrder] = useState<'desc' | 'asc'>('desc');
@@ -150,25 +313,42 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
     [queueJobs]
   );
 
+  const exportCurrent = async (event:React.MouseEvent<HTMLAnchorElement>) => {
+    event.preventDefault();
+    const href=event.currentTarget.href;
+    if(!await saveToServer(true)) return;
+    const link=document.createElement('a');
+    link.href=href;
+    link.download='';
+    document.body.append(link);
+    link.click();
+    link.remove();
+  };
+
   const handleImportBackup = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const f = e.target.files?.[0];
     if (!f) return;
+    e.target.value = '';
     try {
+      if (saveStatus !== 'saved') {
+        if (!confirm('当前画布有未保存内容。先备份当前工程再导入？')) return;
+        await useStudioStore.getState().triggerAutosaveSnapshot('manual');
+        if(useStudioStore.getState().saveStatus!=='saved') return;
+      }
       if (f.name.toLowerCase().endsWith('.zip')) {
         const res = await api.importBackupZip(f);
-        await bootstrap();
+        await bootstrap(true);
         pushToast(`已从完整归档「${f.name}」恢复工程与 ${res.restoredMedia} 个媒体文件！`, 'success');
       } else {
         const text = await f.text();
         const parsed = JSON.parse(text);
         await api.importBackup(parsed);
-        await bootstrap();
+        await bootstrap(true);
         pushToast(`已从备份「${f.name}」恢复全部工程、角色库与资产记录`, 'success');
       }
     } catch (err) {
       pushToast(`备份导入失败: ${(err as Error).message}`, 'error');
     }
-    e.target.value = '';
   };
 
   useEffect(() => {
@@ -226,11 +406,11 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
   const launchLocalTool = async (toolId: string) => {
     const srcVideo =
       (selectedNode?.kind === 'video' && selectedNode.mediaUrl ? selectedNode : null) ||
-      nodes.find((n) => n.kind === 'video' && n.mediaUrl) ||
+      (nodes.filter(n=>n.kind==='video' && n.mediaUrl).length===1 ? nodes.find(n=>n.kind==='video' && n.mediaUrl) : null) ||
       null;
     const srcImage =
       (selectedNode?.kind === 'image' && selectedNode.mediaUrl ? selectedNode : null) ||
-      nodes.find((n) => n.kind === 'image' && n.mediaUrl) ||
+      (nodes.filter(n=>n.kind==='image'&&n.mediaUrl).length===1?nodes.find(n=>n.kind==='image'&&n.mediaUrl):null) ||
       null;
 
     if (toolId === 'video_upscale_seedvr2' || toolId === 'video_upscale_kandinsky') {
@@ -240,11 +420,11 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
         title: label,
         videoMode: mode,
         prompt: `${label} (2x 高清增强，保留原音频)`,
-        x: srcVideo ? srcVideo.x + srcVideo.width + 110 : undefined,
-        y: srcVideo ? srcVideo.y : undefined,
+        ...(srcVideo ? {x:srcVideo.x+srcVideo.width+110,y:srcVideo.y} : {}),
       });
       if (srcVideo) addEdge(srcVideo.id, node.id, 'context', '超分源');
-      pushToast(`已创建「${label}」节点，点击底部「生成」即可在本地执行 2x/4x 放大`, 'success');
+      useStudioStore.getState().focusNode(node.id);
+      pushToast(srcVideo?'已连接源视频，选择倍率后开始超分':'请连接或上传源视频后再开始超分',srcVideo?'success':'info');
       setSidebarTab(null);
       return;
     }
@@ -256,11 +436,11 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
         title: label,
         imageMode: mode,
         prompt: `${label} (2x/4x 超高清修复)`,
-        x: srcImage ? srcImage.x + srcImage.width + 110 : undefined,
-        y: srcImage ? srcImage.y : undefined,
+        ...(srcImage?{x:srcImage.x+srcImage.width+110,y:srcImage.y}:{}),
       });
       if (srcImage) addEdge(srcImage.id, node.id, 'ref_image', '超分源');
-      pushToast(`已创建「${label}」节点，支持 2x / 4x 本地超分`, 'success');
+      useStudioStore.getState().focusNode(node.id);
+      pushToast(srcImage?`已连接「${srcImage.title}」，选择倍率后开始超分`:'请连接或上传一张源图片', 'success');
       setSidebarTab(null);
       return;
     }
@@ -350,24 +530,39 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
       openVideoToolsModal('crop', srcVideo?.mediaUrl);
       setSidebarTab(null);
     } else if (toolId === 'audio_trim' || toolId === 'audio_tts') {
-      const an = nodes.find((n) => n.kind === 'audio') || spawnAtCenter('audio', { title: toolId === 'audio_tts' ? 'AI 神经配音' : undefined });
+      const audioNodes=nodes.filter(n=>n.kind==='audio');
+      if(toolId==='audio_trim' && audioNodes.length>1 && selectedNode?.kind!=='audio'){
+        pushToast('请先选中需要剪辑的音频节点','info');
+        return;
+      }
+      const an=selectedNode?.kind==='audio'?selectedNode:
+        toolId==='audio_trim' && audioNodes.length===1?audioNodes[0]:
+        spawnAtCenter('audio',{title:toolId==='audio_tts'?'AI 神经配音':'音频剪辑'});
+      if(toolId==='audio_tts' && selectedNode?.kind==='text')addEdge(selectedNode.id,an.id,'context','配音文本');
       setExpandedPanelNode(an.id);
       setSidebarTab(null);
     }
   };
 
-  const applyPresetFromPlaza = (catKey: 'style' | 'palette' | 'composition' | 'rhythm' | 'camera' | 'vfx', label: string, token: string) => {
-    const target = selectedNode && (selectedNode.kind === 'video' || selectedNode.kind === 'image')
-      ? selectedNode
-      : spawnAtCenter('video', { title: `${label}镜头` });
-    const nextPresets = { ...(target.presets || {}), [catKey]: label };
-    const nextPrompt = target.prompt?.includes(token)
-      ? target.prompt
-      : target.prompt
-        ? `${target.prompt.trim()}，${token}`
-        : token;
-    updateNode(target.id, { presets: nextPresets, prompt: nextPrompt });
-    pushToast(`已将「${label}」应用至「${target.title}」`, 'success');
+  const videoOnly = ['rhythm','camera','vfx'].includes(plazaTab);
+  const presetTarget = selectedNode?.kind==='video' || (!videoOnly && selectedNode?.kind==='image') ? selectedNode : null;
+  const applyPresetFromPlaza = (catKey: 'style' | 'palette' | 'composition' | 'rhythm' | 'camera' | 'vfx', label: string, _token?: string) => {
+    const spawnKind: 'image' | 'video' = videoOnly ? 'video' : plazaSpawnKind;
+    const target =
+      presetTarget ||
+      spawnAtCenter(
+        spawnKind,
+        spawnKind === 'image' ? { title: label + '画面', imageMode: 't2i' } : { title: label + '镜头' },
+      );
+    const remove = target.presets?.[catKey]===label;
+    if(presetTarget)useStudioStore.getState().pushHistory();
+    const nextPresets = { ...(target.presets || {}), [catKey]: remove?undefined:label };
+    const cleanedPrompt = stripPresetTokenFromPrompt(target.prompt || '', catKey);
+    updateNode(target.id, {
+      presets: nextPresets,
+      ...(cleanedPrompt !== (target.prompt || '') ? { prompt: cleanedPrompt } : {}),
+    });
+    pushToast((remove?'已移除':'已应用')+'「'+label+'」 · '+target.title, 'success');
   };
 
   const handleQuickAssetUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -387,7 +582,7 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
   const downloadAssetFile = (asset: AssetItem) => {
     const a = document.createElement('a');
     a.href = asset.url;
-    const ext = asset.url.includes('.') ? asset.url.slice(asset.url.lastIndexOf('.')) : '';
+    const ext = a.pathname.match(/\.[a-z0-9]{1,8}$/i)?.[0] || '';
     const baseName = asset.name.replace(/[^\w\u4e00-\u9fa5.-]+/g, '_');
     a.download = ext && !baseName.endsWith(ext) ? `${baseName}${ext}` : baseName;
     document.body.appendChild(a);
@@ -396,11 +591,17 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
     pushToast(`已开始下载「${asset.name.slice(0, 18)}」`, 'success');
   };
 
+  function references(urls:Set<string>){
+    const s=useStudioStore.getState()
+    return s.canvases.reduce((total,c)=>total+(c.id===s.activeCanvasId?s.nodes:c.nodes).filter(n=>[n.mediaUrl,n.audioData?.url,n.sourceMediaUrl,n.controlImageUrl,n.depthMapUrl,...(n.versions||[]).map(v=>v.url),...(n.pinnedRefUrls||[]).map(r=>r.url)].some(url=>url&&urls.has(url))).length,0)
+  }
   const handleDeleteAsset = async (asset: AssetItem) => {
+    const count=references(new Set([asset.url]))
+    if(count&&!confirm('当前项目有 '+count+' 个节点引用此素材。仅移到资产回收站并保留源文件？'))return;
     try {
       await api.deleteAsset(asset.id);
       await refreshAssets();
-      pushToast(`已删除资产「${asset.name.slice(0, 18)}」`, 'info');
+      pushToast(`已从资产库移除「${asset.name.slice(0, 18)}」，保留源文件`, 'info');
     } catch (err) {
       pushToast((err as Error).message, 'error');
     }
@@ -449,11 +650,11 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
       list = list.filter((a) => Boolean(a.saved));
     } else if (assetTab === 'uploaded') {
       list = list.filter((a) => a.source === 'upload');
-    } else {
+    } else if(assetTab==='history') {
       list = list.filter((a) => a.source !== 'upload');
     }
     if (assetScope === 'project') {
-      list = list.filter((a) => !a.projectName || a.projectName === projectName);
+      list = list.filter((a) => a.projectId?a.projectId===assetProjectId:!a.projectName || a.projectName === projectName);
     }
     if (assetTypeFilter !== 'all') {
       list = list.filter((a) => a.type === assetTypeFilter);
@@ -464,8 +665,9 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
       return assetSortOrder === 'desc' ? tb - ta : ta - tb;
     });
     return sorted;
-  }, [assets, assetTab, assetScope, projectName, assetTypeFilter, assetSortOrder]);
+  }, [assets, assetTab, assetScope, assetProjectId, projectName, assetTypeFilter, assetSortOrder]);
 
+  useEffect(()=>{setBatch(v=>v?[]:null)},[assetTab,assetScope,assetTypeFilter,projectName]);
   const groupedAssetsByDate = useMemo(() => {
     const groups = new Map<string, AssetItem[]>();
     for (const a of displayedAssets) {
@@ -517,7 +719,7 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
         { id: 'tool_director', label: '3D 骨骼导演台 (3ds Max)', badge: 'NEW', Icon: Clapperboard, desc: '19关节可动骨骼摆姿 + Q/W/E/R 操控' },
         { id: 'tool_characters', label: '角色造型库', Icon: UserPlus, desc: '管理主角定妆照与 Ref2VA 绑定' },
         { id: 'tool_script', label: 'AI 剧本拆镜头', badge: 'NEW', Icon: FileText, desc: '一键拆解长剧本并批量建节点' },
-        { id: 'tool_hardware', label: '本机环境 & 12套工作流', Icon: Cpu, desc: '本机显存监控 / 导出 JSON' },
+        { id: 'tool_hardware', label: '本机硬件与环境管理', Icon: Cpu, desc: '实时监控 CPU/内存/显存 · 模型查重 · 运行日志' },
       ],
     },
   ];
@@ -536,24 +738,14 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
         className="fixed left-0 right-0 top-0 z-[48] flex h-12 items-center justify-between border-b border-white/[0.06] bg-[#141416]/90 px-3 backdrop-blur-xl"
       >
         <div className="flex min-w-0 items-center gap-2">
-          {/* Brand icon mark + Qiyu Studio label */}
-          <div className="flex shrink-0 items-center gap-1.5" title="Qiyu Studio">
-            <img
-              src="/app-icon-512.png?v=4"
-              alt="Qiyu Studio"
-              className="h-7 w-7 shrink-0 rounded-lg object-cover shadow"
-            />
-            <span className="hidden text-[12.5px] font-semibold tracking-tight text-zinc-100 xl:inline">
-              Qiyu Studio
-            </span>
-          </div>
+          <ProjectMenu />
           {editingTitle ? (
             <input
               autoFocus
               value={projectName}
               onChange={(e) => setProjectName(e.target.value)}
-              onBlur={() => setEditingTitle(false)}
-              onKeyDown={(e) => e.key === 'Enter' && setEditingTitle(false)}
+              onBlur={() => {setProjectName(projectName.trim() || "未命名项目");setEditingTitle(false)}}
+              onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
               className="w-36 rounded-md bg-white/10 px-2 py-0.5 text-[12.5px] text-white outline-none select-text"
             />
           ) : (
@@ -569,30 +761,60 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
           <div className="h-3.5 w-px shrink-0 bg-white/10" />
 
           {/* Multi-Canvas Tabs */}
-          <div className="flex max-w-[340px] items-center gap-1 overflow-x-auto">
+          <details className="relative" onBlur={e=>{if(!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.open=false}}>
+            <summary
+              title="切换或管理画布"
+              className="flex cursor-pointer list-none items-center gap-2 rounded-lg border border-white/[.10] bg-white/[.04] px-3 py-1.5 text-xs font-medium text-zinc-100 transition-colors hover:border-sky-400/45 hover:bg-white/[.08] [&::-webkit-details-marker]:hidden"
+            >
+              <Layers size={14} className="shrink-0 text-sky-400" />
+              <span className="max-w-36 truncate">{canvases.find(c=>c.id===activeCanvasId)?.name}</span>
+            </summary>
+            <div tabIndex={-1} className="absolute left-0 top-10 z-50 w-72 max-h-[70vh] space-y-1 overflow-auto rounded-2xl border border-white/[.10] bg-[#1b1b1f]/95 p-2 shadow-[0_16px_42px_rgba(0,0,0,0.65)] backdrop-blur-xl">
+            <p className="p-2 text-xs text-zinc-500">切换画布 · {canvases.length} 个</p>
             {canvases.map((cv) => {
               const isActive = cv.id === activeCanvasId;
               const cnt = isActive ? nodes.length : cv.nodes.length;
               return (
                 <div
                   key={cv.id}
-                  onClick={() => switchCanvas(cv.id)}
-                  className={`group flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border px-2 py-1 text-[11.5px] transition-colors ${
+                  tabIndex={0} onClick={e=>{switchCanvas(cv.id);e.currentTarget.closest("details")!.open=false}}
+                  className={`group flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-2.5 text-[11.5px] transition-colors ${
                     isActive
-                      ? 'border-sky-400/35 bg-white/[0.09] text-zinc-100'
+                      ? 'border-transparent bg-sky-500/15 text-sky-200'
                       : 'border-white/[0.06] bg-white/[0.02] text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200'
                   }`}
                 >
                   <Layers className={`h-3 w-3 ${isActive ? 'text-sky-400' : 'text-zinc-500'}`} />
-                  <span>{cv.name}</span>
+                  {editingCanvas===cv.id ?
+                    <input autoFocus defaultValue={cv.name} maxLength={80}
+                      aria-label="画布名称" className="w-0 flex-1 rounded border border-sky-400/50 bg-black/30 px-2 py-1 outline-none"
+                      onClick={e=>e.stopPropagation()} onFocus={e=>e.target.select()}
+                      onKeyDown={e=>{
+                        e.stopPropagation();
+                        if(e.nativeEvent.isComposing)return;
+                        if(e.key==='Escape')e.currentTarget.value=cv.name;
+                        if(e.key==='Enter'||e.key==='Escape')e.currentTarget.blur();
+                      }}
+                      onBlur={e=>{
+                        const name=e.currentTarget.value.trim();
+                        if(!name)pushToast('名称不能为空，已保留原名','info')
+                        else if(name!==cv.name&&canvases.some(c=>c.id!==cv.id&&c.name.trim().toLowerCase()===name.toLowerCase()))pushToast('画布名称已存在，已保留原名','info')
+                        else if(name!==cv.name)useStudioStore.setState(s=>({canvases:s.canvases.map(c=>c.id===cv.id?{...c,name}:c)}));
+                        editCanvas('');
+                      }}
+                    />:<span className="flex-1 truncate" title={cv.name}>{cv.name}</span>}
                   <span className="rounded bg-white/10 px-1 text-[10px] text-zinc-400">{cnt}</span>
+                  <button title="重命名画布" className="px-1 hover:text-sky-300" onClick={e=>{
+                    e.stopPropagation();
+                    editCanvas(cv.id);
+                  }}>✎</button>
                   {canvases.length > 1 && (
                     <button
                       type="button"
                       title="删除画布"
                       onClick={(e) => {
                         e.stopPropagation();
-                        deleteCanvas(cv.id);
+                        if(confirm('删除画布「'+cv.name+'」？')) deleteCanvas(cv.id);
                       }}
                       className="ml-0.5 rounded p-0.5 text-zinc-500 opacity-0 transition group-hover:opacity-100 hover:bg-white/15 hover:text-rose-300"
                     >
@@ -604,13 +826,9 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
             })}
             <button
               type="button"
-              onClick={() => createCanvas()}
-              title="新建分集/子画布"
-              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-dashed border-white/15 text-zinc-400 hover:border-sky-400/45 hover:bg-white/[0.06] hover:text-white"
-            >
-              <Plus className="h-3 w-3" />
-            </button>
-          </div>
+              onClick={e=>{createCanvas();e.currentTarget.closest("details")!.open=false}}
+              className="mt-2 flex w-full items-center gap-2 rounded-xl border border-dashed border-white/15 p-3 text-xs text-zinc-300 hover:bg-white/5"><Plus size={14}/>新建画布</button>
+          </div></details>
 
           <div className="h-3.5 w-px shrink-0 bg-white/10" />
 
@@ -634,16 +852,276 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
             >
               <Redo2 className="h-3.5 w-3.5" />
             </button>
-            <button
-              type="button"
-              onClick={() => saveToServer()}
-              title={saveStatus === 'saving' ? '正在自动保存…' : '保存画布工程（已开启自动保存）'}
-              className="flex h-7 items-center gap-1 rounded-lg px-1.5 text-[10.5px] text-zinc-400 hover:bg-white/[0.08] hover:text-white"
-            >
-              <Save className="h-3.5 w-3.5" />
-              <span className="hidden xl:inline">{saveStatus === 'saving' ? '保存中…' : '已自动保存'}</span>
-            </button>
+            <div className="relative" data-autosave-menu="true">
+              <button
+                type="button"
+                onClick={() => saveToServer()}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setAutosaveMenuOpen((v) => !v);
+                  refreshAutosave();
+                }}
+                title={
+                  autosaveSettings.enabled
+                    ? `左键立即保存 (Ctrl+S) · 右键设置自动保存（当前：开启 · 每 ${autosaveSettings.intervalMinutes} 分钟 · 最多 ${autosaveSettings.maxFiles} 份）`
+                    : '左键立即保存 (Ctrl+S) · 右键打开自动保存设置（当前已关闭）'
+                }
+                className={`flex h-7 items-center gap-1.5 rounded-lg px-2 text-[10.5px] transition-colors ${
+                  autosaveMenuOpen
+                    ? 'bg-white/[0.12] text-white'
+                    : saveStatus === 'unsaved'
+                      ? 'text-amber-200 hover:bg-white/[0.08]'
+                      : 'text-zinc-300 hover:bg-white/[0.08] hover:text-white'
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                    saveStatus === 'saving'
+                      ? 'bg-sky-400 animate-pulse'
+                      : saveStatus === 'unsaved'
+                        ? 'bg-amber-400'
+                        : autosaveSettings.enabled
+                          ? 'bg-emerald-400'
+                          : 'bg-zinc-500'
+                  }`}
+                />
+                <Save className="h-3.5 w-3.5 shrink-0" />
+                <span className="hidden xl:inline whitespace-nowrap">
+                  {saveStatus === 'saving'
+                    ? '保存中…'
+                    : !autosaveSettings.enabled
+                      ? saveStatus === 'unsaved'
+                        ? '未保存'
+                        : '手动保存'
+                      : saveStatus === 'unsaved'
+                        ? `待保存 · ${autosaveSettings.intervalMinutes}分`
+                        : `已保存 · ${autosaveSettings.intervalMinutes}分`}
+                </span>
+              </button>
+
+              {autosaveMenuOpen && (
+                <div
+                  onContextMenu={(e) => e.preventDefault()}
+                  className="absolute left-0 top-9 z-[60] w-[336px] rounded-2xl border border-white/[0.12] bg-[#18181d]/[0.92] p-3.5 text-[11.5px] shadow-[0_20px_60px_rgba(0,0,0,0.85)] backdrop-blur-2xl space-y-3"
+                >
+                  <div className="flex items-center justify-between border-b border-white/[0.07] pb-2">
+                    <div className="flex items-center gap-1.5 font-medium text-white">
+                      <Clock className="h-3.5 w-3.5 text-sky-400" />
+                      <span>自动保存设置</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAutosaveMenuOpen(false);
+                        setSettingsTab('autosave');
+                        setSettingsOpen(true);
+                      }}
+                      className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] text-sky-300 hover:bg-sky-500/15"
+                    >
+                      <Settings className="h-2.5 w-2.5" />
+                      <span>系统设置</span>
+                    </button>
+                  </div>
+
+                  {/* Master Enable / Disable Switch */}
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <div className="text-zinc-100 font-medium">定时自动保存</div>
+                      <div className="text-[10px] text-zinc-500">
+                        {autosaveSettings.enabled ? '已开启：按间隔自动留档备份' : '已关闭：仅手动点击保存 / Ctrl+S'}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => updateAutosaveSettings({ enabled: !autosaveSettings.enabled })}
+                      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                        autosaveSettings.enabled ? 'bg-emerald-500' : 'bg-white/15'
+                      }`}
+                      title={autosaveSettings.enabled ? '点击关闭自动保存' : '点击开启自动保存'}
+                    >
+                      <span
+                        className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
+                          autosaveSettings.enabled ? 'translate-x-4' : 'translate-x-1'
+                        }`}
+                      />
+                    </button>
+                  </div>
+
+                  {/* Interval Options: 5 / 10 / 30 min */}
+                  <div className="space-y-1.5">
+                    <div className="text-[10.5px] text-zinc-400">自动保存频率</div>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {([5, 10, 30] as const).map((mins) => {
+                        const active = autosaveSettings.enabled && autosaveSettings.intervalMinutes === mins;
+                        return (
+                          <button
+                            key={mins}
+                            type="button"
+                            onClick={() => updateAutosaveSettings({ enabled: true, intervalMinutes: mins })}
+                            className={`rounded-xl border py-1.5 text-[11px] font-medium transition-colors ${
+                              active
+                                ? 'border-sky-400/60 bg-sky-500/20 text-sky-100'
+                                : 'border-white/[0.08] bg-white/[0.04] text-zinc-300 hover:bg-white/[0.09] hover:text-white'
+                            }`}
+                          >
+                            {mins} 分钟一次
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Rolling 5-File Retention Policy + Custom Save Directory */}
+                  <div className="rounded-xl border border-white/[0.08] bg-black/35 px-2.5 py-2 text-[10.5px] leading-relaxed text-zinc-300 space-y-2">
+                    <div>
+                      循环保留最新 <span className="font-semibold text-white">{autosaveSettings.maxFiles}</span> 份自动保存文件，超过 {autosaveSettings.maxFiles} 份时自动清理最早保存的第 1 份。
+                    </div>
+                    <div className="space-y-1.5 border-t border-white/[0.07] pt-2">
+                      <div className="flex items-center justify-between text-[10px] text-zinc-400">
+                        <span>自动保存目录（支持自定义修改）</span>
+                        {autosaveSettings.customDir && (
+                          <button
+                            type="button"
+                            onClick={() => updateAutosaveSettings({ customDir: '' })}
+                            className="text-sky-300 hover:text-sky-200 hover:underline"
+                          >
+                            恢复默认
+                          </button>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1">
+                        <input
+                          value={autosaveDirDraft}
+                          onChange={(e) => setAutosaveDirDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && autosaveDirDraft.trim()) {
+                              updateAutosaveSettings({ customDir: autosaveDirDraft.trim() });
+                            }
+                          }}
+                          placeholder="输入或选择本地保存目录..."
+                          className="min-w-0 flex-1 rounded-lg border border-white/[0.12] bg-black/50 px-2 py-1 font-mono text-[10px] text-zinc-100 placeholder-zinc-500 outline-none focus:border-sky-400/60 select-text"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFolderPicker({
+                              open: true,
+                              initialDir: autosaveDirDraft || autosavesDir || '',
+                              onPicked: async (pickedPath) => {
+                                setAutosaveDirDraft(pickedPath);
+                                await updateAutosaveSettings({ customDir: pickedPath });
+                              },
+                            });
+                          }}
+                          title="打开本地目录浏览器选择保存位置"
+                          className="flex shrink-0 items-center gap-1 rounded-lg border border-white/[0.12] bg-white/[0.07] px-2 py-1 text-[10px] text-zinc-200 hover:bg-white/[0.15] hover:text-white"
+                        >
+                          <FolderOpen className="h-3 w-3 text-sky-300" />
+                          <span>浏览</span>
+                        </button>
+                        {autosaveDirDraft.trim() !== (autosavesDir || '').trim() && (
+                          <button
+                            type="button"
+                            onClick={() => updateAutosaveSettings({ customDir: autosaveDirDraft.trim() })}
+                            className="shrink-0 rounded-lg bg-sky-500 px-2 py-1 text-[10px] font-semibold text-zinc-950 hover:bg-sky-400"
+                          >
+                            应用
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Quick Manual Save + Snapshot Actions */}
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        saveToServer();
+                        setAutosaveMenuOpen(false);
+                      }}
+                      className="flex items-center justify-center gap-1 rounded-xl border border-white/10 bg-white/[0.06] py-1.5 text-[11px] text-zinc-200 hover:bg-white/[0.12] hover:text-white"
+                    >
+                      <Save className="h-3 w-3" />
+                      <span>立即保存</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => triggerAutosaveSnapshot('manual')}
+                      className="flex items-center justify-center gap-1 rounded-xl border border-sky-400/35 bg-sky-500/[0.18] py-1.5 text-[11px] font-medium text-sky-100 hover:bg-sky-500/[0.28]"
+                    >
+                      <Clock className="h-3 w-3" />
+                      <span>立即备份快照</span>
+                    </button>
+                  </div>
+
+                  {/* Rolling Snapshots List (Up to 5 files) */}
+                  <div className="border-t border-white/[0.07] pt-2 space-y-1.5">
+                    <div className="flex items-center justify-between text-[10.5px] text-zinc-400">
+                      <span>自动保存历史 ({autosaveSnapshots.length}/{autosaveSettings.maxFiles})</span>
+                      {autosaveSnapshots.length > 0 && <span className="text-[9.5px] text-zinc-500">由新到旧</span>}
+                    </div>
+                    {autosaveSnapshots.length === 0 ? (
+                      <div className="rounded-lg bg-white/[0.02] py-2.5 text-center text-[10.5px] text-zinc-500">
+                        暂无备份快照，等待定时触发或点「立即备份快照」
+                      </div>
+                    ) : (
+                      <div className="max-h-[168px] space-y-1 overflow-y-auto pr-0.5">
+                        {autosaveSnapshots.map((snap, idx) => {
+                          const d = new Date(snap.createdAt);
+                          const labelTime = Number.isFinite(d.getTime())
+                            ? `${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`
+                            : snap.filename;
+                          return (
+                            <div
+                              key={snap.filename}
+                              className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-white/[0.03] px-2 py-1.5"
+                            >
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5 text-[10.5px] text-zinc-200">
+                                  <span className="font-mono">{labelTime}</span>
+                                  {idx === 0 && (
+                                    <span className="rounded bg-emerald-500/20 px-1 text-[9px] text-emerald-300">最新</span>
+                                  )}
+                                </div>
+                                <div className="truncate text-[9.5px] text-zinc-500">
+                                  {snap.nodeCount} 节点 · {snap.sizeKB} KB · {snap.reason === 'manual' ? '手动快照' : '定时自动'}
+                                </div>
+                              </div>
+                              <div className="flex shrink-0 items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    restoreAutosaveSnapshot(snap.filename);
+                                    setAutosaveMenuOpen(false);
+                                  }}
+                                  title="恢复到此份备份"
+                                  className="flex items-center gap-0.5 rounded-md bg-sky-500/20 px-1.5 py-0.5 text-[10px] text-sky-200 hover:bg-sky-500/35"
+                                >
+                                  <RotateCcw className="h-2.5 w-2.5" />
+                                  恢复
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => deleteAutosaveSnapshot(snap.filename)}
+                                  title="删除此备份"
+                                  className="rounded p-1 text-zinc-500 hover:bg-rose-500/15 hover:text-rose-300"
+                                >
+                                  <Trash2 className="h-2.5 w-2.5" />
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
             <a
+              onClick={exportCurrent}
               href="/api/backup/export"
               download
               title="导出轻量工程配置 JSON"
@@ -652,6 +1130,7 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
               <Download className="h-3.5 w-3.5" />
             </a>
             <a
+              onClick={exportCurrent}
               href="/api/backup/export-zip"
               download
               title="打包导出完整工程+媒体文件便携归档 (.zip)"
@@ -670,8 +1149,121 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
           </div>
         </div>
 
-        {/* Right: Render Queue + Local RTX 4080S / ComfyUI status + Quick Export */}
-        <div className="flex shrink-0 items-center gap-2">
+        {/* Right: Live Local CPU/RAM/GPU Telemetry + Auto/Manual Cache Clear + Queue + Engine Status */}
+        <div className="flex shrink-0 items-center gap-1.5">
+          {/* Live Local System Resource Telemetry Pill (CPU / RAM / GPU / VRAM) */}
+          {hardware && (
+            <button
+              type="button"
+              onClick={() => setHardwareModalOpen(true)}
+              title={`整卡统计，包含桌面及其他程序 · CPU ${hardware.cpu.usagePct ?? 0}% (${hardware.cpu.threads}线程) | 内存 ${hardware.ram.usedGB ?? Number((hardware.ram.totalGB - hardware.ram.freeGB).toFixed(1))}/${hardware.ram.totalGB}GB (${hardware.ram.usagePct ?? 0}%)${hardware.gpu.detected !== false && hardware.gpu.vramTotalMB > 0 ? ` | GPU ${hardware.gpu.utilizationPct}% · 显存 ${(hardware.gpu.vramUsedMB / 1024).toFixed(1)}/${(hardware.gpu.vramTotalMB / 1024).toFixed(1)}GB · ${hardware.gpu.temperatureC}°C` : ''}（点击查看详情）`}
+              className="hidden md:flex items-center gap-2 rounded-full border border-white/[0.08] bg-white/[0.03] px-2.5 py-1 text-[10.5px] tabular-nums text-zinc-300 transition-colors hover:border-sky-400/40 hover:bg-white/[0.07]"
+            >
+              <Activity className="h-3 w-3 shrink-0 text-sky-400" />
+              <span className="hidden 2xl:contents"><span className={(hardware.cpu.usagePct ?? 0) >= 85 ? 'text-amber-300' : 'text-zinc-300'}>
+                CPU {hardware.cpu.usagePct ?? 0}%
+              </span>
+              <span className="text-white/15">|</span>
+              <span className={(hardware.ram.usagePct ?? 0) >= 85 ? 'text-amber-300' : 'text-zinc-300'}>
+                内存 {(hardware.ram.usedGB ?? Math.max(0, hardware.ram.totalGB - hardware.ram.freeGB)).toFixed(1)}/{hardware.ram.totalGB}G
+              </span>
+              </span>{hardware.gpu.detected !== false && hardware.gpu.vramTotalMB > 0 && (
+                <>
+                  <span className="text-white/15">|</span>
+                  <span className={(hardware.gpu.vramUsagePct ?? 0) >= 88 ? 'text-rose-300' : 'text-emerald-300/90'}>
+                    GPU {hardware.gpu.utilizationPct}% · 整卡显存 {(hardware.gpu.vramUsedMB / 1024).toFixed(1)}/{(hardware.gpu.vramTotalMB / 1024).toFixed(0)}G
+                  </span>
+                </>
+              )}
+            </button>
+          )}
+
+          {/* Auto / Manual Video Cache Cleanup Control */}
+          <div className="relative flex items-center" data-cache-menu="true">
+            <div className="flex items-center overflow-hidden rounded-full border border-white/[0.08] bg-white/[0.04]">
+              <button
+                type="button"
+                disabled={clearingCache}
+                onClick={() => handleManualClearCache()}
+                title={`立即手动清理显存缓存（当前策略：${cacheSettings.autoClearAfterVideo ? '生成后自动清缓存' : '仅手动清缓存'}）`}
+                className="flex items-center gap-1 px-2.5 py-1 text-[11px] text-zinc-200 transition-colors hover:bg-white/[0.08] hover:text-white disabled:opacity-50"
+              >
+                {clearingCache ? <Loader2 className="h-3 w-3 animate-spin text-sky-300" /> : <Eraser className="h-3 w-3 text-emerald-300" />}
+                <span className="hidden sm:inline">清缓存</span>
+                <span
+                  className={`rounded px-1 text-[9px] font-medium ${
+                    cacheSettings.autoClearAfterVideo
+                      ? 'bg-emerald-500/20 text-emerald-300'
+                      : 'bg-white/10 text-zinc-400'
+                  }`}
+                >
+                  {cacheSettings.autoClearAfterVideo ? '自动' : '手动'}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setCacheMenuOpen((v) => !v)}
+                title="设置自动/手动清缓存策略"
+                className="border-l border-white/[0.08] px-1.5 py-1 text-zinc-400 hover:bg-white/[0.08] hover:text-white"
+              >
+                <ChevronDown className="h-3 w-3" />
+              </button>
+            </div>
+
+            {cacheMenuOpen && (
+              <div className="absolute right-0 top-9 z-50 w-[260px] rounded-2xl border border-white/[0.11] bg-[#18181d]/[0.92] p-3 text-[11.5px] shadow-[0_20px_60px_rgba(0,0,0,0.8)] backdrop-blur-xl space-y-2.5">
+                <div className="flex gap-2">{['模型常驻','均衡清理','卸载模型'].map((t,i)=><button key={t} title={['关闭自动清理','清理缓存，保留模型','自动清理并请求卸载模型'][i]} className="rounded-lg bg-white/5 p-2 hover:text-sky-300" onClick={()=>handleUpdateCacheSettings({autoClearAfterVideo:i!==0,unloadModelsOnClear:i===2})}>{t}</button>)}</div>
+                <div className="flex items-center justify-between">
+                  <span className="font-medium text-white">显存与视频缓存清理</span>
+                  <span className="text-[10px] text-zinc-500">自动 / 手动可选</span>
+                </div>
+                <label className="flex cursor-pointer items-start justify-between gap-2 rounded-xl border border-white/[0.07] bg-white/[0.03] p-2">
+                  <div>
+                    <div className="font-medium text-zinc-200">生成后自动清缓存</div>
+                    <div className="text-[10px] text-zinc-500">生成后释放缓存。8 GB 及以下显卡在连续使用同一工作流时合并清理。</div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={cacheSettings.autoClearAfterVideo}
+                    onChange={(e) => handleUpdateCacheSettings({ autoClearAfterVideo: e.target.checked })}
+                    className="mt-0.5 accent-emerald-400"
+                  />
+                </label>
+                <label className="flex cursor-pointer items-start justify-between gap-2 rounded-xl border border-white/[0.07] bg-white/[0.03] p-2">
+                  <div>
+                    <div className="font-medium text-zinc-200">同步卸载显存模型权重</div>
+                    <div className="text-[10px] text-zinc-500">开启释放最彻底；关闭仅清临时显存（下次生成更快）</div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={cacheSettings.unloadModelsOnClear}
+                    onChange={(e) => handleUpdateCacheSettings({ unloadModelsOnClear: e.target.checked })}
+                    className="mt-0.5 accent-sky-400"
+                  />
+                </label>
+                <div className="flex gap-1.5 pt-0.5">
+                  <button
+                    type="button"
+                    disabled={clearingCache}
+                    onClick={() => handleManualClearCache(false)}
+                    className="flex-1 rounded-lg border border-white/10 bg-white/[0.05] py-1.5 text-[11px] text-zinc-200 hover:bg-white/[0.12] disabled:opacity-50"
+                  >
+                    轻量清缓存
+                  </button>
+                  <button
+                    type="button"
+                    disabled={clearingCache}
+                    onClick={() => handleManualClearCache(true)}
+                    className="flex-1 rounded-lg bg-emerald-500/20 border border-emerald-400/35 py-1.5 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/30 disabled:opacity-50"
+                  >
+                    彻底清空显存
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <DownloadHistory/>
           <button
             type="button"
             data-queue-toggle="true"
@@ -679,7 +1271,7 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
             title="打开本地渲染队列抽屉"
             className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] transition-colors ${
               activeQueueCount > 0 || queueDrawerOpen
-                ? 'border-sky-400/45 bg-sky-500/18 text-sky-200'
+                ? 'border-sky-400/45 bg-sky-500/[0.18] text-sky-200'
                 : 'border-white/[0.08] bg-white/[0.04] text-zinc-300 hover:bg-white/[0.08]'
             }`}
           >
@@ -695,39 +1287,36 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
           <button
             type="button"
             onClick={() => (comfy.mode === 'cloud' ? setSidebarTab('cloud') : setHardwareModalOpen(true))}
-            className={`flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11.5px] transition-colors ${
+            title={
+              comfy.mode === 'cloud' && comfy.connected && comfy.remoteGpu
+                ? `云端算力：${comfy.activeProfileName || '云端 ComfyUI'} | ${comfy.remoteGpu.name} | 显存已用 ${(comfy.remoteGpu.vramUsedMB / 1024).toFixed(1)}G / ${(comfy.remoteGpu.vramTotalMB / 1024).toFixed(1)}G · 可用 ${(comfy.remoteGpu.vramFreeMB / 1024).toFixed(1)}G（点击管理云端算力与工作流）`
+                : comfy.mode === 'cloud'
+                  ? '点击管理云端 ComfyUI 节点'
+                  : '点击查看本地硬件与 ComfyUI 状态'
+            }
+            className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] transition-colors ${
               comfy.mode === 'cloud'
                 ? 'border-violet-400/40 bg-violet-500/15 text-violet-100 hover:bg-violet-500/25'
                 : 'border-white/[0.08] bg-white/[0.04] text-zinc-200 hover:border-sky-400/40 hover:bg-white/[0.08]'
             }`}
           >
-            <span className={`h-2 w-2 rounded-full ${comfy.connected ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]' : 'bg-amber-400'}`} />
+            <span className={`h-2 w-2 shrink-0 rounded-full ${comfy.connected ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]' : 'bg-amber-400'}`} />
             {comfy.mode === 'cloud' ? (
-              <Cloud className="h-3.5 w-3.5 text-violet-300" />
+              <Cloud className="h-3.5 w-3.5 shrink-0 text-violet-300" />
             ) : (
-              <Cpu className="h-3.5 w-3.5 text-sky-400" />
+              <Cpu className="h-3.5 w-3.5 shrink-0 text-sky-400" />
             )}
-            <span>
+            <span className="max-w-[240px] truncate tabular-nums">
               {comfy.mode === 'cloud'
                 ? comfy.connected
-                  ? `云端 · ${comfy.activeProfileName || '已就绪'}`
-                  : `云端未连通 · ${comfy.activeProfileName || ''}`
+                  ? comfy.remoteGpu
+                    ? `云端 · ${comfy.remoteGpu.name.replace(/^NVIDIA\s+(GeForce\s+)?/i, '')} · 可用 ${(comfy.remoteGpu.vramFreeMB / 1024).toFixed(1)}G`
+                    : `云端 · ${comfy.activeProfileName || '已就绪'}`
+                  : `云端未连通`
                 : comfy.connected
-                  ? 'ComfyUI 就绪'
-                  : '点击启动 ComfyUI'}
+                  ? 'ComfyUI'
+                  : '启动 ComfyUI'}
             </span>
-            {comfy.mode === 'cloud' && comfy.remoteGpu ? (
-              <span className="text-violet-200/80 hidden lg:inline">
-                · {comfy.remoteGpu.name.replace(/^NVIDIA\s+(GeForce\s+)?/i, '')} {(comfy.remoteGpu.vramFreeMB / 1024).toFixed(1)}G可用
-              </span>
-            ) : (
-              hardware && (
-                <span className="text-zinc-400 hidden lg:inline">
-                  · {hardware.gpu.name && !/unknown/i.test(hardware.gpu.name) ? hardware.gpu.name.replace(/^NVIDIA\s+(GeForce\s+)?/i, '') : '本机GPU'}{' '}
-                  {(hardware.gpu.vramFreeMB / 1024).toFixed(1)}G可用
-                </span>
-              )
-            )}
           </button>
 
           <button
@@ -767,7 +1356,7 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
                 }}
                 className={`group flex w-full flex-col items-center justify-center gap-1 rounded-xl py-2 transition-all ${
                   active
-                    ? 'bg-sky-500/18 text-sky-300'
+                    ? 'bg-sky-500/[0.18] text-sky-300'
                     : 'text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100'
                 }`}
               >
@@ -780,6 +1369,22 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
 
         {/* Bottom utility icons */}
         <div className="flex flex-col items-center gap-1.5">
+          <Contributors />
+          <button
+            type="button"
+            onClick={() => {
+              setSettingsTab('autosave');
+              setSettingsOpen(true);
+            }}
+            title="系统设置（自动保存目录 / 显存缓存 / 画布偏好 / 大模型 API）"
+            className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors ${
+              settingsOpen
+                ? 'bg-sky-500/20 text-sky-300'
+                : 'text-zinc-500 hover:bg-white/[0.07] hover:text-zinc-200'
+            }`}
+          >
+            <Settings className="h-4 w-4" />
+          </button>
           <button
             type="button"
             data-hotkeys-trigger="true"
@@ -806,7 +1411,7 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
           data-sidebar-drawer="true"
           onMouseDown={(e) => e.stopPropagation()}
           onDoubleClick={(e) => e.stopPropagation()}
-          className={`fixed bottom-4 left-[66px] top-[56px] z-[45] flex flex-col overflow-hidden rounded-[18px] border border-white/[0.09] bg-[#18181A]/96 shadow-[0_24px_64px_rgba(0,0,0,0.72)] backdrop-blur-2xl transition-all duration-200 ${
+          className={`fixed bottom-4 left-[66px] top-[56px] z-[45] flex flex-col overflow-hidden rounded-[18px] border border-white/[0.09] bg-[#18181A]/[0.92] shadow-[0_24px_64px_rgba(0,0,0,0.72)] backdrop-blur-2xl transition-all duration-200 ${
             activeSidebarTab === 'assets' && sidebarExpanded
               ? 'w-[660px]'
               : activeSidebarTab === 'workflows' || activeSidebarTab === 'cloud'
@@ -895,11 +1500,12 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
             <>
               <div className="flex items-center justify-between border-b border-white/[0.06] px-4 py-3">
                 <span className="text-[13.5px] font-medium text-white">素材广场</span>
+                <Gallery add={insertAssetToCanvas}/>
                 <button type="button" onClick={() => setSidebarTab(null)} className="rounded-lg p-1 text-zinc-400 hover:bg-white/[0.08] hover:text-white">
                   <PanelLeftClose className="h-4 w-4" />
                 </button>
               </div>
-              <div className="flex gap-1 overflow-x-auto border-b border-white/[0.06] px-3 py-2 text-[12px]">
+              <div className="grid grid-cols-4 gap-1 border-b border-white/[0.06] px-3 py-2 text-[12px]">
                 {[
                   { k: 'character' as const, lbl: '角色' },
                   { k: 'style' as const, lbl: '风格' },
@@ -914,7 +1520,7 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
                     key={t.k}
                     type="button"
                     onClick={() => setPlazaTab(t.k)}
-                    className={`shrink-0 rounded-lg px-2.5 py-1 transition-colors ${
+                    className={`rounded-lg px-1 py-1.5 transition-colors ${
                       plazaTab === t.k ? 'bg-white/[0.12] font-medium text-white' : 'text-zinc-400 hover:text-zinc-200'
                     }`}
                   >
@@ -935,18 +1541,38 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
                       </span>
                       <span>创建角色</span>
                     </button>
+                    {removedCast.length>0&&<div className="col-span-2 flex items-center gap-2 rounded-lg bg-white/5 p-2 text-xs">
+                      <span className="min-w-0 flex-1 truncate" title="当前会话保留最近 20 次删除">已移除 {removedCast[0].name}</span>
+                      <button disabled={restoring} className="text-sky-300" onClick={async()=>{
+                        const last=removedCast[0]
+                        if(characters.some(c=>c.id===last.id))return pushToast('同 ID 角色已存在，未覆盖','info')
+                        setRestoring(true)
+                        try{
+                          await api.saveCharacter(last)
+                          setRemovedCast(list=>list.filter(c=>c.id!==last.id))
+                          await useStudioStore.getState().refreshCharacters()
+                          pushToast('角色已恢复','success')
+                        }catch(e){pushToast((e as Error).message,'error')}finally{setRestoring(false)}
+                      }}>撤销删除</button>
+                      <button title="清除本次会话的撤销列表" onClick={()=>setRemovedCast([])}>关闭</button>
+                    </div>}
                     {characters.map((c) => (
                       <button
                         key={c.id}
                         type="button"
+                        title="点击加入画布 · 右键管理角色"
+                        onContextMenu={e=>{e.preventDefault();e.stopPropagation();openCharacterMenu({id:c.id,name:c.name,x:Math.min(innerWidth-166,e.clientX),y:Math.min(innerHeight-64,e.clientY)})}}
                         onClick={() => {
                           spawnAtCenter('image', { title: `角色 · ${c.name}`, prompt: c.prompt, mediaUrl: c.imageUrl || undefined });
                           pushToast(`已将角色「${c.name}」加入画布`, 'success');
                         }}
-                        className="flex h-[126px] flex-col justify-between overflow-hidden rounded-2xl border border-white/[0.08] bg-gradient-to-br from-[#232630] to-[#17171a] p-2.5 text-left hover:border-sky-400/50"
+                        className="relative flex flex-col overflow-hidden rounded-xl border border-white/10 bg-zinc-900 text-left hover:border-sky-400/50"
                       >
-                        <span className="inline-block w-fit rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] text-sky-300">{c.tag}</span>
-                        <div>
+                        {c.imageUrl || ['char-lin','char-chen'].includes(c.id) ?
+                          <img alt="" className="aspect-square w-full object-cover" src={c.id==='char-lin'?'/plaza/linxia-courier.png':c.imageUrl || '/plaza/'+c.id+'.webp'}/> :
+                          <div className="grid aspect-square w-full place-items-center bg-gradient-to-br from-sky-900 to-zinc-800 text-3xl">{c.name.slice(0,1)}</div>}
+                        <span className="absolute left-2 top-2 rounded bg-black/60 px-1.5 py-0.5 text-[10px] text-white">{c.tag}</span>
+                        <div className="p-2">
                           <div className="truncate text-[12px] font-medium text-white">{c.name}</div>
                           <div className="mt-0.5 line-clamp-2 text-[10px] text-zinc-400">{c.description}</div>
                         </div>
@@ -1073,27 +1699,55 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
                   </div>
                 )}
 
-                {activePlazaCategory && (
+                {activePlazaCategory && <>
+                  {['style','palette','composition'].includes(plazaTab)&&<div className="mb-2.5 flex gap-1 rounded-xl bg-black/20 p-1 text-xs">{['场景样片','同景对照'].map((title,i)=><button type="button" className="flex-1 rounded-lg py-1.5 text-zinc-400 aria-pressed:bg-white/10 aria-pressed:text-sky-300" key={title} aria-pressed={study===!!i} onClick={()=>showStudy(!!i)}>{title}</button>)}</div>}
+                  {plazaTab==='camera'&&<p className="mb-2 text-xs text-sky-300">悬停播放 3 秒运镜演示</p>}
+                  {presetTarget ? (
+                    <p className="mb-3 truncate text-[11px] text-sky-300/90">
+                      应用到 {presetTarget.title}（{presetTarget.kind === 'image' ? '图片' : '视频'}）· 再点取消
+                    </p>
+                  ) : !videoOnly ? (
+                    <div className="mb-3 flex items-center justify-between gap-2 text-[11px] text-zinc-400">
+                      <span className="truncate">点击预设将新建</span>
+                      <div className="flex shrink-0 gap-1 rounded-lg bg-black/25 p-0.5">
+                        {([
+                          { k: 'image' as const, lbl: '图片节点' },
+                          { k: 'video' as const, lbl: '视频节点' },
+                        ]).map((item) => (
+                          <button
+                            key={item.k}
+                            type="button"
+                            aria-pressed={plazaSpawnKind === item.k}
+                            onClick={() => choosePlazaSpawnKind(item.k)}
+                            className={`rounded-md px-2 py-0.5 text-[11px] transition-colors ${
+                              plazaSpawnKind === item.k
+                                ? 'bg-sky-500/25 font-medium text-sky-200'
+                                : 'text-zinc-400 hover:text-zinc-200'
+                            }`}
+                          >
+                            {item.lbl}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ) : (
+                    <p className="mb-3 truncate text-[11px] text-zinc-400">仅适配视频 · 点击预设将新建视频节点</p>
+                  )}
                   <div className="grid grid-cols-2 gap-2.5">
-                    {activePlazaCategory.options.map((opt) => (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => applyPresetFromPlaza(activePlazaCategory.key, opt.label, opt.promptToken)}
-                        className="group overflow-hidden rounded-2xl border border-white/[0.08] bg-[#202024] text-left transition-all hover:border-sky-400/60"
-                      >
-                        <div
-                          style={{ background: opt.swatch }}
-                          className="h-[78px] w-full transition-transform duration-200 group-hover:scale-105"
-                        />
+                    {activePlazaCategory.options.map(opt=>{
+                      const chosen=presetTarget?.presets?.[activePlazaCategory.key]===opt.label;
+                      return <button key={opt.id} type="button" aria-pressed={chosen} title={opt.promptToken}
+                        onClick={()=>applyPresetFromPlaza(activePlazaCategory.key,opt.label)}
+                        className={'group overflow-hidden rounded-xl border bg-[#202024] text-left hover:border-sky-400/60 '+(chosen?'border-sky-400':'border-white/10')}>
+                        <PlazaPreview study={study&&['style','palette','composition'].includes(plazaTab)} id={opt.id} palette={plazaTab==='palette'?opt.swatch:undefined}/>
                         <div className="p-2">
-                          <div className="truncate text-[12px] font-medium text-zinc-100">{opt.label}</div>
-                          <div className="mt-0.5 truncate text-[10px] text-zinc-500">{opt.promptToken}</div>
+                          <div className="text-xs text-zinc-100">{opt.label}{chosen&&<span className="float-right text-sky-300">✓</span>}</div>
+                          <div className="mt-1 text-[10px] text-zinc-400">{captions[opt.id]}</div>
                         </div>
                       </button>
-                    ))}
+                    })}
                   </div>
-                )}
+                </>}
               </div>
             </>
           )}
@@ -1103,8 +1757,9 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
             <>
               {/* Top 3 Tabs with crisp active white underline */}
               <div className="flex items-center border-b border-white/[0.08] px-3 pt-1">
-                <div className="grid flex-1 grid-cols-3 text-center text-[13px]">
+                <div className="grid flex-1 grid-cols-4 text-center text-[12px]">
                   {[
+                    { k: 'all' as const, lbl: '全部' },
                     { k: 'history' as const, lbl: '生成历史' },
                     { k: 'saved' as const, lbl: '我保存的' },
                     { k: 'uploaded' as const, lbl: '我上传的' },
@@ -1189,7 +1844,7 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
                     {assetFilterOpen && (
                       <div
                         onMouseDown={(e) => e.stopPropagation()}
-                        className="absolute right-0 top-[calc(100%+6px)] z-[60] w-[196px] rounded-[14px] border border-white/[0.1] bg-[#1F1F22]/98 p-2.5 text-[12px] shadow-2xl backdrop-blur-2xl"
+                        className="absolute right-0 top-[calc(100%+6px)] z-[60] w-[196px] rounded-[14px] border border-white/[0.1] bg-[#1F1F22]/[0.92] p-2.5 text-[12px] shadow-2xl backdrop-blur-2xl"
                       >
                         <div className="mb-1.5 text-[11px] text-zinc-500">素材类型</div>
                         <div className="grid grid-cols-2 gap-1">
@@ -1248,6 +1903,16 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
                 </div>
               </div>
 
+              <div className="flex gap-3 px-4 py-2 text-xs text-sky-300">
+                <button onClick={()=>setBatch(batch?null:[])}>{batch?'退出多选':'批量管理'}</button>
+                {batch && <><button onClick={()=>setBatch(batch.length===displayedAssets.length?[]:displayedAssets.map(a=>a.id))}>{batch.length&&batch.length===displayedAssets.length?'取消全选':'全选当前列表'}</button>
+                <button className="text-rose-300" disabled={!batch.length} onClick={async()=>{
+                  if(!confirm('当前项目有 '+references(new Set(useStudioStore.getState().assets.filter(a=>batch.includes(a.id)).map(a=>a.url)))+' 个关联节点。移到回收站 '+batch.length+' 项？保留画布源文件。'))return;
+                  const r=await fetch('/api/assets/remove-many',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ids:batch})});
+                  if(!r.ok)return pushToast('批量删除失败','error');
+                  setBatch(null);await refreshAssets();
+                }}>删除 ({batch.length})</button></>}
+              </div>
               {/* Date-Grouped Square Rounded Asset Cards */}
               <div className="flex-1 space-y-4 overflow-y-auto px-3.5 pb-4 pt-1">
                 {groupedAssetsByDate.length === 0 ? (
@@ -1278,22 +1943,14 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
                           <div
                             key={a.id}
                             title={a.name}
-                            onClick={() => insertAssetToCanvas(a)}
+                            onClick={()=>batch?setBatch(batch.includes(a.id)?batch.filter(id=>id!==a.id):[...batch,a.id]):insertAssetToCanvas(a)}
+                            aria-selected={batch?.includes(a.id)}
+                            data-asset-select={batch ? (batch.includes(a.id)?'✓':'○'):undefined}
                             className="group relative aspect-square cursor-pointer overflow-hidden rounded-[14px] border border-white/[0.08] bg-[#141417] transition-all hover:border-white/[0.24]"
                           >
-                            {a.type === 'image' ? (
-                              <img src={a.url} alt={a.name} className="h-full w-full object-cover" draggable={false} />
-                            ) : a.type === 'video' ? (
-                              <video
-                                src={a.url}
-                                muted
-                                loop
-                                playsInline
-                                onMouseEnter={(e) => { e.currentTarget.play().catch(() => {}); }}
-                                onMouseLeave={(e) => { e.currentTarget.pause(); e.currentTarget.currentTime = 0; }}
-                                className="h-full w-full object-cover"
-                              />
-                            ) : (
+                            {a.type === "image"||a.type === "video" ? (
+ <PreviewTile url={a.url} name={a.name} video={a.type==="video"}/>
+ ) : (
                               <div className="flex h-full w-full flex-col items-center justify-center gap-1.5 bg-gradient-to-br from-[#191d28] to-[#131317] px-2 text-center">
                                 <AudioLines className="h-6 w-6 text-sky-400" />
                                 <span className="line-clamp-2 text-[10.5px] text-zinc-300">{a.name}</span>
@@ -1309,7 +1966,7 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
 
                             {/* Bottom-left duration / resolution pill (exact match to screenshot) */}
                             {a.duration && a.duration > 0 ? (
-                              <span className="pointer-events-none absolute bottom-2 left-2 rounded-md bg-black/72 px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-white backdrop-blur-sm">
+                              <span className="pointer-events-none absolute bottom-2 left-2 rounded-md bg-black/[0.72] px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-white backdrop-blur-sm">
                                 {a.duration.toFixed(1)}s
                               </span>
                             ) : a.resolution ? (
@@ -1477,22 +2134,39 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
           )}
 
           {/* TAB 6: 自定义工作流工作区 */}
-          {activeSidebarTab === 'workflows' && <CustomWorkflowsDrawer />}
+          {activeSidebarTab === 'workflows' && (
+            <React.Suspense fallback={<div className="p-4 text-xs text-zinc-400">正在加载自定义工作流…</div>}>
+              <CustomWorkflowsDrawer />
+            </React.Suspense>
+          )}
 
           {/* TAB 7: 云端算力工作区 */}
-          {activeSidebarTab === 'cloud' && <CloudComputeDrawer />}
+          {activeSidebarTab === 'cloud' && (
+            <React.Suspense fallback={<div className="p-4 text-xs text-zinc-400">正在加载云端算力…</div>}>
+              <CloudComputeDrawer />
+            </React.Suspense>
+          )}
         </div>
       )}
 
       {/* Asset Card Floating `···` Context Menu (Exact LibTV 5-Action Menu) */}
+      {characterMenu&&activeSidebarTab==='plaza'&&<div data-asset-menu data-character-menu className="fixed z-[290] rounded-xl border border-white/10 bg-[#202023] p-1 text-xs shadow-xl" style={{left:characterMenu.x,top:characterMenu.y}}>
+       <button className="flex w-36 items-center gap-2 rounded-lg p-2 text-rose-300 hover:bg-rose-400/10" onClick={async()=>{
+        const c=characterMenu;openCharacterMenu(null)
+        if(!confirm('从角色库删除「'+c.name+'」？已有画布节点和图片文件会保留。'))return
+        const removed=characters.find(item=>item.id===c.id)
+        try{await api.deleteCharacter(c.id);if(removed)setRemovedCast(list=>[removed,...list].slice(0,20));await useStudioStore.getState().refreshCharacters();pushToast('已移除角色','success')}catch(err){pushToast((err as Error).message,'error')}
+       }}>删除角色</button>
+      </div>}
       {assetMenu && (
         <div
           data-asset-menu="true"
-          style={{ left: assetMenu.x, top: assetMenu.y }}
+          style={{ left: assetMenu.x, top: Math.max(4, Math.min(assetMenu.y,innerHeight-348)),maxHeight:"90vh",overflowY:"auto" }}
           onMouseDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
-          className="fixed z-[65] w-[192px] rounded-[14px] border border-white/[0.11] bg-[#1F1F22]/98 p-1.5 text-[13px] text-zinc-100 shadow-[0_18px_50px_rgba(0,0,0,0.82)] backdrop-blur-2xl"
+          className="fixed z-[65] w-[192px] rounded-[14px] border border-white/[0.11] bg-[#1F1F22]/[0.92] p-1.5 text-[13px] text-zinc-100 shadow-[0_18px_50px_rgba(0,0,0,0.82)] backdrop-blur-2xl"
         >
+          <RecipeActions asset={assetMenu.asset} close={()=>setAssetMenu(null)}/>
           <button
             type="button"
             onClick={() => {
@@ -1557,27 +2231,46 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
         <div
           data-hotkeys-popover="true"
           onMouseDown={(e) => e.stopPropagation()}
-          className="fixed bottom-12 left-[68px] z-[47] w-[260px] rounded-2xl libtv-glass p-3.5 text-[11.5px] text-zinc-300"
+          className="fixed bottom-12 left-[68px] z-[47] w-[368px] max-w-[80vw] rounded-2xl libtv-glass p-3.5 text-[11.5px] text-zinc-300"
         >
           <div className="mb-2 flex items-center justify-between font-medium text-white">
-            <span>画布 & 3ds Max 导演台快捷键</span>
+            <span>快捷键与操作</span>
             <button type="button" onClick={() => setShowHotkeys(false)} className="text-zinc-400 hover:text-white">×</button>
           </div>
-          <div className="space-y-1 text-[11px] text-zinc-400">
-            <div><span className="text-zinc-200">Ctrl + Z / Y</span> · 撤销 / 重做画布操作</div>
-            <div><span className="text-zinc-200">Ctrl + A / D</span> · 全选节点 / 快速复制节点</div>
-            <div><span className="text-zinc-200">双击空白</span> · 添加节点</div>
-            <div><span className="text-zinc-200">左键框选</span> · 弹出批量操作条 / 串行渲染</div>
-            <div><span className="text-zinc-200">Ctrl + G</span> · 选中节点打组</div>
-            <div><span className="text-zinc-200">V / C / M</span> · 选择 / 连线 / 导航小地图</div>
-            <div><span className="text-zinc-200">Space + 拖拽</span> · 平移画布</div>
-            <div className="mt-1.5 border-t border-white/10 pt-1.5 text-sky-300">3D 骨骼导演台 (3ds Max 逻辑)：</div>
-            <div><span className="text-zinc-200">Q / W / E / R</span> · 选择 / 移动 / 旋转 / 缩放</div>
-            <div><span className="text-zinc-200">中键 / Alt+中键</span> · 平移 / 环绕视图</div>
-            <div><span className="text-zinc-200">F / L / T / P / Z</span> · 前/左/顶/透视/聚焦</div>
-          </div>
+          <Shortcuts/>
         </div>
       )}
+
+      {/* Unified System Settings Modal */}
+      {settingsOpen && (
+        <React.Suspense fallback={null}>
+          <SettingsModal
+            open={settingsOpen}
+            initialTab={settingsTab}
+            cacheSettings={cacheSettings}
+            onUpdateCacheSettings={handleUpdateCacheSettings}
+            onManualClearCache={handleManualClearCache}
+            clearingCache={clearingCache}
+            onOpenFolderPicker={(initialDir, onPicked) => {
+              setFolderPicker({ open: true, initialDir, onPicked });
+            }}
+            onClose={() => setSettingsOpen(false)}
+          />
+        </React.Suspense>
+      )}
+
+      {/* Instant Built-In Local Directory Browser Modal */}
+      <FolderPickerModal
+        open={Boolean(folderPicker?.open)}
+        initialDir={folderPicker?.initialDir}
+        title="选择自动保存目录"
+        onClose={() => setFolderPicker(null)}
+        onSelect={(picked) => {
+          const cb = folderPicker?.onPicked;
+          setFolderPicker(null);
+          cb?.(picked);
+        }}
+      />
     </>
   );
 };

@@ -1,4 +1,6 @@
-import React, { useRef, useState } from 'react';
+import {previewUrl} from './PreviewTile'
+import { PreviewFrame } from './LocalStudio';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Play,
   Pause,
@@ -13,6 +15,7 @@ import {
   Volume2,
   VolumeX,
   Maximize2,
+  ZoomIn,
   Sparkles,
   CheckCircle2,
   AlertCircle,
@@ -30,6 +33,7 @@ import type { CanvasNode } from '../types/canvas';
 import { useStudioStore } from '../store/studioStore';
 import { NewBadge } from './NewBadge';
 import { api } from '../services/api';
+import { formatElapsedClock, formatElapsedZh } from '../utils/timeFormat';
 
 interface Props {
   node: CanvasNode;
@@ -74,10 +78,14 @@ export const NodeCard: React.FC<Props> = ({
   const characters = useStudioStore((s) => s.characters);
   const setExpandedPanelNode = useStudioStore((s) => s.setExpandedPanelNode);
   const openCompareModal = useStudioStore((s) => s.openCompareModal);
+  const openImagePreviewModal = useStudioStore((s) => s.openImagePreviewModal);
   const openVideoToolsModal = useStudioStore((s) => s.openVideoToolsModal);
   const promptSkills = useStudioStore((s) => s.promptSkills);
   const refreshPromptSkills = useStudioStore((s) => s.refreshPromptSkills);
   const comfy = useStudioStore((s) => s.comfy);
+  const forceStopJobs = useStudioStore((s) => s.forceStopJobs);
+  const agentPickMode = useStudioStore((s) => s.agentPickMode);
+  const isPickedForAgent = useStudioStore((s) => s.agentAttachedNodeIds.includes(node.id));
   const hardware = useStudioStore((s) => s.hardware);
   const refreshComfy = useStudioStore((s) => s.refreshComfy);
   const pushToast = useStudioStore((s) => s.pushToast);
@@ -89,12 +97,61 @@ export const NodeCard: React.FC<Props> = ({
   const [textEditActive, setTextEditActive] = useState(false);
   const [videoPlaying, setVideoPlaying] = useState(false);
   const [videoMuted, setVideoMuted] = useState(false);
+  const [videoFullscreen, setVideoFullscreen] = useState(false);
   const [videoTime, setVideoTime] = useState(0);
   const [videoDuration, setVideoDuration] = useState(node.duration || 0);
+  const [runElapsedSec, setRunElapsedSec] = useState(0);
+  const runStartFallbackRef = useRef<number | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const skillFileRef = useRef<HTMLInputElement>(null);
   const loraFileRef = useRef<HTMLInputElement>(null);
   const hoverTimerRef = useRef<number | null>(null);
+  const imgPointerDownRef = useRef<{ x: number; y: number; wasSelected: boolean } | null>(null);
+
+  useEffect(() => {
+    if (node.status !== 'running') {
+      runStartFallbackRef.current = null;
+      setRunElapsedSec(0);
+      return;
+    }
+    const parsed = node.renderStartedAt ? Date.parse(node.renderStartedAt) : NaN;
+    if (Number.isFinite(parsed)) {
+      runStartFallbackRef.current = parsed;
+    } else if (!runStartFallbackRef.current) {
+      runStartFallbackRef.current = Date.now();
+    }
+    const tick = () => {
+      const base = runStartFallbackRef.current || Date.now();
+      setRunElapsedSec(Math.max(0, Math.floor((Date.now() - base) / 1000)));
+    };
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [node.status, node.renderStartedAt]);
+
+  useEffect(() => {
+    const syncFullscreen = () => {
+      const fsEl =
+        document.fullscreenElement ||
+        (document as Document & { webkitFullscreenElement?: Element | null }).webkitFullscreenElement ||
+        null;
+      const v = videoRef.current;
+      const isFs = Boolean(v && fsEl === v);
+      setVideoFullscreen(isFs);
+      if (v) {
+        v.controls = isFs;
+        if (isFs) {
+          v.focus();
+        }
+      }
+    };
+    document.addEventListener('fullscreenchange', syncFullscreen);
+    document.addEventListener('webkitfullscreenchange', syncFullscreen);
+    return () => {
+      document.removeEventListener('fullscreenchange', syncFullscreen);
+      document.removeEventListener('webkitfullscreenchange', syncFullscreen);
+    };
+  }, []);
 
   const enterHover = () => {
     if (hoverTimerRef.current) {
@@ -108,11 +165,23 @@ export const NodeCard: React.FC<Props> = ({
     hoverTimerRef.current = window.setTimeout(() => setHovered(false), 180);
   };
 
+  const pauseOtherCanvasMedia = (currentEl: HTMLVideoElement) => {
+    document.querySelectorAll<HTMLVideoElement>('video[data-canvas-video="true"]').forEach((el) => {
+      if (el !== currentEl && !el.paused) {
+        el.pause();
+      }
+    });
+    document.querySelectorAll<HTMLAudioElement>('audio').forEach((el) => {
+      if (!el.paused) el.pause();
+    });
+  };
+
   const toggleVideoPlay = (e: React.MouseEvent) => {
     e.stopPropagation();
     const v = videoRef.current;
     if (!v) return;
     if (v.paused) {
+      pauseOtherCanvasMedia(v);
       v.play().catch(() => {});
     } else {
       v.pause();
@@ -208,13 +277,19 @@ export const NodeCard: React.FC<Props> = ({
 
         {/* Status tiny pill outside top-right */}
         {node.status === 'running' && (
-          <span className="flex items-center gap-1 text-[10.5px] text-sky-300">
+          <span className="flex items-center gap-1 text-[10.5px] tabular-nums text-sky-300">
             <Loader2 className="h-3 w-3 animate-spin" />
-            {node.progress || 0}%
+            {node.progress || 0}% · {formatElapsedClock(runElapsedSec)}
           </span>
         )}
         {node.status === 'completed' && (
-          <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400/90" />
+          <span
+            className="flex items-center gap-1 text-[10px] text-emerald-300/85 tabular-nums"
+            title={node.statusMessage || (node.lastElapsedSec ? `生成完成 · 耗时 ${formatElapsedZh(node.lastElapsedSec)}` : '生成完成')}
+          >
+            {node.lastElapsedSec ? <span>耗时 {formatElapsedZh(node.lastElapsedSec)}</span> : null}
+            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400/90" />
+          </span>
         )}
         {node.status === 'failed' && (
           <span title={node.statusMessage}>
@@ -234,11 +309,20 @@ export const NodeCard: React.FC<Props> = ({
           }
         }}
         className={`relative w-full overflow-hidden rounded-[16px] bg-[#19191B] transition-all duration-150 ${
-          selected
-            ? 'border-[1.5px] border-white/80 shadow-[0_18px_46px_rgba(0,0,0,0.6),0_0_0_1px_rgba(255,255,255,0.18)]'
-            : 'border border-white/[0.08] shadow-[0_10px_28px_rgba(0,0,0,0.45)] hover:border-white/[0.18]'
+          agentPickMode && isPickedForAgent
+            ? 'cursor-pointer border-2 border-sky-400 shadow-[0_0_28px_rgba(56,189,248,0.35)]'
+            : agentPickMode
+              ? 'cursor-pointer border border-sky-400/35 hover:border-sky-400 hover:shadow-[0_0_22px_rgba(56,189,248,0.25)]'
+              : selected
+                ? 'border-[1.5px] border-white/80 shadow-[0_18px_46px_rgba(0,0,0,0.6),0_0_0_1px_rgba(255,255,255,0.18)]'
+                : 'border border-white/[0.08] shadow-[0_10px_28px_rgba(0,0,0,0.45)] hover:border-white/[0.18]'
         }`}
       >
+        {agentPickMode && isPickedForAgent && (
+          <div className="pointer-events-none absolute left-2.5 top-2.5 z-30 rounded-full border border-sky-300/60 bg-sky-500/85 px-2 py-0.5 text-[10px] font-semibold text-zinc-950 shadow">
+            ✓ 已拾取到 Agent
+          </div>
+        )}
         {/* VIDEO NODE CONTENT */}
         {node.kind === 'video' && (
           <div
@@ -251,15 +335,29 @@ export const NodeCard: React.FC<Props> = ({
               <>
                 <video
                   ref={videoRef}
+                  data-canvas-video="true"
+                  data-node-id={node.id}
+                  poster={previewUrl(node.mediaUrl,true)}
+                  preload={hovered||videoPlaying||videoFullscreen?"auto":previewUrl(node.mediaUrl)?"none":"metadata"}
                   src={node.mediaUrl}
                   loop
                   playsInline
+                  controls={videoFullscreen}
+                  tabIndex={videoFullscreen ? 0 : -1}
                   muted={videoMuted}
-                  onPlay={() => setVideoPlaying(true)}
+                  onPlay={(e) => {
+                    pauseOtherCanvasMedia(e.currentTarget);
+                    setVideoPlaying(true);
+                  }}
                   onPause={() => setVideoPlaying(false)}
+                  onVolumeChange={(e) => setVideoMuted(e.currentTarget.muted)}
                   onLoadedMetadata={(e) => setVideoDuration(e.currentTarget.duration || node.duration || 0)}
                   onTimeUpdate={(e) => setVideoTime(e.currentTarget.currentTime)}
-                  className="pointer-events-none h-full w-full object-cover"
+                  className={
+                    videoFullscreen
+                      ? 'pointer-events-auto h-full w-full bg-black object-contain outline-none'
+                      : 'pointer-events-none h-full w-full object-cover'
+                  }
                 />
 
                 {/* Top-left resolution & 32kHz badges */}
@@ -386,9 +484,19 @@ export const NodeCard: React.FC<Props> = ({
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
-                      videoRef.current?.requestFullscreen?.().catch(() => {});
+                      const v = videoRef.current;
+                      if (!v) return;
+                      v.controls = true;
+                      setVideoFullscreen(true);
+                      const req =
+                        v.requestFullscreen?.() ||
+                        (v as HTMLVideoElement & { webkitRequestFullscreen?: () => Promise<void> }).webkitRequestFullscreen?.();
+                      Promise.resolve(req).catch(() => {
+                        v.controls = false;
+                        setVideoFullscreen(false);
+                      });
                     }}
-                    title="全屏预览"
+                    title="全屏预览（全屏支持 空格播放/暂停 · ←/→快进快退 · ↑/↓音量 · M静音 · F/Esc退出）"
                     className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-zinc-200 hover:bg-white/15"
                   >
                     <Maximize2 className="h-3 w-3" />
@@ -439,10 +547,47 @@ export const NodeCard: React.FC<Props> = ({
 
         {/* IMAGE NODE CONTENT */}
         {node.kind === 'image' && (
-          <div className="relative flex h-full w-full flex-col items-center justify-center bg-[#171719]">
+          <div
+            className={`relative flex h-full w-full flex-col items-center justify-center bg-[#171719] ${
+              node.mediaUrl && selected && !agentPickMode ? 'cursor-zoom-in' : ''
+            }`}
+            onMouseDown={(e) => {
+              if (e.button === 0 && node.mediaUrl) {
+                imgPointerDownRef.current = { x: e.clientX, y: e.clientY, wasSelected: selected };
+              }
+            }}
+            onClick={(e) => {
+              if (!node.mediaUrl || agentPickMode || !imgPointerDownRef.current) return;
+              const { x, y, wasSelected } = imgPointerDownRef.current;
+              imgPointerDownRef.current = null;
+              if (wasSelected && Math.hypot(e.clientX - x, e.clientY - y) < 4) {
+                e.stopPropagation();
+                openImagePreviewModal({
+                  url: node.mediaUrl,
+                  title: node.title,
+                  resolution: node.resolution || node.resolutionTier,
+                });
+              }
+            }}
+            onDoubleClick={(e) => {
+              if (!node.mediaUrl) return;
+              e.stopPropagation();
+              openImagePreviewModal({
+                url: node.mediaUrl,
+                title: node.title,
+                resolution: node.resolution || node.resolutionTier,
+              });
+            }}
+          >
             {node.mediaUrl ? (
               <>
-                <img src={node.mediaUrl} alt={node.title} className="h-full w-full object-cover" draggable={false} />
+                <img loading="lazy" decoding="async" src={previewUrl(node.mediaUrl,true)||node.mediaUrl} onError={e=>{if(e.currentTarget.getAttribute("src")!==node.mediaUrl)e.currentTarget.src=node.mediaUrl!}} alt={node.title} className="h-full w-full object-contain" draggable={false}
+                  onLoad={e=>{
+                    const {naturalWidth:w,naturalHeight:h}=e.currentTarget;
+                    if(!w || !h) return;
+                    const height=Math.max(1,Math.round(node.width*h/w));
+                    if(height!==node.height) updateNode(node.id,{height});
+                  }} />
                 <div className="pointer-events-none absolute left-2.5 top-2.5 rounded-md bg-black/60 px-2 py-0.5 text-[10px] text-zinc-200 backdrop-blur">
                   {node.resolution || node.resolutionTier || '1K'}
                 </div>
@@ -452,6 +597,12 @@ export const NodeCard: React.FC<Props> = ({
                     hovered || selected ? 'opacity-100' : 'opacity-0 pointer-events-none'
                   }`}
                 >
+                  <button className="rounded-md border border-sky-400/30 bg-black/70 px-2 py-0.5 text-[10px] text-sky-200" title="创建超分节点，保留原图" onClick={e=>{
+                    e.stopPropagation();
+                    const dst=addNode('image',node.x+node.width+100,node.y,{title:'图片超分',imageMode:'upscale_seedvr2',height:node.height,width:node.width});
+                    addEdge(node.id,dst.id,'ref_image','超分源');
+                    useStudioStore.getState().focusNode(dst.id);
+                  }}>超分</button>
                   {node.sourceMediaUrl && node.sourceMediaUrl !== node.mediaUrl && (
                     <button
                       type="button"
@@ -492,6 +643,27 @@ export const NodeCard: React.FC<Props> = ({
                     <Download className="h-2.5 w-2.5" />
                   </a>
                 </div>
+
+                {/* Always-Accessible Click-to-Zoom Pill (1-click zoom anytime without interfering with drag/select!) */}
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    openImagePreviewModal({
+                      url: node.mediaUrl!,
+                      title: node.title,
+                      resolution: node.resolution || node.resolutionTier,
+                    });
+                  }}
+                  title="点击放大高清原图（选中后单击图片或双击图片也可直接放大）"
+                  className={`absolute bottom-2.5 right-2.5 flex items-center gap-1 rounded-full border border-white/20 bg-black/70 px-2.5 py-1 text-[10.5px] font-medium text-zinc-100 shadow-lg backdrop-blur-md transition-all hover:scale-105 hover:border-sky-400/60 hover:bg-sky-500/30 hover:text-white ${
+                    hovered || selected ? 'opacity-100' : 'opacity-75'
+                  }`}
+                >
+                  <ZoomIn className="h-3 w-3 text-sky-300" />
+                  <span>放大</span>
+                </button>
               </>
             ) : (
               <div className="flex flex-col items-center justify-center px-5 text-center">
@@ -499,10 +671,10 @@ export const NodeCard: React.FC<Props> = ({
                   <ImageIcon className="h-4 w-4" />
                 </div>
                 <div className="text-[12px] text-zinc-300">
-                  {node.modelPreset?.startsWith('moss') ? 'MOSS Image 生图节点' : 'MiniMax H3 Image 锚点图'}
+                  {node.imageMode?.startsWith('upscale_') ? '图片超分' : node.modelPreset?.startsWith('moss') ? 'MOSS Image 生图节点' : 'MiniMax H3 Image 锚点图'}
                 </div>
                 <div className="mt-1 line-clamp-2 text-[11px] text-zinc-500">
-                  {node.prompt || '支持 MOSS / H3 Image 文生图与图生图编辑'}
+                  {node.imageMode?.startsWith('upscale_') ? '连接源图，选择 2× 或 4× 后开始超分' : node.prompt || '支持 MOSS / H3 Image 文生图与图生图编辑'}
                 </div>
               </div>
             )}
@@ -650,7 +822,7 @@ export const NodeCard: React.FC<Props> = ({
                       type="button"
                       onMouseDown={(e) => e.stopPropagation()}
                       onClick={() => setExpandedPanelNode(node.id)}
-                      className="flex items-center gap-1 rounded-lg bg-sky-500/18 px-2 py-1 text-[11px] text-sky-300 hover:bg-sky-500/30"
+                      className="flex items-center gap-1 rounded-lg bg-sky-500/[0.18] px-2 py-1 text-[11px] text-sky-300 hover:bg-sky-500/30"
                     >
                       <Maximize2 className="h-3 w-3" /> 打开工作区
                     </button>
@@ -663,7 +835,7 @@ export const NodeCard: React.FC<Props> = ({
                       >
                         <span className="truncate text-zinc-200">
                           <span className="mr-1.5 text-sky-400">#{shot.shotNumber}</span>
-                          {shot.arc} · {shot.scale.split(' ')[0]}
+                          {shot.arc} · {String(shot.scale || '未设景别').split(' ')[0]}
                         </span>
                         <span className="shrink-0 text-zinc-500">{shot.duration}s</span>
                       </div>
@@ -687,7 +859,15 @@ export const NodeCard: React.FC<Props> = ({
                   <button
                     type="button"
                     onMouseDown={(e) => e.stopPropagation()}
-                    onClick={() => setExpandedPanelNode(node.id)}
+                    onClick={() => {
+                      updateNode(node.id, {
+                        scriptData: {
+                          ...(node.scriptData || { story: '', targetDurationSec: 30, shotCount: 6, shots: [] }),
+                          activeView: 'script',
+                        },
+                      });
+                      setExpandedPanelNode(node.id);
+                    }}
                     className="flex w-full items-center gap-2 rounded-lg px-1.5 py-1.5 text-left text-[12px] text-zinc-200 transition-colors hover:bg-white/[0.07] hover:text-white"
                   >
                     <AlignLeft className="h-3.5 w-3.5 text-zinc-400" />
@@ -697,13 +877,48 @@ export const NodeCard: React.FC<Props> = ({
                     type="button"
                     onMouseDown={(e) => e.stopPropagation()}
                     onClick={() => {
+                      const existing = node.scriptData;
                       const heroNames = characters.map((c) => c.name).join('、') || '主角林夏、陈默';
+                      const seededBible = existing?.bible || {
+                        visualStyle: '35mm 变形宽银幕电影实拍质感，自然浅景深与柔和胶片颗粒',
+                        colorPalette: '电影青橙冷暖反差，层次分明',
+                        audioTone: '32kHz 立体声真实空间底噪、材质拟音与克制电影配乐',
+                        characters: characters.length
+                          ? characters.slice(0, 4).map((c, idx) => ({
+                              slot: idx + 1,
+                              name: c.name,
+                              appearanceLock: c.description || '固定发型、面容与标志性服装',
+                              anchorPrompt: c.prompt || `${c.name}，电影级角色定妆剧照，35mm 人像中近景，自然方向性主光`,
+                              voiceHint: c.voiceHint || '自然沉稳',
+                            }))
+                          : [
+                              {
+                                slot: 1,
+                                name: '主角',
+                                appearanceLock: '固定发型、面容与唯一标志性外衣',
+                                anchorPrompt: '电影级主角定妆剧照，35mm 镜头清晰面部细节，自然主光与柔和轮廓光',
+                                voiceHint: '自然沉稳',
+                              },
+                            ],
+                        locations: [
+                          {
+                            name: '核心主场景',
+                            lighting: '自然主光叠加环境轮廓反光',
+                            atmosphere: '真实空间纵深与空气微粒质感',
+                          },
+                        ],
+                      };
                       updateNode(node.id, {
                         scriptData: {
-                          story: `围绕角色「${heroNames}」展开的一分钟电影短片：从静谧开场到情绪对峙与高潮转折，全程锁定角色造型一致性。`,
-                          targetDurationSec: 30,
-                          shotCount: 6,
-                          shots: node.scriptData?.shots || [],
+                          ...(existing || { targetDurationSec: 30, shotCount: 6, shots: [] }),
+                          story:
+                            existing?.story ||
+                            `围绕角色「${heroNames}」展开的电影短片：从静谧开场到情绪对峙与高潮转折，全程锁定角色造型一致性。`,
+                          targetDurationSec: existing?.targetDurationSec || 30,
+                          shotCount: existing?.shotCount || 6,
+                          shots: existing?.shots || [],
+                          bible: seededBible,
+                          activeView: 'cast',
                         },
                       });
                       setExpandedPanelNode(node.id);
@@ -717,26 +932,39 @@ export const NodeCard: React.FC<Props> = ({
                     type="button"
                     onMouseDown={(e) => e.stopPropagation()}
                     onClick={() => {
+                      const primaryName = characters[0]?.name || '主角';
+                      const existing = node.scriptData;
                       updateNode(node.id, {
                         scriptData: {
-                          story: node.scriptData?.story || '自定义原创分镜剧本',
-                          targetDurationSec: 15,
-                          shotCount: 3,
-                          shots: [
-                            {
-                              id: `shot-manual-${Date.now()}`,
-                              shotNumber: 1,
-                              arc: '开场镜头',
-                              scale: '全景 Wide',
-                              camera: '缓慢推镜 Slow Push-In',
-                              duration: 5,
-                              character: characters[0]?.name || '主角',
-                              recommendedMode: 't2v',
-                              visual: '在这里编写你的第一个镜头画面描述…',
-                              dialogueAudio: '环境氛围音与自然对白',
-                              h3Prompt: 'Cinematic wide shot, slow push-in, natural lighting, native 32kHz stereo ambience.',
-                            },
-                          ],
+                          ...(existing || { targetDurationSec: 15, shotCount: 3, shots: [] }),
+                          story: existing?.story || '自定义原创分镜剧本',
+                          targetDurationSec: existing?.targetDurationSec || 15,
+                          shotCount: existing?.shots?.length ? existing.shots.length : 1,
+                          activeView: 'table',
+                          shots: existing?.shots?.length
+                            ? existing.shots
+                            : [
+                                {
+                                  id: `shot-manual-${Date.now()}`,
+                                  shotNumber: 1,
+                                  arc: '开场镜头',
+                                  location: '核心主场景',
+                                  scale: '全景 Wide',
+                                  camera: '缓慢推镜 Slow Push-In',
+                                  duration: 5,
+                                  character: primaryName,
+                                  recommendedMode: 'ref2va',
+                                  transitionNote: '开场建立环境与主角站位',
+                                  visual: '在这里编写你的第一个镜头画面描述…',
+                                  dialogueAudio: '真实空间环境底噪与自然对白',
+                                  h3Prompt: [
+                                    'integrated_multimodal_description:',
+                                    `[Shot 1] 35mm live-action wide establishing shot, natural volumetric lighting, <Picture 1> (${primaryName}) in clear optical focus, slow camera push-in.`,
+                                    'overall_soundscape: Natural spatial ambience and crisp footsteps.',
+                                    'non_diegetic_music: Subtle atmospheric cinematic score.',
+                                  ].join('\n'),
+                                },
+                              ],
                         },
                       });
                       setExpandedPanelNode(node.id);
@@ -937,7 +1165,7 @@ export const NodeCard: React.FC<Props> = ({
                   }
                   className={`flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium transition-colors ${
                     node.skillData?.enabled !== false
-                      ? 'border border-emerald-400/40 bg-emerald-500/18 text-emerald-200'
+                      ? 'border border-emerald-400/40 bg-emerald-500/[0.18] text-emerald-200'
                       : 'border border-white/10 bg-white/[0.05] text-zinc-500'
                   }`}
                 >
@@ -1217,10 +1445,16 @@ export const NodeCard: React.FC<Props> = ({
 
         {/* Live Running Overlay with Stage Status & Interrupt Button */}
         {(node.status === 'running' || node.status === 'queued') && (
-          <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-black/68 px-4 text-center backdrop-blur-[3px]">
+          <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-black/[0.68] px-4 text-center backdrop-blur-[3px]">
+            {node.status==="running"&&<PreviewFrame id={node.id}/>}
             <Sparkles className="mb-2 h-5 w-5 animate-pulse text-sky-400" />
             <div className="text-[12px] font-medium text-white">{node.statusMessage || '本地渲染中…'}</div>
-            <div className="mt-2.5 h-1.5 w-44 overflow-hidden rounded-full bg-white/15">
+            {node.status === 'running' && (
+              <div className="mt-1 text-[11px] font-mono tabular-nums text-sky-300/95">
+                {node.progress || 0}% · 已耗时 {formatElapsedClock(runElapsedSec)}
+              </div>
+            )}
+            <div className="mt-2 h-1.5 w-44 overflow-hidden rounded-full bg-white/15">
               <div
                 style={{ width: `${Math.max(8, node.progress || 10)}%` }}
                 className="h-full rounded-full bg-gradient-to-r from-sky-400 to-white transition-all duration-300"
@@ -1231,8 +1465,7 @@ export const NodeCard: React.FC<Props> = ({
               onMouseDown={(e) => e.stopPropagation()}
               onClick={async (e) => {
                 e.stopPropagation();
-                await api.interruptComfy(node.id).catch(() => {});
-                updateNode(node.id, { status: 'idle', progress: 0, statusMessage: '' });
+                await forceStopJobs({ nodeId: node.id });
               }}
               className="mt-3 rounded-full border border-rose-400/40 bg-rose-500/20 px-3.5 py-1 text-[11px] font-medium text-rose-100 hover:border-rose-400 hover:bg-rose-500 hover:text-white"
             >

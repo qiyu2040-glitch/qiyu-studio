@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Cloud,
   Cpu,
@@ -15,10 +15,25 @@ import {
   KeyRound,
   X,
   Server,
+  Eraser,
+  ScanSearch,
+  Workflow,
+  Download,
+  Sparkles,
+  ChevronDown,
+  ChevronUp,
+  Layers,
+  Play,
+  Upload,
 } from 'lucide-react';
 import { useStudioStore } from '../store/studioStore';
 import { api } from '../services/api';
-import type { ComfyEndpointProfile, RemoteGpuInfo } from '../types/canvas';
+import type {
+  ComfyEndpointProfile,
+  CustomWorkflowItem,
+  RemoteComfyWorkflowItem,
+  RemoteGpuInfo,
+} from '../types/canvas';
 
 const PROVIDER_PRESETS: Array<{
   id: string;
@@ -62,11 +77,24 @@ interface FormState {
   customHeaderName: string;
 }
 
+function modelBasename(p: string): string {
+  return String(p || '').replace(/\\/g, '/').split('/').pop() || p;
+}
+
 export const CloudComputeDrawer: React.FC = () => {
   const comfy = useStudioStore((s) => s.comfy);
+  const customWorkflows = useStudioStore((s) => s.customWorkflows);
   const refreshComfy = useStudioStore((s) => s.refreshComfy);
+  const refreshCustomWorkflows = useStudioStore((s) => s.refreshCustomWorkflows);
   const setSidebarTab = useStudioStore((s) => s.setSidebarTab);
   const pushToast = useStudioStore((s) => s.pushToast);
+  const nodes = useStudioStore((s) => s.nodes);
+  const selectedNodeIds = useStudioStore((s) => s.selectedNodeIds);
+  const panX = useStudioStore((s) => s.panX);
+  const panY = useStudioStore((s) => s.panY);
+  const zoom = useStudioStore((s) => s.zoom);
+  const addNode = useStudioStore((s) => s.addNode);
+  const updateNode = useStudioStore((s) => s.updateNode);
 
   const [showGuide, setShowGuide] = useState(false);
   const [form, setForm] = useState<FormState | null>(null);
@@ -76,31 +104,215 @@ export const CloudComputeDrawer: React.FC = () => {
     latencyMs?: number;
     remoteGpu?: RemoteGpuInfo | null;
     unetCount?: number;
+    checkpointCount?: number;
+    ggufCount?: number;
+    totalPrimaryModels?: number;
     error?: string;
   } | null>(null);
   const [saving, setSaving] = useState(false);
   const [switchingId, setSwitchingId] = useState<string | null>(null);
   const [probing, setProbing] = useState(false);
+  const [freeingVram, setFreeingVram] = useState(false);
+
+  // Remote ComfyUI workflow auto-detection
+  const [remoteWorkflows, setRemoteWorkflows] = useState<RemoteComfyWorkflowItem[]>([]);
+  const [scanningWorkflows, setScanningWorkflows] = useState(false);
+  const [scannedOnce, setScannedOnce] = useState(false);
+  const [importingPath, setImportingPath] = useState<string | null>(null);
+
+  // Installed models zero-upload adapter
+  const [modelsExpanded, setModelsExpanded] = useState(false);
+  const [modelSearch, setModelSearch] = useState('');
+  const [generatingModelKey, setGeneratingModelKey] = useState<string | null>(null);
 
   useEffect(() => {
     refreshComfy();
   }, [refreshComfy]);
 
-  const profiles: ComfyEndpointProfile[] = comfy.profiles && comfy.profiles.length > 0
-    ? comfy.profiles
-    : [
-        {
-          id: 'local-default',
-          name: '本地 ComfyUI',
-          mode: 'local',
-          provider: 'local',
-          url: comfy.baseUrl || 'http://127.0.0.1:8189',
-        },
-      ];
+  const scanRemoteWorkflows = useCallback(
+    async (silent = false) => {
+      setScanningWorkflows(true);
+      try {
+        const res = await api.listRemoteComfyWorkflows();
+        setRemoteWorkflows(res.workflows || []);
+        setScannedOnce(true);
+        if (!silent) {
+          pushToast(
+            res.workflows.length > 0
+              ? `已从 ComfyUI 自动检测到 ${res.workflows.length} 个工作流`
+              : '未在 ComfyUI 的 workflows 目录检测到已保存工作流，可点「手动添加」或用下方模型一键生成',
+            res.workflows.length > 0 ? 'success' : 'info'
+          );
+        }
+      } catch (err) {
+        if (!silent) pushToast(`扫描工作流失败: ${(err as Error).message}`, 'error');
+      } finally {
+        setScanningWorkflows(false);
+      }
+    },
+    [pushToast]
+  );
+
+  useEffect(() => {
+    if (comfy.connected) {
+      scanRemoteWorkflows(true);
+    } else {
+      setRemoteWorkflows([]);
+      setScannedOnce(false);
+    }
+  }, [comfy.connected, comfy.baseUrl, scanRemoteWorkflows]);
+
+  const profiles: ComfyEndpointProfile[] =
+    comfy.profiles && comfy.profiles.length > 0
+      ? comfy.profiles
+      : [
+          {
+            id: 'local-default',
+            name: '本地 ComfyUI',
+            mode: 'local',
+            provider: 'local',
+            url: comfy.baseUrl || 'http://127.0.0.1:8189',
+          },
+        ];
 
   const isCloudMode = comfy.mode === 'cloud';
   const gpu = comfy.remoteGpu;
-  const unetCount = comfy.availableModels?.unets?.length || 0;
+  const avail = comfy.availableModels;
+  const checkpoints = useMemo(() => avail?.checkpoints || [], [avail?.checkpoints]);
+  const unets = useMemo(() => avail?.unets || [], [avail?.unets]);
+  const ggufUnets = useMemo(() => avail?.ggufUnets || [], [avail?.ggufUnets]);
+  const lorasCount = avail?.loras?.length || 0;
+  const totalPrimaryModels = checkpoints.length + unets.length + ggufUnets.length;
+  const hasMiniMaxVideo = Boolean(avail?.hasMiniMaxVideo);
+  const hasMossOrH3Image = Boolean(avail?.hasMossImage || avail?.hasH3Image);
+
+  // Auto-open installed models panel in cloud mode when built-in H3 weights are absent
+  useEffect(() => {
+    if (isCloudMode && comfy.connected && !hasMiniMaxVideo && totalPrimaryModels > 0) {
+      setModelsExpanded(true);
+    }
+  }, [isCloudMode, comfy.connected, hasMiniMaxVideo, totalPrimaryModels]);
+
+  const allPrimaryModels = useMemo(() => {
+    const items: Array<{ type: 'checkpoint' | 'unet' | 'gguf'; name: string; tag: string; key: string }> = [
+      ...checkpoints.map((name) => ({ type: 'checkpoint' as const, name, tag: 'Ckpt', key: `checkpoint:${name}` })),
+      ...unets.map((name) => ({ type: 'unet' as const, name, tag: 'UNET', key: `unet:${name}` })),
+      ...ggufUnets.map((name) => ({ type: 'gguf' as const, name, tag: 'GGUF', key: `gguf:${name}` })),
+    ];
+    const q = modelSearch.trim().toLowerCase();
+    if (!q) return items;
+    return items.filter((m) => m.name.toLowerCase().includes(q));
+  }, [checkpoints, unets, ggufUnets, modelSearch]);
+
+  const customByModelKey = useMemo(() => {
+    const map = new Map<string, CustomWorkflowItem>();
+    for (const cw of customWorkflows) {
+      if (cw.sourceModelKey) {
+        map.set(cw.sourceModelKey.toLowerCase(), cw);
+      }
+    }
+    return map;
+  }, [customWorkflows]);
+
+  const customByRemotePath = useMemo(() => {
+    const map = new Map<string, CustomWorkflowItem>();
+    for (const cw of customWorkflows) {
+      if (cw.sourceRemotePath) {
+        map.set(cw.sourceRemotePath.replace(/\\/g, '/').toLowerCase(), cw);
+      }
+    }
+    return map;
+  }, [customWorkflows]);
+
+  const applyWorkflowToCanvas = (wf: CustomWorkflowItem) => {
+    const selectedNode =
+      selectedNodeIds.length === 1 ? nodes.find((n) => n.id === selectedNodeIds[0]) || null : null;
+    if (selectedNode && selectedNode.kind === wf.kind) {
+      updateNode(selectedNode.id, {
+        modelPreset: wf.presetId,
+        advanced: selectedNode.advanced
+          ? { ...selectedNode.advanced, steps: wf.defaultSteps }
+          : undefined,
+      });
+      pushToast(`已将当前节点切换为「${wf.label}」`, 'success');
+      setSidebarTab(null);
+      return;
+    }
+    const cx = (window.innerWidth / 2 - panX) / zoom - 150 + (nodes.length % 4) * 28;
+    const cy = (window.innerHeight / 2 - panY) / zoom - 110 + (nodes.length % 4) * 24;
+    const created = addNode(wf.kind, cx, cy, {
+      title: wf.label,
+      modelPreset: wf.presetId,
+    });
+    if (created.advanced) {
+      updateNode(created.id, {
+        advanced: { ...created.advanced, steps: wf.defaultSteps },
+      });
+    }
+    pushToast(`已在画布新建「${wf.label}」${wf.kind === 'video' ? '视频' : '图片'}节点`, 'success');
+    setSidebarTab(null);
+  };
+
+  const handleImportRemoteWorkflow = async (item: RemoteComfyWorkflowItem) => {
+    setImportingPath(item.path);
+    try {
+      const res = await api.importRemoteComfyWorkflow({ path: item.path, mode: 'save' });
+      await refreshCustomWorkflows();
+      await scanRemoteWorkflows(true);
+      const missingCount = res.missingNodes?.length || 0;
+      pushToast(
+        missingCount > 0
+          ? `已导入「${res.workflow?.label || item.name}」（提示：当前 ComfyUI 缺少 ${missingCount} 个自定义节点）`
+          : `已一键导入「${res.workflow?.label || item.name}」，可直接点「去画布用」或模型菜单切换！`,
+        missingCount > 0 ? 'info' : 'success'
+      );
+    } catch (err) {
+      pushToast(`导入失败: ${(err as Error).message}`, 'error');
+    } finally {
+      setImportingPath(null);
+    }
+  };
+
+  const handleGenerateModelWorkflow = async (modelType: 'checkpoint' | 'unet' | 'gguf', modelName: string) => {
+    const key = `${modelType}:${modelName}`;
+    setGeneratingModelKey(key);
+    try {
+      const res = await api.generateModelWorkflow({ modelType, modelName });
+      await refreshCustomWorkflows();
+      pushToast(
+        `已为「${modelBasename(modelName)}」生成可用工作流，无需上传本地权重，点「去画布用」即可直接出图！`,
+        'success'
+      );
+      if (res.workflow) {
+        // Keep drawer open so user sees "去画布用" immediately, or can generate another
+      }
+    } catch (err) {
+      pushToast((err as Error).message, 'error');
+    } finally {
+      setGeneratingModelKey(null);
+    }
+  };
+
+  const handleFreeRemoteVram = async () => {
+    setFreeingVram(true);
+    try {
+      const res = await api.freeVram(true);
+      if (res.comfy) {
+        useStudioStore.setState({ comfy: res.comfy });
+      } else {
+        await refreshComfy();
+      }
+      const freeG = res.vramFreeMB ? (res.vramFreeMB / 1024).toFixed(1) : null;
+      pushToast(
+        `已释放${isCloudMode ? '云端' : '本地'}显存与模型缓存${freeG ? `（当前可用 ${freeG}G）` : ''}`,
+        'success'
+      );
+    } catch (err) {
+      pushToast(`释放显存失败: ${(err as Error).message}`, 'error');
+    } finally {
+      setFreeingVram(false);
+    }
+  };
 
   const openNewCloudForm = (providerId = 'xiangongyun') => {
     const preset = PROVIDER_PRESETS.find((p) => p.id === providerId) || PROVIDER_PRESETS[0];
@@ -230,6 +442,7 @@ export const CloudComputeDrawer: React.FC = () => {
     setProbing(true);
     try {
       await refreshComfy();
+      await scanRemoteWorkflows(true);
     } finally {
       setProbing(false);
     }
@@ -237,6 +450,17 @@ export const CloudComputeDrawer: React.FC = () => {
 
   const selectedProviderMeta =
     PROVIDER_PRESETS.find((p) => p.id === form?.provider) || PROVIDER_PRESETS[0];
+
+  const vramPct =
+    gpu && gpu.vramTotalMB > 0
+      ? gpu.vramUsagePct ?? Math.min(100, Math.round((gpu.vramUsedMB / gpu.vramTotalMB) * 100))
+      : 0;
+  const vramBarClass =
+    vramPct >= 90
+      ? 'from-rose-500 to-amber-400'
+      : vramPct >= 75
+        ? 'from-amber-400 to-orange-400'
+        : 'from-sky-400 to-emerald-400';
 
   return (
     <>
@@ -270,25 +494,26 @@ export const CloudComputeDrawer: React.FC = () => {
       {/* Collapsible Cloud Setup Guide */}
       {showGuide && (
         <div className="mx-3 mt-2.5 rounded-xl border border-sky-400/25 bg-sky-500/10 p-2.5 text-[11px] leading-relaxed text-sky-100/90 space-y-1">
-          <div className="font-medium text-sky-200">怎么连接仙宫云 / AutoDL 等云端显卡？</div>
+          <div className="font-medium text-sky-200">怎么无痛使用仙宫云 / AutoDL 等云端显卡？</div>
           <div>
-            <span className="font-medium text-white">• 仙宫云：</span>开机启动 ComfyUI 镜像后，复制控制台里的 <span className="text-sky-200">ComfyUI 访问链接</span>（如 <code className="text-[10px]">https://xxx.container.x-gpu.com</code>）粘贴到下方即可。
+            <span className="font-medium text-white">• 连接地址：</span>启动云端 ComfyUI 镜像后，粘贴控制台的访问链接（如 <code className="text-[10px]">https://xxx.container.x-gpu.com</code>）即可。
           </div>
           <div>
-            <span className="font-medium text-white">• AutoDL / 恒源云：</span>通过官方 SSH 隧道映射到本地端口（如 <code className="text-[10px]">http://127.0.0.1:6006</code>）或填入自定义服务域名。
+            <span className="font-medium text-white">• 无需传几十G模型：</span>连上云端后，直接点下方「自动检测 ComfyUI 工作流」一键同步云端自带工作流，或点「已安装模型」为云端已有权重自动生成工作流！
           </div>
           <div>
-            <span className="font-medium text-white">• 搭配工作流：</span>连上云端后，可在左侧「工作流」区导入云端镜像对应的 API JSON，即可直接调用云端 4090 / H20 跑图跑视频！
+            <span className="font-medium text-white">• 跨平台路径适配：</span>本地导入的自定义工作流切到 Linux 云端运行时，系统会自动匹配同名模型权重路径。
           </div>
         </div>
       )}
 
-      {/* Live Active Endpoint Status Card */}
-      <div className="border-b border-white/[0.06] p-3">
+      {/* Main Scroll Area (includes live card so tall cloud info never clips on small windows) */}
+      <div className="flex-1 overflow-y-auto p-3 space-y-3">
+        {/* Live Active Endpoint Status Card */}
         <div
           className={`rounded-2xl border p-3 ${
             isCloudMode
-              ? 'border-violet-400/30 bg-gradient-to-br from-violet-500/15 via-sky-500/10 to-black/30'
+              ? 'border-violet-400/30 bg-gradient-to-br from-violet-500/15 via-sky-500/10 to-black/35'
               : 'border-white/[0.08] bg-black/30'
           }`}
         >
@@ -319,7 +544,7 @@ export const CloudComputeDrawer: React.FC = () => {
               type="button"
               onClick={handleReprobe}
               disabled={probing}
-              title="重新探测连接状态"
+              title="重新探测连接与模型清单"
               className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-white/[0.05] text-zinc-300 hover:bg-white/10 hover:text-white"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${probing ? 'animate-spin' : ''}`} />
@@ -327,25 +552,108 @@ export const CloudComputeDrawer: React.FC = () => {
           </div>
 
           {comfy.connected && gpu ? (
-            <div className="mt-2.5 rounded-xl bg-black/35 p-2 text-[10.5px]">
-              <div className="flex items-center justify-between text-zinc-200">
-                <span className="truncate font-medium">{gpu.name}</span>
-                <span className="shrink-0 text-emerald-300">
-                  {(gpu.vramFreeMB / 1024).toFixed(1)}G / {(gpu.vramTotalMB / 1024).toFixed(0)}G 可用
+            <div className="mt-2.5 rounded-xl border border-white/[0.06] bg-black/40 p-2.5 text-[10.5px] space-y-2">
+              {/* Row 1: Full-width clean GPU name + ComfyUI version badge (zero overlap!) */}
+              <div className="flex items-center justify-between gap-2">
+                <span className="min-w-0 truncate text-[11.5px] font-semibold text-zinc-100" title={gpu.rawName || gpu.name}>
+                  {gpu.name}
                 </span>
+                {gpu.comfyVersion && (
+                  <span className="shrink-0 rounded bg-white/[0.07] px-1.5 py-0.5 font-mono text-[9.5px] text-zinc-300">
+                    v{gpu.comfyVersion}
+                  </span>
+                )}
               </div>
-              <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+
+              {/* Row 2: Dedicated VRAM readout + 1-click Free VRAM button */}
+              <div className="flex items-center justify-between gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5 tabular-nums">
+                  <span className="text-zinc-300">
+                    显存 {(gpu.vramUsedMB / 1024).toFixed(1)}G / {(gpu.vramTotalMB / 1024).toFixed(1)}G
+                  </span>
+                  <span
+                    className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                      vramPct >= 90
+                        ? 'bg-rose-500/20 text-rose-200'
+                        : vramPct >= 75
+                          ? 'bg-amber-500/20 text-amber-200'
+                          : 'bg-emerald-500/20 text-emerald-300'
+                    }`}
+                    title={
+                      gpu.torchVramFreeMB && gpu.torchVramFreeMB > 0
+                        ? `系统剩余 ${((gpu.rawVramFreeMB || 0) / 1024).toFixed(1)}G + PyTorch 可复用池 ${(gpu.torchVramFreeMB / 1024).toFixed(1)}G`
+                        : '当前可直接分配的空闲显存'
+                    }
+                  >
+                    可用 {(gpu.vramFreeMB / 1024).toFixed(1)}G
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={freeingVram}
+                  onClick={handleFreeRemoteVram}
+                  title="卸载云端/本地缓存模型并释放显存"
+                  className="flex shrink-0 items-center gap-1 rounded-md border border-white/10 bg-white/[0.06] px-1.5 py-0.5 text-[10px] text-zinc-200 hover:bg-emerald-500/20 hover:border-emerald-400/35 hover:text-emerald-200 disabled:opacity-50"
+                >
+                  {freeingVram ? (
+                    <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                  ) : (
+                    <Eraser className="h-2.5 w-2.5 text-emerald-300" />
+                  )}
+                  <span>释放</span>
+                </button>
+              </div>
+
+              {/* Row 3: Usage progress bar */}
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
                 <div
-                  style={{
-                    width: `${gpu.vramTotalMB > 0 ? Math.min(100, Math.round((gpu.vramUsedMB / gpu.vramTotalMB) * 100)) : 0}%`,
-                  }}
-                  className="h-full rounded-full bg-gradient-to-r from-sky-400 to-violet-400"
+                  style={{ width: `${vramPct}%` }}
+                  className={`h-full rounded-full bg-gradient-to-r transition-all duration-300 ${vramBarClass}`}
                 />
               </div>
-              <div className="mt-1.5 flex items-center justify-between text-[10px] text-zinc-400">
-                <span>已扫描主模型：{unetCount} 个</span>
-                {gpu.comfyVersion && <span>ComfyUI {gpu.comfyVersion}</span>}
+
+              {/* Optional PyTorch cache explanation line when cudaMallocAsync holds reusable VRAM */}
+              {(gpu.torchVramFreeMB || 0) >= 512 && (
+                <div className="text-[9.5px] text-zinc-400 tabular-nums">
+                  含 PyTorch 可复用缓存 {((gpu.torchVramFreeMB || 0) / 1024).toFixed(1)}G（系统直显剩余 {((gpu.rawVramFreeMB || 0) / 1024).toFixed(1)}G）
+                </div>
+              )}
+
+              {/* Row 4: Model counts + Built-in engine readiness */}
+              <div className="flex flex-wrap items-center justify-between gap-1 border-t border-white/[0.06] pt-1.5 text-[10px] text-zinc-400">
+                <span>
+                  主模型 {unets.length + ggufUnets.length} · 大模型 {checkpoints.length} · LoRA {lorasCount}
+                </span>
+                <div className="flex items-center gap-1">
+                  <span
+                    className={`rounded px-1 py-0.5 text-[9px] ${
+                      hasMiniMaxVideo
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : 'bg-white/[0.06] text-zinc-500'
+                    }`}
+                    title={hasMiniMaxVideo ? '已检测到 MiniMax H3 视频模型与节点' : '该端未安装内置 MiniMax H3 视频权重'}
+                  >
+                    H3视频:{hasMiniMaxVideo ? '就绪' : '缺模型'}
+                  </span>
+                  <span
+                    className={`rounded px-1 py-0.5 text-[9px] ${
+                      hasMossOrH3Image
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : 'bg-white/[0.06] text-zinc-500'
+                    }`}
+                    title={hasMossOrH3Image ? '已检测到 MOSS / H3 生图模型' : '该端未安装内置 MOSS / H3 生图权重'}
+                  >
+                    生图:{hasMossOrH3Image ? '就绪' : '缺模型'}
+                  </span>
+                </div>
               </div>
+
+              {/* Smart Zero-Upload Callout for cloud users without local H3/MOSS weights */}
+              {isCloudMode && !hasMiniMaxVideo && !hasMossOrH3Image && (
+                <div className="rounded-lg border border-sky-400/25 bg-sky-500/10 px-2 py-1.5 text-[10px] leading-relaxed text-sky-100/90">
+                  无需上传几十 G 本地模型！直接在下方<span className="font-semibold text-white">「自动检测工作流」</span>导入云端自带工作流，或点<span className="font-semibold text-white">「已安装模型」</span>一键生成可用工作流。
+                </div>
+              )}
             </div>
           ) : (
             <div className="mt-2 flex items-center gap-1.5 text-[11px] text-amber-300/90">
@@ -354,10 +662,8 @@ export const CloudComputeDrawer: React.FC = () => {
             </div>
           )}
         </div>
-      </div>
 
-      {/* Main Scroll Area */}
-      <div className="flex-1 overflow-y-auto p-3 space-y-3">
+        {/* Add / Edit Node Form */}
         {form ? (
           <div className="space-y-2.5 rounded-2xl border border-white/[0.09] bg-black/30 p-3">
             <div className="flex items-center justify-between">
@@ -474,8 +780,8 @@ export const CloudComputeDrawer: React.FC = () => {
               <div
                 className={`rounded-xl border p-2 text-[11px] ${
                   testResult.ok
-                    ? 'border-emerald-400/35 bg-emerald-500/12 text-emerald-200'
-                    : 'border-rose-400/35 bg-rose-500/12 text-rose-200'
+                    ? 'border-emerald-400/35 bg-emerald-500/[0.12] text-emerald-200'
+                    : 'border-rose-400/35 bg-rose-500/[0.12] text-rose-200'
                 }`}
               >
                 {testResult.ok ? (
@@ -486,8 +792,9 @@ export const CloudComputeDrawer: React.FC = () => {
                     {testResult.remoteGpu && (
                       <div className="mt-0.5 text-[10.5px] text-emerald-100/90">
                         显卡：{testResult.remoteGpu.name} ·{' '}
-                        {(testResult.remoteGpu.vramTotalMB / 1024).toFixed(0)}GB 显存 ·{' '}
-                        {testResult.unetCount || 0} 个主模型
+                        {(testResult.remoteGpu.vramTotalMB / 1024).toFixed(1)}G 显存（可用{' '}
+                        {(testResult.remoteGpu.vramFreeMB / 1024).toFixed(1)}G）· 共{' '}
+                        {testResult.totalPrimaryModels ?? testResult.unetCount ?? 0} 个模型
                       </div>
                     )}
                   </div>
@@ -502,7 +809,7 @@ export const CloudComputeDrawer: React.FC = () => {
                 type="button"
                 disabled={testing}
                 onClick={handleTest}
-                className="flex items-center justify-center gap-1 rounded-xl border border-white/12 bg-white/[0.06] px-3 py-2 text-[11.5px] text-zinc-200 hover:bg-white/12 disabled:opacity-50"
+                className="flex items-center justify-center gap-1 rounded-xl border border-white/[0.12] bg-white/[0.06] px-3 py-2 text-[11.5px] text-zinc-200 hover:bg-white/[0.12] disabled:opacity-50"
               >
                 {testing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Wifi className="h-3.5 w-3.5 text-sky-400" />}
                 <span>测试连接</span>
@@ -520,15 +827,233 @@ export const CloudComputeDrawer: React.FC = () => {
           </div>
         ) : (
           <>
+            {/* Section 1: Auto-Detect Connected ComfyUI Workflows + Manual Add */}
+            {comfy.connected && (
+              <div className="rounded-2xl border border-white/[0.08] bg-white/[0.03] p-2.5 space-y-2">
+                <div className="flex items-center justify-between gap-1.5">
+                  <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-white">
+                    <ScanSearch className="h-3.5 w-3.5 text-sky-400" />
+                    <span>自动检测 ComfyUI 工作流</span>
+                    {scannedOnce && (
+                      <span className="rounded-full bg-white/10 px-1.5 py-0.5 text-[9.5px] text-zinc-300">
+                        {remoteWorkflows.length}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={scanningWorkflows}
+                      onClick={() => scanRemoteWorkflows(false)}
+                      title="重新扫描当前 ComfyUI 中保存的工作流"
+                      className="flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.05] px-2 py-1 text-[10px] text-zinc-200 hover:bg-white/10 disabled:opacity-50"
+                    >
+                      <RefreshCw className={`h-2.5 w-2.5 ${scanningWorkflows ? 'animate-spin' : ''}`} />
+                      <span>扫描</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSidebarTab('workflows')}
+                      title="手动上传 / 粘贴自定义工作流 JSON"
+                      className="flex items-center gap-1 rounded-lg border border-sky-400/30 bg-sky-500/15 px-2 py-1 text-[10px] text-sky-200 hover:bg-sky-500/25"
+                    >
+                      <Upload className="h-2.5 w-2.5" />
+                      <span>手动添加</span>
+                    </button>
+                  </div>
+                </div>
+
+                {scanningWorkflows && !scannedOnce ? (
+                  <div className="flex items-center justify-center gap-1.5 py-3 text-[11px] text-zinc-400">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-400" />
+                    <span>正在扫描 ComfyUI 工作流目录…</span>
+                  </div>
+                ) : remoteWorkflows.length === 0 ? (
+                  <div className="rounded-xl bg-black/30 px-2.5 py-2 text-[10.5px] leading-relaxed text-zinc-400">
+                    未在当前 ComfyUI 的 <code className="text-zinc-300">workflows/</code> 目录下检测到已保存工作流。可在 ComfyUI 里点保存后再点「扫描」，或点右上角「手动添加」导入 `.json`。
+                  </div>
+                ) : (
+                  <div className="max-h-[176px] space-y-1.5 overflow-y-auto pr-0.5">
+                    {remoteWorkflows.map((item) => {
+                      const importedWf = customByRemotePath.get(item.path.replace(/\\/g, '/').toLowerCase());
+                      const isImporting = importingPath === item.path;
+                      return (
+                        <div
+                          key={item.path}
+                          className="flex items-center justify-between gap-2 rounded-xl border border-white/[0.06] bg-black/30 px-2.5 py-1.5"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1">
+                              <Workflow className="h-3 w-3 shrink-0 text-sky-300" />
+                              <span className="truncate text-[11px] font-medium text-zinc-100" title={item.path}>
+                                {item.name}
+                              </span>
+                            </div>
+                            <div className="mt-0.5 flex items-center gap-1.5 text-[9.5px] text-zinc-500">
+                              {item.folder && <span className="truncate max-w-[110px]">{item.folder}</span>}
+                              {item.size > 0 && <span>{(item.size / 1024).toFixed(1)} KB</span>}
+                            </div>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1">
+                            {importedWf ? (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => applyWorkflowToCanvas(importedWf)}
+                                  className="flex items-center gap-0.5 rounded-lg bg-emerald-500/20 border border-emerald-400/35 px-2 py-1 text-[10px] font-medium text-emerald-200 hover:bg-emerald-500/30"
+                                >
+                                  <Play className="h-2.5 w-2.5" />
+                                  <span>去画布用</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isImporting}
+                                  onClick={() => handleImportRemoteWorkflow(item)}
+                                  title="从 ComfyUI 重新同步更新"
+                                  className="rounded-lg p-1 text-zinc-400 hover:bg-white/10 hover:text-white disabled:opacity-50"
+                                >
+                                  {isImporting ? (
+                                    <Loader2 className="h-3 w-3 animate-spin" />
+                                  ) : (
+                                    <RefreshCw className="h-3 w-3" />
+                                  )}
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={isImporting}
+                                onClick={() => handleImportRemoteWorkflow(item)}
+                                className="flex items-center gap-1 rounded-lg bg-sky-500/20 border border-sky-400/35 px-2 py-1 text-[10px] font-medium text-sky-100 hover:bg-sky-500/30 disabled:opacity-50"
+                              >
+                                {isImporting ? (
+                                  <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                                ) : (
+                                  <Download className="h-2.5 w-2.5" />
+                                )}
+                                <span>一键导入</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Section 2: Installed Models Zero-Upload Adapter */}
+            {comfy.connected && totalPrimaryModels > 0 && (
+              <div className="rounded-2xl border border-white/[0.08] bg-white/[0.03] p-2.5 space-y-2">
+                <button
+                  type="button"
+                  onClick={() => setModelsExpanded((v) => !v)}
+                  className="flex w-full items-center justify-between gap-2 text-left"
+                >
+                  <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-white">
+                    <Layers className="h-3.5 w-3.5 text-violet-300" />
+                    <span>{isCloudMode ? '云端已安装模型（零上传用）' : '已安装模型（一键建工作流）'}</span>
+                    <span className="rounded-full bg-violet-500/20 px-1.5 py-0.5 text-[9.5px] text-violet-200">
+                      {totalPrimaryModels}
+                    </span>
+                  </div>
+                  {modelsExpanded ? (
+                    <ChevronUp className="h-3.5 w-3.5 text-zinc-400" />
+                  ) : (
+                    <ChevronDown className="h-3.5 w-3.5 text-zinc-400" />
+                  )}
+                </button>
+
+                {modelsExpanded && (
+                  <div className="space-y-2">
+                    <div className="text-[10px] leading-relaxed text-zinc-400">
+                      点击任意已装模型即可自动组装标准 ComfyUI 生图工作流，无需上传几十 G 本地权重。
+                    </div>
+                    {totalPrimaryModels > 5 && (
+                      <input
+                        value={modelSearch}
+                        onChange={(e) => setModelSearch(e.target.value)}
+                        placeholder="筛选模型文件名 (如 flux / xl / qwen)..."
+                        className="w-full rounded-lg border border-white/[0.08] bg-black/40 px-2 py-1 text-[10.5px] text-zinc-100 placeholder-zinc-500 outline-none focus:border-violet-400/50 select-text"
+                      />
+                    )}
+                    <div className="max-h-[188px] space-y-1.5 overflow-y-auto pr-0.5">
+                      {allPrimaryModels.slice(0, 40).map((m) => {
+                        const existingWf = customByModelKey.get(m.key.toLowerCase());
+                        const isBusy = generatingModelKey === m.key;
+                        return (
+                          <div
+                            key={m.key}
+                            className="flex items-center justify-between gap-2 rounded-xl border border-white/[0.06] bg-black/30 px-2 py-1.5"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5">
+                                <span
+                                  className={`shrink-0 rounded px-1 py-0.5 text-[9px] font-medium ${
+                                    m.type === 'checkpoint'
+                                      ? 'bg-emerald-500/20 text-emerald-300'
+                                      : m.type === 'gguf'
+                                        ? 'bg-amber-500/20 text-amber-200'
+                                        : 'bg-violet-500/20 text-violet-200'
+                                  }`}
+                                >
+                                  {m.tag}
+                                </span>
+                                <span className="truncate text-[10.5px] text-zinc-200" title={m.name}>
+                                  {modelBasename(m.name)}
+                                </span>
+                              </div>
+                            </div>
+                            {existingWf ? (
+                              <button
+                                type="button"
+                                onClick={() => applyWorkflowToCanvas(existingWf)}
+                                className="flex shrink-0 items-center gap-0.5 rounded-lg border border-emerald-400/35 bg-emerald-500/20 px-2 py-1 text-[10px] font-medium text-emerald-200 hover:bg-emerald-500/30"
+                              >
+                                <Play className="h-2.5 w-2.5" />
+                                <span>去画布用</span>
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => handleGenerateModelWorkflow(m.type, m.name)}
+                                className="flex shrink-0 items-center gap-1 rounded-lg border border-violet-400/35 bg-violet-500/20 px-2 py-1 text-[10px] font-medium text-violet-100 hover:bg-violet-500/30 disabled:opacity-50"
+                              >
+                                {isBusy ? (
+                                  <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                                ) : (
+                                  <Sparkles className="h-2.5 w-2.5" />
+                                )}
+                                <span>生成工作流</span>
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                      {allPrimaryModels.length > 40 && (
+                        <div className="py-1 text-center text-[10px] text-zinc-500">
+                          共 {allPrimaryModels.length} 个模型，请输入关键字快速筛选
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Add New Cloud Node Button */}
             <button
               type="button"
               onClick={() => openNewCloudForm('xiangongyun')}
-              className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-sky-400/35 bg-sky-500/18 py-2 text-[12px] font-medium text-sky-100 hover:bg-sky-500/28 transition-colors"
+              className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-sky-400/35 bg-sky-500/[0.18] py-2 text-[12px] font-medium text-sky-100 hover:bg-sky-500/[0.28] transition-colors"
             >
               <Plus className="h-3.5 w-3.5" />
               <span>添加云端节点（仙宫云 / AutoDL / RunPod）</span>
             </button>
 
+            {/* Configured Profiles List */}
             <div className="space-y-2">
               <div className="text-[11px] font-medium text-zinc-400">
                 已配置的算力节点 ({profiles.length})
@@ -546,7 +1071,7 @@ export const CloudComputeDrawer: React.FC = () => {
                     key={p.id}
                     className={`rounded-xl border p-2.5 transition-colors ${
                       isActive
-                        ? 'border-sky-400/45 bg-sky-500/12'
+                        ? 'border-sky-400/45 bg-sky-500/[0.12]'
                         : 'border-white/[0.08] bg-white/[0.03] hover:border-white/[0.16]'
                     }`}
                   >
@@ -582,9 +1107,25 @@ export const CloudComputeDrawer: React.FC = () => {
 
                     <div className="mt-2 flex items-center justify-between gap-1.5 border-t border-white/[0.06] pt-2">
                       {isActive ? (
-                        <span className="flex flex-1 items-center gap-1 text-[11px] font-medium text-emerald-300">
-                          <Check className="h-3.5 w-3.5" /> 当前使用中
-                        </span>
+                        comfy.connected ? (
+                          <span className="flex flex-1 items-center gap-1 text-[11px] font-medium text-emerald-300">
+                            <Check className="h-3.5 w-3.5" /> 当前使用中
+                          </span>
+                        ) : (
+                          <div className="flex flex-1 items-center justify-between gap-1.5">
+                            <span className="flex items-center gap-1 text-[11px] font-medium text-amber-300">
+                              <WifiOff className="h-3.5 w-3.5" /> 已选中 · 未连接
+                            </span>
+                            <button
+                              type="button"
+                              disabled={probing}
+                              onClick={handleReprobe}
+                              className="rounded-md border border-amber-400/35 bg-amber-500/15 px-2 py-0.5 text-[10.5px] text-amber-200 hover:bg-amber-500/25 disabled:opacity-50"
+                            >
+                              {probing ? '探测中…' : '重试连接'}
+                            </button>
+                          </div>
+                        )
                       ) : (
                         <button
                           type="button"

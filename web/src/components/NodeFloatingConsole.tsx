@@ -1,4 +1,10 @@
+import {Gallery} from './Gallery'
+import { generationSettings, composeStudioPrompt } from '../data/presets';
+import { WorkflowPicker } from './WorkflowPicker';
+import { PlazaPreview } from './PlazaPreview';
+import {ExpressionPicker} from './StudioExtras';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Plus,
   Layers,
@@ -10,6 +16,12 @@ import {
   Maximize2,
   Minimize2,
   ChevronDown,
+  ChevronRight,
+  Search,
+  Play,
+  AudioLines,
+  FileText,
+  FolderClosed,
   Sparkles,
   Languages,
   SlidersHorizontal,
@@ -35,9 +47,13 @@ import {
   VIDEO_MODEL_PRESETS,
   IMAGE_MODEL_PRESETS,
   PROMPT_TEMPLATES,
+  resolvePresetPromptTokens,
+  stripPresetTokenFromPrompt,
 } from '../data/presets';
 import { useStudioStore, setNodesSubmitting } from '../store/studioStore';
 import { api } from '../services/api';
+import { formatElapsedClock } from '../utils/timeFormat';
+import { PromptRichEditor, type PromptRichEditorHandle } from './PromptRichEditor';
 
 interface Props {
   node: CanvasNode;
@@ -58,20 +74,21 @@ function estimateLocalVram(node: CanvasNode) {
   if (mode === 'upscale_kandinsky') return node.kind === 'video' ? '10.5' : '7.2';
   if (mode === 'upscale_relayvsr') return '9.4';
   if (node.kind === 'image') {
-    if (node.modelPreset === 'moss-sft-int8') return node.resolutionTier === '2K' ? '10.6' : '8.8';
-    if (node.modelPreset === 'moss-sft-bf16' || node.modelPreset === 'moss-sft-bf16-hq') return node.resolutionTier === '2K' ? '14.2' : '12.6';
-    return node.resolutionTier === '2K' ? '14.2' : '11.8';
+    if (node.modelPreset === 'moss-sft-int8') return node.resolutionTier === '4K' ? '16.8' : node.resolutionTier === '2K' ? '10.6' : '8.8';
+    if (node.modelPreset === 'moss-sft-bf16' || node.modelPreset === 'moss-sft-bf16-hq') return node.resolutionTier === '4K' ? '21.4' : node.resolutionTier === '2K' ? '14.2' : '12.6';
+    return node.resolutionTier === '4K' ? '21.8' : node.resolutionTier === '2K' ? '14.2' : '11.8';
   }
   let base = 11.4;
   if (node.resolutionTier === '384P') base = 10.6;
   else if (node.resolutionTier === '480P') base = 12.1;
   else if (node.resolutionTier === '544P') base = 13.0;
   else if (node.resolutionTier === '768P') base = 14.9;
+  else if (node.resolutionTier === '1080P') base = 21.5;
   if (node.modelPreset === 'h3-cinema-pro' || node.modelPreset === 'h3-fl2va-quality20') base += 0.4;
   if ((node.clipDuration || 5) >= 10) base += 0.7;
   if (node.videoMode === 'ref2va') base += 0.4;
   if (node.advanced?.latentUpscale) base += 0.6;
-  return Math.min(15.6, base).toFixed(1);
+  return (node.resolutionTier === '1080P' ? Math.min(28.0, base) : Math.min(15.6, base)).toFixed(1);
 }
 
 const CONSOLE_POS_STORAGE_KEY = 'libtv_console_manual_pos_v1';
@@ -103,21 +120,30 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
   const nodes = useStudioStore((s) => s.nodes);
   const edges = useStudioStore((s) => s.edges);
   const characters = useStudioStore((s) => s.characters);
+  const assets = useStudioStore((s) => s.assets);
   const hardware = useStudioStore((s) => s.hardware);
   const comfy = useStudioStore((s) => s.comfy);
+  const ensureComfyConnected = useStudioStore((s) => s.ensureComfyConnected);
+  const forceStopJobs = useStudioStore((s) => s.forceStopJobs);
   const updateNode = useStudioStore((s) => s.updateNode);
   const addNode = useStudioStore((s) => s.addNode);
   const selectNodes = useStudioStore((s) => s.selectNodes);
   const addEdge = useStudioStore((s) => s.addEdge);
+  const deleteEdge = useStudioStore((s) => s.deleteEdge);
+  const moveIncomingEdge = useStudioStore((s) => s.moveIncomingEdge);
   const openAssetModal = useStudioStore((s) => s.openAssetModal);
   const pushToast = useStudioStore((s) => s.pushToast);
   const activeSidebarTab = useStudioStore((s) => s.activeSidebarTab);
   const setSidebarTab = useStudioStore((s) => s.setSidebarTab);
   const customWorkflows = useStudioStore((s) => s.customWorkflows);
+  const queueJobs = useStudioStore((s) => s.queueJobs);
+  const setHardwareModalOpen = useStudioStore((s) => s.setHardwareModalOpen);
 
   const [openPresetCat, setOpenPresetCat] = useState<string | null>(null);
   const [openMenu, setOpenMenu] = useState<null | 'model' | 'mode' | 'params' | 'advanced' | 'templates' | 'canvasRef' | 'tags' | 'more'>(null);
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
+  const [mentionSearch, setMentionSearch] = useState('');
+  const [mentionCategory, setMentionCategory] = useState<null | 'image' | 'video' | 'audio' | 'text' | 'asset'>(null);
   const [expanded, setExpanded] = useState(false);
   const [polishing, setPolishing] = useState(false);
   const [translating, setTranslating] = useState(false);
@@ -126,8 +152,54 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
   const [manualPos, setManualPos] = useState<{ left: number; top: number } | null>(() => loadSavedConsolePos());
   const [isDragging, setIsDragging] = useState(false);
   const [viewport, setViewport] = useState(() => ({ w: window.innerWidth, h: window.innerHeight }));
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const localRunStartRef = useRef<number | null>(null);
+  const [dragRefGhost, setDragRefGhost] = useState<{
+    key: string;
+    group: 'edge' | 'pin';
+    thumbUrl?: string;
+    isVideoThumb?: boolean;
+    picIdx: number;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [dragOverRefKey, setDragOverRefKey] = useState<string | null>(null);
+  const suppressRefClickRef = useRef(false);
+  const refStripContainerRef = useRef<HTMLDivElement>(null);
 
   const consoleRef = useRef<HTMLDivElement>(null);
+
+  const matchingActiveJob = useMemo(
+    () =>
+      queueJobs.find(
+        (j) =>
+          (node.activeJobId && j.id === node.activeJobId) ||
+          (j.nodeId === node.id && (j.status === 'running' || j.status === 'queued'))
+      ) || null,
+    [queueJobs, node.activeJobId, node.id]
+  );
+  const effectiveStartedAt = node.renderStartedAt || matchingActiveJob?.startedAt || null;
+
+  useEffect(() => {
+    if (node.status !== 'running') {
+      localRunStartRef.current = null;
+      setElapsedSec(0);
+      return;
+    }
+    const parsedStart = effectiveStartedAt ? Date.parse(effectiveStartedAt) : NaN;
+    if (Number.isFinite(parsedStart)) {
+      localRunStartRef.current = parsedStart;
+    } else if (!localRunStartRef.current) {
+      localRunStartRef.current = Date.now();
+    }
+    const tick = () => {
+      const base = localRunStartRef.current || Date.now();
+      setElapsedSec(Math.max(0, Math.floor((Date.now() - base) / 1000)));
+    };
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [node.id, node.status, effectiveStartedAt]);
 
   useEffect(() => {
     const onResize = () => setViewport({ w: window.innerWidth, h: window.innerHeight });
@@ -140,7 +212,7 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
     setOpenMenu((prev) => (prev === name ? null : name));
   };
 
-  // Capture-phase click-outside & Escape auto-dismiss for ALL console popups (画幅比例, 模型, 模式, 高级参数, 风格/配色/构图, 预设提示词, 画布参考, 标记, 更多)
+  // Capture-phase click-outside & Escape auto-dismiss for ALL console popups (画幅比例, 模型, 模式, 高级参数, 风格/配色/构图, 预设提示词, 画布参考, 标记, 更多, @提及)
   useEffect(() => {
     if (!openMenu && !openPresetCat && !graphPreviewJson && mentionQuery === null) return;
     const onPointerOutside = (e: MouseEvent) => {
@@ -150,6 +222,15 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
         setOpenMenu(null);
         setOpenPresetCat(null);
       }
+      if (
+        mentionQuery !== null &&
+        !target?.closest('[data-console-pop="mention"]') &&
+        !target?.closest('[data-prompt-editor]')
+      ) {
+        setMentionQuery(null);
+        setMentionSearch('');
+        setMentionCategory(null);
+      }
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
@@ -158,6 +239,8 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
         setOpenMenu(null);
         setOpenPresetCat(null);
         setMentionQuery(null);
+        setMentionSearch('');
+        setMentionCategory(null);
       }
     };
     window.addEventListener('mousedown', onPointerOutside, true);
@@ -169,7 +252,18 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
   }, [openMenu, openPresetCat, graphPreviewJson, mentionQuery]);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const promptEditorRef = useRef<PromptRichEditorHandle>(null);
+
+  const insertTagAtCursor = (
+    tag: string,
+    sourceLabel?: string,
+    opts?: { replaceMention?: boolean; thumbOverride?: { thumbUrl?: string; title?: string; picIdx?: number } }
+  ) => {
+    promptEditorRef.current?.insertTokenAtCursor(tag, opts);
+    if (sourceLabel) {
+      pushToast(`已插入 ${tag}（${sourceLabel}）`, 'info');
+    }
+  };
 
   const isVideo = node.kind === 'video';
   const categories = isVideo ? VIDEO_PRESET_CATEGORIES : IMAGE_PRESET_CATEGORIES;
@@ -192,63 +286,339 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
     () => [...builtinModelList.map((m) => ({ ...m, isCustom: false })), ...customModelList],
     [builtinModelList, customModelList]
   );
-  const activeModel = modelList.find((m) => m.id === node.modelPreset) || modelList[0];
+  const activeModel = modelList.find((m) => m.id === node.modelPreset) ||
+    (node.modelPreset?.startsWith('custom:') ? {...modelList[0],id:node.modelPreset,label:'工作流缺失 · 请重新选择'} : modelList[0]);
 
+  // Strictly preserve incoming edge connection order (never node creation order!)
   const upstreamNodes = useMemo(() => {
-    const srcIds = edges.filter((e) => e.targetId === node.id).map((e) => e.sourceId);
-    return nodes.filter((n) => srcIds.includes(n.id));
-  }, [edges, nodes, node.id]);
+    const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+    const seen = new Set<string>();
+    const ordered: CanvasNode[] = [];
+    for (const e of edges) {
+      if (e.targetId !== node.id || seen.has(e.sourceId)) continue;
+      const src = nodeMap.get(e.sourceId);
+      if (src) {
+        seen.add(e.sourceId);
+        const pin=node.fixedInputs?.[src.id];ordered.push(pin?{...src,mediaUrl:pin.url,lastFrameUrl:pin.frame}:src);
+      }
+    }
+    return ordered;
+  }, [edges, nodes, node.id,node.fixedInputs]);
 
-  const mentionCandidates = useMemo(() => {
-    const q = (mentionQuery || '').toLowerCase();
-    const list: Array<{ id: string; label: string; badge: string; kind: 'node' | 'character'; refNodeId?: string; promptHint?: string }> = [];
-    nodes
-      .filter((n) => n.id !== node.id && ['image', 'video', 'audio', 'text', 'director'].includes(n.kind))
-      .forEach((n) => {
-        list.push({ id: n.id, label: n.title, badge: n.kind.toUpperCase(), kind: 'node', refNodeId: n.id });
+  type RefVisualItem = {
+    key: string;
+    group: 'edge' | 'pin';
+    edgeId?: string;
+    pinIndex?: number;
+    picIdx: number;
+    picTag: string;
+    title: string;
+    thumbUrl?: string;
+    isVideoThumb?: boolean;
+    badgeText?: string;
+    sourceNodeId?: string;
+    onRemove?: () => void;
+  };
+
+  const { visualRefs, otherUpstream, upstreamVisualCount } = useMemo(() => {
+    const refs: RefVisualItem[] = [];
+    const others: CanvasNode[] = [];
+    let picCounter = 0;
+
+    for (const up of upstreamNodes) {
+      if (up.kind === 'image') {
+        const picIdx = ++picCounter;
+        const incomingEdge = edges.find((e) => e.sourceId === up.id && e.targetId === node.id);
+        refs.push({
+          key: `up-${up.id}`,
+          group: 'edge',
+          edgeId: incomingEdge?.id,
+          picIdx,
+          picTag: `<Picture ${picIdx}>`,
+          title: up.title,
+          thumbUrl: up.mediaUrl,
+          badgeText: !up.mediaUrl ? '待出图' : undefined,
+          sourceNodeId: up.id,
+          onRemove: incomingEdge ? () => deleteEdge(incomingEdge.id) : undefined,
+        });
+      } else if (up.kind === 'director' && up.directorData?.snapshotUrl) {
+        const picIdx = ++picCounter;
+        const incomingEdge = edges.find((e) => e.sourceId === up.id && e.targetId === node.id);
+        refs.push({
+          key: `up-${up.id}`,
+          group: 'edge',
+          edgeId: incomingEdge?.id,
+          picIdx,
+          picTag: `<Picture ${picIdx}>`,
+          title: up.title,
+          thumbUrl: up.directorData.snapshotUrl,
+          badgeText: '导演图',
+          sourceNodeId: up.id,
+          onRemove: incomingEdge ? () => deleteEdge(incomingEdge.id) : undefined,
+        });
+      } else if (up.kind === 'video' && (up.lastFrameUrl || up.mediaUrl)) {
+        const picIdx = ++picCounter;
+        const incomingEdge = edges.find((e) => e.sourceId === up.id && e.targetId === node.id);
+        refs.push({
+          key: `up-${up.id}`,
+          group: 'edge',
+          edgeId: incomingEdge?.id,
+          picIdx,
+          picTag: `<Picture ${picIdx}>`,
+          title: up.title,
+          thumbUrl: up.lastFrameUrl || up.mediaUrl,
+          isVideoThumb: !up.lastFrameUrl && Boolean(up.mediaUrl),
+          badgeText: up.lastFrameUrl ? '尾帧' : '视频',
+          sourceNodeId: up.id,
+          onRemove: incomingEdge ? () => deleteEdge(incomingEdge.id) : undefined,
+        });
+      } else {
+        others.push(up);
+      }
+    }
+
+    const upVisCount = refs.length;
+    const pinnedList = node.pinnedRefUrls || [];
+
+    pinnedList.forEach((pin, idx) => {
+      const picIdx = ++picCounter;
+      refs.push({
+        key: `pin-${pin.url}-${idx}`,
+        group: 'pin',
+        pinIndex: idx,
+        picIdx,
+        picTag: `<Picture ${picIdx}>`,
+        title: pin.label,
+        thumbUrl: pin.url,
+        badgeText: pin.role === 'first' ? '首帧' : pin.role === 'last' ? '尾帧' : undefined,
+        onRemove: () =>
+          updateNode(node.id, {
+            pinnedRefUrls: pinnedList.filter((_, i) => i !== idx),
+          }),
       });
-    characters.forEach((c) => {
-      list.push({ id: c.id, label: c.name, badge: '角色库', kind: 'character', promptHint: c.prompt });
     });
-    return q ? list.filter((it) => it.label.toLowerCase().includes(q)) : list;
-  }, [nodes, characters, node.id, mentionQuery]);
+
+    return { visualRefs: refs, otherUpstream: others, upstreamVisualCount: upVisCount };
+  }, [upstreamNodes, edges, node.id, node.pinnedRefUrls, deleteEdge, updateNode]);
+
+  const startRefThumbDrag = (e: React.PointerEvent, srcRef: RefVisualItem) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    const sameGroupCount = visualRefs.filter((r) => r.group === srcRef.group).length;
+    if (sameGroupCount < 2) return;
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let dragging = false;
+    let currentOverKey: string | null = null;
+
+    const findTargetKey = (cx: number, cy: number): string | null => {
+      const strip = refStripContainerRef.current;
+      if (!strip) return null;
+      const els = strip.querySelectorAll<HTMLElement>('[data-ref-thumb-key]');
+      let bestKey: string | null = null;
+      let bestDist = Infinity;
+      els.forEach((el) => {
+        const key = el.dataset.refThumbKey || '';
+        const grp = el.dataset.refThumbGroup || '';
+        if (grp !== srcRef.group) return;
+        const rect = el.getBoundingClientRect();
+        if (cy < rect.top - 28 || cy > rect.bottom + 28) return;
+        const centerX = rect.left + rect.width / 2;
+        const centerY = rect.top + rect.height / 2;
+        const d = Math.hypot(cx - centerX, cy - centerY);
+        if (cx >= rect.left - 14 && cx <= rect.right + 14 && d < bestDist) {
+          bestDist = d;
+          bestKey = key;
+        }
+      });
+      return bestKey;
+    };
+
+    const onMove = (ev: PointerEvent) => {
+      if (!dragging && Math.hypot(ev.clientX - startX, ev.clientY - startY) > 5) {
+        dragging = true;
+      }
+      if (!dragging) return;
+      setDragRefGhost({
+        key: srcRef.key,
+        group: srcRef.group,
+        thumbUrl: srcRef.thumbUrl,
+        isVideoThumb: srcRef.isVideoThumb,
+        picIdx: srcRef.picIdx,
+        x: ev.clientX,
+        y: ev.clientY,
+      });
+      const hitKey = findTargetKey(ev.clientX, ev.clientY);
+      currentOverKey = hitKey && hitKey !== srcRef.key ? hitKey : null;
+      setDragOverRefKey(currentOverKey);
+    };
+
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      setDragRefGhost(null);
+      setDragOverRefKey(null);
+    };
+
+    const onUp = () => {
+      cleanup();
+      if (!dragging) return;
+      suppressRefClickRef.current = true;
+      window.setTimeout(() => {
+        suppressRefClickRef.current = false;
+      }, 120);
+
+      if (!currentOverKey) return;
+      const targetRef = visualRefs.find((r) => r.key === currentOverKey);
+      if (!targetRef || targetRef.group !== srcRef.group) return;
+
+      if (srcRef.group === 'edge' && srcRef.edgeId && targetRef.edgeId) {
+        moveIncomingEdge(node.id, srcRef.edgeId, targetRef.edgeId);
+      } else if (
+        srcRef.group === 'pin' &&
+        srcRef.pinIndex !== undefined &&
+        targetRef.pinIndex !== undefined
+      ) {
+        const nextPinned = [...(node.pinnedRefUrls || [])];
+        const [moved] = nextPinned.splice(srcRef.pinIndex, 1);
+        if (moved) {
+          nextPinned.splice(targetRef.pinIndex, 0, moved);
+          updateNode(node.id, { pinnedRefUrls: nextPinned });
+        }
+      }
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  };
+
+  const closeMentionMenu = () => {
+    setMentionQuery(null);
+    setMentionSearch('');
+    setMentionCategory(null);
+  };
+
+  const attachAndInsertCanvasNode = (target: CanvasNode, replaceMention = false) => {
+    const existing = visualRefs.find((r) => r.sourceNodeId === target.id);
+    if (existing) {
+      insertTagAtCursor(existing.picTag, existing.title, {
+        replaceMention,
+        thumbOverride: { thumbUrl: existing.thumbUrl, title: existing.title, picIdx: existing.picIdx },
+      });
+      closeMentionMenu();
+      return;
+    }
+
+    if (target.kind === 'image' || target.kind === 'director' || target.kind === 'video') {
+      addEdge(
+        target.id,
+        node.id,
+        target.kind === 'image' ? 'ref_image' : target.kind === 'video' ? 'first_frame' : 'context',
+        target.kind === 'image' ? '<Picture>' : undefined
+      );
+      const nextIdx = upstreamVisualCount + 1;
+      const thumbUrl =
+        target.kind === 'director'
+          ? target.directorData?.snapshotUrl
+          : target.lastFrameUrl || target.mediaUrl;
+      insertTagAtCursor(`<Picture ${nextIdx}>`, target.title, {
+        replaceMention,
+        thumbOverride: { thumbUrl, title: target.title, picIdx: nextIdx },
+      });
+      closeMentionMenu();
+      return;
+    }
+
+    if (target.kind === 'audio') {
+      addEdge(target.id, node.id, 'audio', '32kHz');
+      if (replaceMention) {
+        promptEditorRef.current?.insertTokenAtCursor('', { replaceMention: true });
+      }
+      pushToast(`已关联音轨节点「${target.title}」`, 'success');
+      closeMentionMenu();
+      return;
+    }
+
+    if (target.kind === 'text') {
+      addEdge(target.id, node.id, 'context', '提示词');
+      const snippet = (target.text || target.title).trim();
+      promptEditorRef.current?.insertTokenAtCursor(snippet, { replaceMention });
+      pushToast(`已引用文本节点「${target.title}」`, 'success');
+      closeMentionMenu();
+    }
+  };
+
+  const attachAndInsertImageUrl = (url: string, label: string, replaceMention = false) => {
+    const existing = visualRefs.find((r) => r.thumbUrl === url);
+    if (existing) {
+      insertTagAtCursor(existing.picTag, existing.title, {
+        replaceMention,
+        thumbOverride: { thumbUrl: existing.thumbUrl, title: existing.title, picIdx: existing.picIdx },
+      });
+      closeMentionMenu();
+      return;
+    }
+    const nextPinned = [...(node.pinnedRefUrls || []), { label, url, role: 'ref' as const }];
+    const nextIdx = visualRefs.length + 1;
+    updateNode(node.id, { pinnedRefUrls: nextPinned });
+    insertTagAtCursor(`<Picture ${nextIdx}>`, label, {
+      replaceMention,
+      thumbOverride: { thumbUrl: url, title: label, picIdx: nextIdx },
+    });
+    closeMentionMenu();
+  };
 
   const localLoras = hardware?.localModels?.loras || [];
 
   const handlePromptChange = (val: string) => {
     updateNode(node.id, { prompt: val });
-    const match = /@([^\s@]*)$/.exec(val);
-    if (match) setMentionQuery(match[1]);
-    else setMentionQuery(null);
   };
 
-  const insertMention = (item: (typeof mentionCandidates)[number]) => {
-    const cur = node.prompt || '';
-    const replaced = cur.replace(/@([^\s@]*)$/, `@${item.label} `);
-    updateNode(node.id, { prompt: replaced });
-    if (item.kind === 'node' && item.refNodeId) {
-      addEdge(item.refNodeId, node.id, 'ref_image', '引用');
-    }
-    setMentionQuery(null);
-    textareaRef.current?.focus();
-  };
+  const resolvedPresets = useMemo(
+    () => resolvePresetPromptTokens(node.presets),
+    [node.presets]
+  );
 
-  const handlePresetPick = (catKey: keyof PresetSelection, label: string, token: string) => {
+  const handlePresetPick = (catKey: keyof PresetSelection, label: string, _token?: string) => {
     const nextPresets: PresetSelection = { ...(node.presets || {}) };
     if (nextPresets[catKey] === label) {
       delete nextPresets[catKey];
     } else {
       nextPresets[catKey] = label;
     }
-    const basePrompt = node.prompt || '';
-    const nextPrompt =
-      nextPresets[catKey] && !basePrompt.includes(token)
-        ? basePrompt
-          ? `${basePrompt.trim()}，${token}`
-          : token
-        : basePrompt;
-    updateNode(node.id, { presets: nextPresets, prompt: nextPrompt });
+    // Keep main prompt clean: gently strip any legacy auto-appended token for this category
+    const cleanedPrompt = stripPresetTokenFromPrompt(node.prompt || '', catKey);
+    updateNode(node.id, {
+      presets: nextPresets,
+      ...(cleanedPrompt !== (node.prompt || '') ? { prompt: cleanedPrompt } : {}),
+    });
     setOpenPresetCat(null);
+  };
+
+  const clearPresetKey = (catKey: keyof PresetSelection) => {
+    const nextPresets: PresetSelection = { ...(node.presets || {}) };
+    delete nextPresets[catKey];
+    const cleanedPrompt = stripPresetTokenFromPrompt(node.prompt || '', catKey);
+    updateNode(node.id, {
+      presets: nextPresets,
+      ...(cleanedPrompt !== (node.prompt || '') ? { prompt: cleanedPrompt } : {}),
+    });
+  };
+
+  const clearAllPresets = () => {
+    let cleanedPrompt = node.prompt || '';
+    for (const entry of resolvedPresets.entries) {
+      cleanedPrompt = stripPresetTokenFromPrompt(cleanedPrompt, entry.key);
+    }
+    updateNode(node.id, {
+      presets: {},
+      ...(cleanedPrompt !== (node.prompt || '') ? { prompt: cleanedPrompt } : {}),
+    });
   };
 
   const handleUploadRef = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -268,34 +638,64 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
     e.target.value = '';
   };
 
-  const handlePolish = async () => {
-    setPolishing(true);
-    try {
-      const res = await api.enhancePrompt({
-        prompt: node.prompt || '',
-        kind: isVideo ? 'video' : 'image',
-        presets: node.presets as Record<string, string | undefined>,
-        duration: node.clipDuration || 5,
-      });
-      updateNode(node.id, { prompt: res.enhanced });
-      pushToast(`提示词润色完成 (${res.provider})`, 'success');
-    } catch (err) {
-      pushToast((err as Error).message, 'error');
-    } finally {
+  const [proposal, setProposal] = useState<{id:string; original:string; text:string; label:string}|null>(null);
+  const refineAbortRef = useRef<{ ctrl: AbortController; translate: boolean } | null>(null);
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    if (!polishing && !translating) return;
+    const timer = window.setInterval(() => setElapsed(t => t + 1), 1000);
+    return () => window.clearInterval(timer);
+  }, [polishing, translating]);
+  useEffect(() => { setPolishing(false); setTranslating(false); return () => { refineAbortRef.current?.ctrl.abort(); refineAbortRef.current = null; }; }, [node.id]);
+  const refine = async (translate:boolean) => {
+    // Allow clicking the spinning icon again to cancel immediately
+    if (refineAbortRef.current) {
+      const sameAction = refineAbortRef.current.translate === translate;
+      refineAbortRef.current.ctrl.abort('user_cancel');
+      refineAbortRef.current = null;
       setPolishing(false);
-    }
-  };
-
-  const handleTranslate = async () => {
-    setTranslating(true);
-    try {
-      const res = await api.translatePrompt(node.prompt || '');
-      updateNode(node.id, { prompt: res.translated });
-      pushToast(`双语优化完成 (${res.direction})`, 'success');
-    } catch (err) {
-      pushToast((err as Error).message, 'error');
-    } finally {
       setTranslating(false);
+      if (sameAction) {
+        pushToast(translate ? '已取消翻译请求' : '已取消润色请求', 'info');
+        return;
+      }
+    }
+    const original=node.prompt || '';
+    if (!original.trim()) return pushToast('请先输入提示词','info');
+    const busy = translate ? setTranslating : setPolishing;
+    const ctrl = new AbortController();
+    refineAbortRef.current = { ctrl, translate };
+    const timeoutId = window.setTimeout(() => ctrl.abort('timeout'), 25000);
+    setElapsed(0);
+    busy(true);
+    setProposal(null);
+    pushToast(translate ? '正在翻译提示词…（再点一次图标可取消）' : '正在润色提示词…（再点一次图标可取消）', 'info');
+    try {
+      const context = {
+        studioContext:translate?undefined:[localStorage.getItem('brief:'+useStudioStore.getState().projectId)?.slice(0,3000),localStorage.getItem('context:'+useStudioStore.getState().projectId)==='yes'?[...upstreamNodes.filter(x=>x.kind==='video').slice(-1).map(x=>'上游镜头 '+x.prompt?.slice(0,480)),...nodes.filter(x=>x.kind==='video'&&edges.some(e=>e.sourceId===node.id&&e.targetId===x.id)).slice(0,1).map(x=>'下游镜头 '+x.prompt?.slice(0,480))].join(' '):''].filter(Boolean).join('\n')||undefined,
+        treatment:translate?undefined:node.brief,
+        prompt:original,kind:isVideo?'video' as const:'image' as const,
+        modelPreset:node.modelPreset,mode:isVideo?node.videoMode:node.imageMode,
+        nativeAudio:node.nativeAudio!==false,aspect:node.aspect,referenceCount:visualRefs.length,
+        presets:node.presets as Record<string,string|undefined>,duration:node.clipDuration||5
+      };
+      const res=translate?await api.translatePrompt(original,context,ctrl.signal):await api.enhancePrompt(context,ctrl.signal);
+      if (ctrl.signal.aborted) return;
+      const text='translated' in res?res.translated:res.enhanced;
+      if(text.trim()===original.trim())return pushToast('未获得有效改写，请点右下角「创作 Agent」→ 齿轮配置大模型 API','info');
+      setProposal({id:node.id,original,text,label:('direction' in res?res.direction+' · ':'')+res.provider});
+    } catch(err){
+      if (ctrl.signal.aborted) {
+        if (ctrl.signal.reason === 'timeout') {
+          pushToast('大模型响应超时（25秒），请检查右下角「创作 Agent」大模型 API 配置或本机 Ollama 状态', 'error');
+        }
+        return;
+      }
+      pushToast((err as Error).message,'error');
+    }
+    finally{
+      window.clearTimeout(timeoutId);
+      if (refineAbortRef.current?.ctrl === ctrl) { refineAbortRef.current = null; busy(false); }
     }
   };
 
@@ -359,13 +759,12 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
     }
 
     for (const pin of node.pinnedRefUrls || []) {
-      if (pin.role === 'first' && !firstFrameUrl) firstFrameUrl = pin.url;
-      else if (pin.role === 'last' && !lastFrameUrl) lastFrameUrl = pin.url;
+      if (pin.role === 'first') firstFrameUrl = pin.url;
+      else if (pin.role === 'last') lastFrameUrl = pin.url;
       refImageUrls.push(pin.url);
     }
 
-    const combinedPrompt = [node.prompt || '', ...textParts].filter(Boolean).join('\n').trim()
-      || 'Cinematic live-action film shot, natural daylight, smooth camera movement, native 32kHz stereo ambience.';
+    const combinedPrompt = composeStudioPrompt(node,textParts);
 
     // Source media for upscale modes (current node media, upstream media, or pinned uploaded file)
     let sourceMediaUrl: string | undefined = node.mediaUrl || undefined;
@@ -374,30 +773,18 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
       sourceMediaUrl = upMatch?.mediaUrl || firstFrameUrl || refImageUrls[0];
     }
 
+    if(!isVideo && node.imageMode?.startsWith('upscale_')){
+      sourceMediaUrl=upstreamNodes.find(n=>n.kind==='image'&&n.mediaUrl)?.mediaUrl || refImageUrls[0] || node.sourceMediaUrl || node.mediaUrl || undefined;
+    }
     return {
       nodeId: node.id,
+      projectName: useStudioStore.getState().projectName,
       kind: isVideo ? 'video' : 'image',
       title: node.title,
       prompt: combinedPrompt,
+      refVideoUrl:upstreamNodes.find(n=>n.kind==='video'&&n.mediaUrl)?.mediaUrl,
       mode: isVideo ? node.videoMode || 't2v' : node.imageMode || 't2i',
-      modelPreset: node.modelPreset || (isVideo ? 'h3-cinema-pro' : 'h3-image-int8'),
-      aspect: node.aspect || '16:9',
-      resolution: node.resolutionTier || (isVideo ? '544P' : '1K'),
-      duration: node.clipDuration || 5,
-      nativeAudio: node.nativeAudio !== false,
-      steps: node.advanced?.steps || activeModel.steps,
-      cfg: node.advanced?.cfg ?? (activeModel.id.startsWith('moss') ? 3.0 : 1.0),
-      seed: node.advanced?.seedLocked ? node.advanced.seed : Math.floor(Math.random() * 99999999),
-      shiftVideo: node.advanced?.shiftVideo ?? 12.0,
-      shiftAudio: node.advanced?.shiftAudio ?? 3.0,
-      loraName: node.advanced?.loraName,
-      loraStrength: node.advanced?.loraStrength ?? 1.0,
-      latentUpscale: Boolean(node.advanced?.latentUpscale),
-      upscaleTarget: node.advanced?.upscaleTarget || '768P',
-      upscaleScale: node.advanced?.upscaleScale || 2,
-      creativity: node.advanced?.kandinskyCreativity ?? 4,
-      colorCorrection: node.advanced?.seedvrColorCorrection || 'none',
-      autoFreeVram: node.advanced?.autoFreeVram !== false,
+      ...generationSettings(node,activeModel.id,activeModel.steps),
       sourceMediaUrl,
       firstFrameUrl,
       lastFrameUrl,
@@ -411,20 +798,19 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
   };
 
   const handleStopRender = async () => {
-    try {
-      await api.interruptComfy(node.id);
-      updateNode(node.id, { status: 'idle', progress: 0, statusMessage: '' });
-      pushToast(`已向 ComfyUI 发送停止指令，中断「${node.title}」渲染`, 'info');
-    } catch (err) {
-      updateNode(node.id, { status: 'idle', progress: 0, statusMessage: '' });
-      pushToast((err as Error).message, 'error');
-    }
+    await forceStopJobs({ nodeId: node.id });
   };
 
   const handleGenerate = async () => {
+    if(node.lockedGeneration)return pushToast('生成已锁定，请在创作台解锁','info');
+    // Always run live pre-flight ComfyUI reachability check before spawning cards or enqueueing
+    const ready = await ensureComfyConnected();
+    if (!ready) return;
+
     const basePayload = collectGenPayload();
-    const batchCount = Math.max(1, Math.min(4, Number(node.batchCount || 1)));
-    const baseSeed = Number(basePayload.seed) || Math.floor(Math.random() * 99999999);
+    const batchCount = !isVideo&&isUpscaleMode ? 1 : Math.max(1, Math.min(4, Number(node.batchCount || 1)));
+    if(isUpscaleMode&&!basePayload.sourceMediaUrl){pushToast('请先连入或上传超分源素材','error');return}
+    const baseSeed = Number(basePayload.seed);
     const unitLabel = isVideo ? '个' : '张';
 
     // Build target slots: slot 0 = current node; slots 1..N-1 = neatly gridded sibling cards on canvas
@@ -525,15 +911,14 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
       setNodesSubmitting(targetIds, false);
       useStudioStore.getState().refreshQueue();
 
+      const liveComfy = useStudioStore.getState().comfy;
       pushToast(
-        comfy.connected
-          ? batchCount > 1
-            ? `已提交 ${batchCount}${unitLabel}批量抽卡队列（自动铺开卡片，共用显存热缓存加速生成）`
-            : isVideo && basePayload.resolution === '768P' && (basePayload.duration || 5) >= 10
-              ? `已提交 768P × ${basePayload.duration}s 渲染；16GB 显存长镜头耗时较久，若想 3 倍提速可改用 480P/544P + SeedVR2 超分`
-              : `已提交至本地 ComfyUI (${comfy.baseUrl}) 队列`
-          : '任务已入队；检测到 ComfyUI 未启动，可点击右上角一键启动',
-        comfy.connected ? 'success' : 'info'
+        batchCount > 1
+          ? `已提交 ${batchCount}${unitLabel}批量抽卡队列（自动铺开卡片，共用显存热缓存加速生成）`
+          : isVideo && basePayload.resolution === '768P' && (basePayload.duration || 5) >= 10
+            ? `已提交 768P × ${basePayload.duration}s 渲染；长镜头可先用 384P 小样确认构图与动作`
+            : `已提交至${liveComfy.mode === 'cloud' ? '云端' : '本地'} ComfyUI (${liveComfy.baseUrl}) 队列`,
+        'success'
       );
     } catch (err) {
       setNodesSubmitting(targetIds, false);
@@ -652,6 +1037,10 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
   const isBusy = node.status === 'running' || node.status === 'queued';
 
   const vramEstimate = estimateLocalVram(node);
+  const historyTimes=queueJobs.filter(j=>j.modelPreset===activeModel.id&&j.renderMode===(isVideo?node.videoMode||'t2v':node.imageMode||'t2i')&&j.status==='completed'&&j.elapsedSec).map(j=>j.elapsedSec!).sort((a,b)=>a-b)
+  const median=historyTimes[Math.floor(historyTimes.length/2)]
+  const tight=comfy.mode!=='cloud'&&hardware?.gpu.vramTotalMB&&hardware.gpu.vramFreeMB<Number(vramEstimate)*1024;
+
   const alignedFrames = alignFramesLocal(node.clipDuration || 5);
 
   return (
@@ -675,36 +1064,51 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
           const isOpen = openPresetCat === cat.key;
           return (
             <div key={cat.key} className="relative" data-console-pop={`preset-${cat.key}`}>
-              <button
-                type="button"
-                onClick={() => {
-                  setOpenMenu(null);
-                  setOpenPresetCat(isOpen ? null : cat.key);
-                }}
-                className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[12px] backdrop-blur-xl transition-all ${
+              <div
+                className={`flex items-center rounded-full border text-[12px] backdrop-blur-xl transition-all ${
                   picked || isOpen
                     ? 'border-sky-400/50 bg-[#232730]/95 text-white'
                     : 'border-white/[0.08] bg-[#1E1E1F]/90 text-zinc-300 hover:border-white/[0.18] hover:text-white'
                 }`}
               >
-                <span
-                  style={{ background: cat.swatch }}
-                  className="h-4 w-4 rounded-full border border-white/20 shrink-0 shadow-inner"
-                />
-                <span>{picked || cat.label}</span>
-              </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpenMenu(null);
+                    setOpenPresetCat(isOpen ? null : cat.key);
+                  }}
+                  className={`flex items-center gap-1.5 py-1 ${picked ? 'pl-2.5 pr-1.5' : 'px-2.5'}`}
+                >
+                  <span
+                    style={{ background: cat.swatch }}
+                    className="h-4 w-4 rounded-full border border-white/20 shrink-0 shadow-inner"
+                  />
+                  <span>{picked || cat.label}</span>
+                </button>
+                {picked && (
+                  <button
+                    type="button"
+                    title={`取消${cat.label}预设（不影响主提示词）`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      clearPresetKey(cat.key);
+                    }}
+                    className="mr-1.5 flex h-4 w-4 items-center justify-center rounded-full text-zinc-400 hover:bg-white/15 hover:text-white"
+                  >
+                    <X className="h-2.5 w-2.5" />
+                  </button>
+                )}
+              </div>
 
               {isOpen && (
                 <div className={`absolute ${topPopDir} left-0 z-50 w-[268px] rounded-[16px] libtv-glass p-2.5`}>
                   <div className="mb-2 flex items-center justify-between px-1 text-[11.5px] text-zinc-400">
-                    <span>选择{cat.label}预设</span>
+                    <span>选择{cat.label}预设（独立生效）</span>
                     {picked && (
                       <button
                         type="button"
                         onClick={() => {
-                          const next = { ...(node.presets || {}) };
-                          delete next[cat.key];
-                          updateNode(node.id, { presets: next });
+                          clearPresetKey(cat.key);
                           setOpenPresetCat(null);
                         }}
                         className="text-sky-400 hover:underline"
@@ -725,10 +1129,7 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
                             : 'border-white/[0.06] bg-white/[0.03] text-zinc-300 hover:bg-white/[0.08]'
                         }`}
                       >
-                        <span
-                          style={{ background: opt.swatch }}
-                          className="h-7 w-7 rounded-lg border border-white/15 shrink-0"
-                        />
+                        <PlazaPreview small id={opt.id} palette={cat.key==="palette"?opt.swatch:undefined}/>
                         <span className="truncate">{opt.label}</span>
                       </button>
                     ))}
@@ -809,16 +1210,26 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
                         <button
                           key={n.id}
                           type="button"
+                          onMouseDown={(e) => e.preventDefault()}
                           onClick={() => {
-                            addEdge(n.id, node.id, 'ref_image', '<Picture>');
-                            updateNode(node.id, { prompt: `${node.prompt || ''} @${n.title} `.trim() });
+                            attachAndInsertCanvasNode(n, false);
                             setOpenMenu(null);
-                            pushToast(`已关联画布参考「${n.title}」`, 'success');
                           }}
-                          className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-[12px] text-zinc-200 hover:bg-white/[0.08]"
+                          className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-zinc-200 hover:bg-white/[0.08]"
                         >
-                          <span className="truncate">{n.title}</span>
-                          <span className="text-[10px] text-sky-400">+ 引用</span>
+                          <div className="flex min-w-0 items-center gap-2">
+                            {(n.mediaUrl || n.lastFrameUrl || n.directorData?.snapshotUrl) && n.kind !== 'audio' ? (
+                              <img
+                                src={n.lastFrameUrl || n.directorData?.snapshotUrl || n.mediaUrl}
+                                alt=""
+                                className="h-5 w-5 shrink-0 rounded object-cover"
+                              />
+                            ) : (
+                              <Layers className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+                            )}
+                            <span className="truncate">{n.title}</span>
+                          </div>
+                          <span className="shrink-0 text-[10px] text-sky-400">+ 引用</span>
                         </button>
                       ))
                   )}
@@ -956,280 +1367,640 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
           </div>
         </div>
 
-        {/* Layer 2B: Linked References & Annotations Strip */}
-        {(upstreamNodes.length > 0 || (node.pinnedRefUrls?.length || 0) > 0 || (node.annotations?.length || 0) > 0) && (() => {
-          let picCounter = 0;
-          const imgCount = upstreamNodes.filter((u) => u.kind === 'image').length + (node.pinnedRefUrls?.length || 0);
-          return (
-            <div className="flex flex-wrap items-center gap-1.5 px-3.5 pt-2.5">
-              {upstreamNodes.map((up) => {
-                const picIdx = up.kind === 'image' ? ++picCounter : 0;
-                const picTag = picIdx > 0 ? `<Picture ${picIdx}>` : '';
-                return (
-                  <button
-                    key={up.id}
-                    type="button"
-                    title={picTag ? `点击将 ${picTag} 插入提示词（在多图参考 Ref2VA 中精准指定该角色）` : up.title}
-                    onClick={() => {
-                      if (!picTag) return;
-                      updateNode(node.id, { prompt: `${node.prompt || ''}${node.prompt ? ' ' : ''}${picTag} ` });
-                      pushToast(`已插入 ${picTag}（对应 ${up.title}）`, 'info');
-                    }}
-                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-0.5 text-[11px] transition-colors ${
-                      up.kind === 'lora'
-                        ? up.loraData?.enabled === false
-                          ? 'border-white/10 bg-white/[0.04] text-zinc-500 line-through'
-                          : 'border-fuchsia-400/40 bg-fuchsia-500/15 text-fuchsia-200'
-                        : up.kind === 'skill'
-                          ? up.skillData?.enabled === false
-                            ? 'border-white/10 bg-white/[0.04] text-zinc-500 line-through'
-                            : 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
-                          : 'border-sky-400/25 bg-sky-500/10 text-sky-200 hover:bg-sky-500/20'
-                    }`}
+        {/* Layer 2B: Linked Visual Thumbnails (Strict connection order + Smooth Drag-to-Reorder!) & Non-image Chips */}
+        {(visualRefs.length > 0 || otherUpstream.length > 0 || (node.annotations?.length || 0) > 0) && (
+            <div className="space-y-2 px-3.5 pt-2.5">
+              {/* Visual Reference Thumbnail Cards (click to insert [图片 N] at cursor; drag left/right to reorder!) */}
+              {visualRefs.length > 0 && (
+                <div ref={refStripContainerRef} className="flex flex-wrap items-center gap-2">
+                  {visualRefs.map((ref) => {
+                    const isDragged = dragRefGhost?.key === ref.key;
+                    const isDropTarget = dragOverRefKey === ref.key && !isDragged;
+                    const canDrag = visualRefs.filter((r) => r.group === ref.group).length > 1;
+                    return (
+                    <div
+                      key={ref.key}
+                      data-ref-thumb-key={ref.key}
+                      data-ref-thumb-group={ref.group}
+                      role="button"
+                      title={
+                        canDrag
+                          ? `点击插入 ${ref.picTag} · 按住左右拖动可自由调整前后顺序`
+                          : `点击在光标处插入 ${ref.picTag}`
+                      }
+                      onPointerDown={(e) => startRefThumbDrag(e, ref)}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                      }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (suppressRefClickRef.current) return;
+                        insertTagAtCursor(ref.picTag, ref.title, {
+                          thumbOverride: { thumbUrl: ref.thumbUrl, title: ref.title, picIdx: ref.picIdx },
+                        });
+                      }}
+                      className={`group relative h-[54px] w-[54px] shrink-0 overflow-hidden rounded-[10px] border bg-black/50 shadow-md transition-all select-none ${
+                        canDrag ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'
+                      } ${
+                        isDragged
+                          ? 'opacity-35 scale-95 border-sky-400/60'
+                          : isDropTarget
+                            ? 'scale-105 border-sky-400 ring-2 ring-sky-400/80 shadow-[0_0_16px_rgba(56,189,248,0.55)]'
+                            : 'border-white/15 hover:scale-[1.03] hover:border-sky-400/75 hover:shadow-[0_0_0_1px_rgba(56,189,248,0.45)]'
+                      }`}
+                    >
+                      {ref.thumbUrl ? (
+                        ref.isVideoThumb ? (
+                          <video preload="metadata"
+                            src={ref.thumbUrl}
+                            muted
+                            playsInline
+                            className="pointer-events-none h-full w-full object-cover"
+                          />
+                        ) : (
+                          <img
+                            src={ref.thumbUrl}
+                            alt={ref.title}
+                            draggable={false}
+                            className="pointer-events-none h-full w-full object-cover"
+                          />
+                        )
+                      ) : (
+                        <div className="pointer-events-none flex h-full w-full flex-col items-center justify-center gap-0.5 text-zinc-500">
+                          <ImageIcon className="h-3.5 w-3.5" />
+                          <span className="text-[8.5px]">待出图</span>
+                        </div>
+                      )}
+
+                      {/* Top-left numbered index badge (1, 2, 3...) */}
+                      <span className="pointer-events-none absolute left-1 top-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-black/80 px-1 text-[9.5px] font-semibold leading-none text-white ring-1 ring-white/25">
+                        {ref.picIdx}
+                      </span>
+
+                      {/* Clean centered bottom hover tag */}
+                      <div
+                        className={`pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 via-black/60 to-transparent px-1 pb-0.5 pt-2 text-center text-[9px] font-medium transition-opacity ${
+                          ref.badgeText ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+                        }`}
+                      >
+                        {ref.badgeText && (
+                          <span className="text-zinc-100 group-hover:hidden">{ref.badgeText}</span>
+                        )}
+                        <span className="hidden text-sky-300 group-hover:inline">
+                          +图{ref.picIdx}
+                        </span>
+                      </div>
+
+                      {/* Top-right hover disconnect / remove button */}
+                      {ref.onRemove && (
+                        <button
+                          type="button"
+                          title="移除该参考连接"
+                          onPointerDown={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                          }}
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                          }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            ref.onRemove?.();
+                          }}
+                          className="absolute right-0.5 top-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-black/80 text-zinc-300 opacity-0 transition-opacity hover:bg-rose-500 hover:text-white group-hover:opacity-100"
+                        >
+                          <X className="h-2.5 w-2.5" />
+                        </button>
+                      )}
+                    </div>
+                  );
+                  })}
+                </div>
+              )}
+
+              {/* Floating drag ghost preview under pointer (rendered in portal so backdrop-filter never offsets fixed coords) */}
+              {dragRefGhost &&
+                createPortal(
+                  <div
+                    style={{ left: dragRefGhost.x - 27, top: dragRefGhost.y - 27 }}
+                    className="pointer-events-none fixed z-[120] h-[54px] w-[54px] overflow-hidden rounded-[10px] border-2 border-sky-400 bg-black/80 shadow-[0_14px_34px_rgba(0,0,0,0.75)] ring-2 ring-sky-400/40 scale-105"
                   >
-                    {up.kind === 'lora' ? (
-                      <SlidersHorizontal className="h-3 w-3 text-fuchsia-300" />
-                    ) : up.kind === 'skill' ? (
-                      <Sparkles className="h-3 w-3 text-emerald-300" />
+                    {dragRefGhost.thumbUrl && !dragRefGhost.isVideoThumb ? (
+                      <img src={dragRefGhost.thumbUrl} alt="" className="h-full w-full object-cover" />
                     ) : (
-                      <ImageIcon className="h-3 w-3" />
+                      <div className="flex h-full w-full items-center justify-center text-sky-300">
+                        <ImageIcon className="h-4 w-4" />
+                      </div>
                     )}
-                    <span>
-                      {up.kind === 'lora'
-                        ? `LoRA: ${(up.loraData?.loraName || '未选权重').replace(/\\/g, '/').split('/').pop()?.replace(/\.safetensors$/i, '')} (${(up.loraData?.strength ?? 0.85).toFixed(2)}x)`
-                        : up.kind === 'skill'
-                          ? `Skill 注入: ${up.skillData?.name || up.title}`
-                          : `${picTag ? `${picTag} ` : ''}${up.title}`}
+                    <span className="absolute left-1 top-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-sky-500 px-1 text-[9.5px] font-bold leading-none text-zinc-950">
+                      {dragRefGhost.picIdx}
                     </span>
-                  </button>
-                );
-              })}
-              {isVideo && imgCount >= 2 && activeMode !== 'ref2va' && activeMode !== 'flf2v' && (
+                  </div>,
+                  document.body
+                )}
+
+              {/* Non-image connected chips (LoRA / Skill / Text / Audio) + Annotations */}
+              {(otherUpstream.length > 0 || (node.annotations?.length || 0) > 0) && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {otherUpstream.map((up) => (
+                    <span
+                      key={up.id}
+                      title={up.title}
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-0.5 text-[11px] ${
+                        up.kind === 'lora'
+                          ? up.loraData?.enabled === false
+                            ? 'border-white/10 bg-white/[0.04] text-zinc-500 line-through'
+                            : 'border-fuchsia-400/40 bg-fuchsia-500/15 text-fuchsia-200'
+                          : up.kind === 'skill'
+                            ? up.skillData?.enabled === false
+                              ? 'border-white/10 bg-white/[0.04] text-zinc-500 line-through'
+                              : 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
+                            : 'border-sky-400/25 bg-sky-500/10 text-sky-200'
+                      }`}
+                    >
+                      {up.kind === 'lora' ? (
+                        <SlidersHorizontal className="h-3 w-3 text-fuchsia-300" />
+                      ) : up.kind === 'skill' ? (
+                        <Sparkles className="h-3 w-3 text-emerald-300" />
+                      ) : (
+                        <Layers className="h-3 w-3 text-sky-300" />
+                      )}
+                      <span>
+                        {up.kind === 'lora'
+                          ? `LoRA: ${(up.loraData?.loraName || '未选权重').replace(/\\/g, '/').split('/').pop()?.replace(/\.safetensors$/i, '')} (${(up.loraData?.strength ?? 0.85).toFixed(2)}x)`
+                          : up.kind === 'skill'
+                            ? `Skill 注入: ${up.skillData?.name || up.title}`
+                            : up.title}
+                      </span>
+                    </span>
+                  ))}
+
+                  {(node.annotations || []).map((tag, idx) => (
+                    <span
+                      key={`${tag}-${idx}`}
+                      className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10.5px] text-amber-200"
+                    >
+                      #{tag}
+                      <button
+                        type="button"
+                        onClick={() => updateNode(node.id, { annotations: (node.annotations || []).filter((_, i) => i !== idx) })}
+                      >
+                        <X className="h-2.5 w-2.5" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+        )}
+
+        {/* Layer 2C: Rich Inline-Chip Prompt Editor + Grouped Visual @ Mention Popover */}
+        <div className="relative px-3.5 py-2.5" data-prompt-editor="true">
+          {!isVideo&&isUpscaleMode&&<div className="mb-2 flex items-center gap-2 text-xs text-zinc-300">
+            <span>放大倍率</span>{([2,4] as const).map(sc=><button key={sc} className={(node.advanced?.upscaleScale||2)===sc?'rounded bg-sky-500/25 px-3 py-1 text-sky-200':'px-3 py-1'} onClick={()=>updateNode(node.id,{advanced:{...node.advanced!,upscaleScale:sc}})}>{sc}×</button>)}
+            <span className="truncate">{upstreamNodes.find(n=>n.kind==='image'&&n.mediaUrl)?.title||'当前素材'}</span>
+          </div>}
+          {proposal?.id===node.id && createPortal(<div className="fixed inset-0 z-[220] grid place-items-center bg-black/70" onMouseDown={e=>e.stopPropagation()} onWheel={e=>e.stopPropagation()}>
+            <div className="w-[min(800px,94vw)] rounded-2xl border border-white/10 bg-[#19191d] p-6 text-sm text-zinc-200">
+              <h3 className="mb-4 text-sky-300">{activeModel.label} · {proposal.label}</h3>
+              <div className="grid grid-cols-2 gap-4"><div className="max-h-[50vh] overflow-auto whitespace-pre-wrap text-zinc-400">{proposal.original}</div>
+              <textarea className="h-[42vh] rounded-lg bg-black/25 p-3 leading-6" value={proposal.text} onChange={e=>setProposal({...proposal,text:e.target.value})}/></div>
+              <div className="mt-4 flex justify-end gap-4"><button onClick={()=>setProposal(null)}>保留原文</button>
+              <button className="rounded-lg bg-sky-600 px-4 py-2 disabled:opacity-40" disabled={!proposal.text.trim()||proposal.original!==node.prompt} onClick={()=>{
+                useStudioStore.getState().pushHistory();updateNode(node.id,{prompt:proposal.text});setProposal(null);
+              }}>{proposal.original===node.prompt?'应用到节点':'原文已更新，请重新润色'}</button></div>
+            </div></div>,document.body)}
+          <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
+            <ExpressionPicker insert={word=>{useStudioStore.getState().pushHistory();requestAnimationFrame(()=>insertTagAtCursor(word))}}/>
+            <Gallery node={node} count={visualRefs.length} insert={(text,ref)=>insertTagAtCursor(text,undefined,ref?{thumbOverride:ref}:undefined)}/>
+            {node.depthMapUrl&&<button type="button" className="inline-flex items-center gap-1 rounded-lg border border-emerald-400/25 bg-emerald-500/10 px-2.5 py-1 text-[11.5px] font-medium leading-none text-emerald-200 transition-colors hover:border-emerald-400/45 hover:bg-emerald-500/20 hover:text-white" disabled={node.lockedContent} title="移除深度图" onClick={()=>{useStudioStore.getState().pushHistory();updateNode(node.id,{depthMapUrl:undefined})}}>深度图 ×</button>}
+          </div>
+          <PromptRichEditor
+            ref={promptEditorRef}
+            value={node.prompt || ''}
+            onChange={handlePromptChange}
+            visualRefs={visualRefs}
+            minHeightPx={expanded ? 156 : 64}
+            maxHeightPx={expanded ? 300 : 148}
+            placeholder="描述你想要生成的画面，@ 引用素材"
+            onFocus={() => {
+              setOpenMenu(null);
+              setOpenPresetCat(null);
+            }}
+            onMentionStateChange={(q) => {
+              setMentionQuery(q);
+              if (q !== null) setMentionSearch(q);
+              else {
+                setMentionSearch('');
+                setMentionCategory(null);
+              }
+            }}
+          />
+
+          {mentionQuery !== null && (() => {
+            const q = (mentionSearch || '').trim().toLowerCase();
+            const imageCanvasNodes = nodes.filter((n) => n.id !== node.id && (n.kind === 'image' || n.kind === 'director'));
+            const videoCanvasNodes = nodes.filter((n) => n.id !== node.id && n.kind === 'video');
+            const audioCanvasNodes = nodes.filter((n) => n.id !== node.id && n.kind === 'audio');
+            const textCanvasNodes = nodes.filter((n) => n.id !== node.id && n.kind === 'text');
+            const libraryImageAssets = assets.filter((a) => a.type === 'image').slice(0, 12);
+
+            const categoriesList: Array<{
+              key: 'image' | 'video' | 'audio' | 'text' | 'asset';
+              label: string;
+              Icon: React.ComponentType<{ className?: string }>;
+              hasSub: boolean;
+              count: number;
+            }> = [
+              { key: 'image', label: '图片', Icon: ImageIcon, hasSub: true, count: imageCanvasNodes.length },
+              { key: 'video', label: '视频', Icon: Play, hasSub: true, count: videoCanvasNodes.length },
+              { key: 'audio', label: '音频', Icon: AudioLines, hasSub: true, count: audioCanvasNodes.length },
+              { key: 'text', label: '文本', Icon: FileText, hasSub: true, count: textCanvasNodes.length },
+              { key: 'asset', label: '资产', Icon: FolderClosed, hasSub: libraryImageAssets.length > 0 || characters.length > 0, count: libraryImageAssets.length + characters.length },
+            ];
+
+            const flatMatches = q
+              ? [
+                  ...visualRefs
+                    .filter((r) => r.title.toLowerCase().includes(q) || `图片 ${r.picIdx}`.includes(q) || `图${r.picIdx}`.includes(q))
+                    .map((r) => ({
+                      key: `m-ref-${r.key}`,
+                      label: r.title,
+                      sub: `已引用 · 图片 ${r.picIdx}`,
+                      thumbUrl: r.thumbUrl,
+                      onPick: () => {
+                        insertTagAtCursor(r.picTag, r.title, {
+                          replaceMention: true,
+                          thumbOverride: { thumbUrl: r.thumbUrl, title: r.title, picIdx: r.picIdx },
+                        });
+                        closeMentionMenu();
+                      },
+                    })),
+                  ...nodes
+                    .filter(
+                      (n) =>
+                        n.id !== node.id &&
+                        ['image', 'video', 'audio', 'text', 'director'].includes(n.kind) &&
+                        !visualRefs.some((r) => r.sourceNodeId === n.id) &&
+                        n.title.toLowerCase().includes(q)
+                    )
+                    .map((n) => ({
+                      key: `m-node-${n.id}`,
+                      label: n.title,
+                      sub: n.kind === 'image' ? '画布图片' : n.kind === 'video' ? '画布视频' : n.kind === 'audio' ? '画布音频' : '画布文本',
+                      thumbUrl: n.kind === 'director' ? n.directorData?.snapshotUrl : (n.lastFrameUrl || n.mediaUrl),
+                      onPick: () => attachAndInsertCanvasNode(n, true),
+                    })),
+                  ...characters
+                    .filter((c) => c.name.toLowerCase().includes(q))
+                    .map((c) => ({
+                      key: `m-char-${c.id}`,
+                      label: c.name,
+                      sub: '角色库',
+                      thumbUrl: c.imageUrl,
+                      onPick: () => {
+                        if (c.imageUrl) {
+                          attachAndInsertImageUrl(c.imageUrl, c.name, true);
+                        } else {
+                          promptEditorRef.current?.insertTokenAtCursor(c.prompt || c.name, { replaceMention: true });
+                          closeMentionMenu();
+                        }
+                      },
+                    })),
+                  ...libraryImageAssets
+                    .filter((a) => a.name.toLowerCase().includes(q))
+                    .map((a) => ({
+                      key: `m-asset-${a.id}`,
+                      label: a.name,
+                      sub: '资产库',
+                      thumbUrl: a.url,
+                      onPick: () => attachAndInsertImageUrl(a.url, a.name, true),
+                    })),
+                ]
+              : [];
+
+            return (
+              <div
+                data-console-pop="mention"
+                ref={(menu) => {
+                  if (!menu) return;
+                  menu.style.translate = '';
+                  const box = menu.getBoundingClientRect();
+                  const shift = Math.max(56 - box.top, Math.min(0, window.innerHeight - box.bottom - 12));
+                  menu.style.translate = '0 ' + shift + 'px';
+                }}
+                onMouseDown={(e) => {
+                  e.stopPropagation();
+                  if (!(e.target instanceof HTMLInputElement)) e.preventDefault();
+                }}
+                className={`absolute left-3.5 z-[60] w-[228px] rounded-[16px] border border-white/[0.1] bg-[#1E1E20]/[0.92] p-2 shadow-[0_20px_56px_rgba(0,0,0,0.78)] backdrop-blur-2xl ${
+                  topPopDir
+                }`}
+              >
+                {/* Search bar */}
+                <div className="mb-2 flex items-center gap-1.5 rounded-[10px] border border-white/[0.1] bg-white/[0.04] px-2.5 py-1.5">
+                  <Search className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+                  <input
+                    value={mentionSearch}
+                    onChange={(e) => setMentionSearch(e.target.value)}
+                    placeholder="搜索"
+                    className="w-full bg-transparent text-[12px] text-zinc-100 placeholder-zinc-500 outline-none select-text"
+                  />
+                </div>
+
+                {q ? (
+                  <div className="max-h-[220px] space-y-0.5 overflow-y-auto">
+                    {flatMatches.length === 0 ? (
+                      <div className="py-4 text-center text-[11.5px] text-zinc-500">未找到匹配素材</div>
+                    ) : (
+                      flatMatches.map((item) => (
+                        <button
+                          key={item.key}
+                          type="button"
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            item.onPick();
+                          }}
+                          className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-zinc-200 hover:bg-white/[0.08]"
+                        >
+                          {item.thumbUrl ? (
+                            <img src={item.thumbUrl} alt="" className="h-5 w-5 shrink-0 rounded object-cover" />
+                          ) : (
+                            <ImageIcon className="h-4 w-4 shrink-0 text-zinc-400" />
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-[12px] text-zinc-100">{item.label}</div>
+                            <div className="text-[10px] text-zinc-500">{item.sub}</div>
+                          </div>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {/* 已引用 section (matches Screenshot 2) */}
+                    {visualRefs.length > 0 && (
+                      <div>
+                        <div className="px-2 pb-1 text-[11px] font-medium text-zinc-500">已引用</div>
+                        <div className="max-h-[120px] space-y-0.5 overflow-y-auto">
+                          {visualRefs.map((ref) => (
+                            <button
+                              key={`cited-${ref.key}`}
+                              type="button"
+                              onMouseDown={(e) => {
+                                e.preventDefault();
+                                insertTagAtCursor(ref.picTag, ref.title, {
+                                  replaceMention: true,
+                                  thumbOverride: { thumbUrl: ref.thumbUrl, title: ref.title, picIdx: ref.picIdx },
+                                });
+                                closeMentionMenu();
+                              }}
+                              className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12.5px] text-zinc-100 transition-colors hover:bg-white/[0.08]"
+                            >
+                              {ref.thumbUrl && !ref.isVideoThumb ? (
+                                <img
+                                  src={ref.thumbUrl}
+                                  alt=""
+                                  className="h-5 w-5 shrink-0 rounded-[5px] object-cover ring-1 ring-white/15"
+                                />
+                              ) : (
+                                <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] bg-sky-500/20 text-[10px] font-semibold text-sky-300">
+                                  {ref.picIdx}
+                                </span>
+                              )}
+                              <span className="truncate flex-1">{ref.title}</span>
+                              <span className="shrink-0 text-[10px] text-zinc-500">图{ref.picIdx}</span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* 素材引用 section (matches Screenshot 2: 图片 / 视频 / 音频 / 文本 / 资产) */}
+                    <div>
+                      <div className="px-2 pb-1 text-[11px] font-medium text-zinc-500">素材引用</div>
+                      <div className="space-y-0.5">
+                        {categoriesList.map(({ key, label, Icon, hasSub }) => {
+                          const isOpenSub = mentionCategory === key;
+                          const subNodes =
+                            key === 'image'
+                              ? imageCanvasNodes
+                              : key === 'video'
+                                ? videoCanvasNodes
+                                : key === 'audio'
+                                  ? audioCanvasNodes
+                                  : key === 'text'
+                                    ? textCanvasNodes
+                                    : [];
+                          return (
+                            <div
+                              key={key}
+                              className="relative"
+                              onMouseEnter={() => setMentionCategory(key)}
+                            >
+                              <button
+                                type="button"
+                                onMouseDown={(e) => {
+                                  e.preventDefault();
+                                  if (key === 'asset' && !hasSub) {
+                                    closeMentionMenu();
+                                    openAssetModal('history', node.id);
+                                  } else {
+                                    setMentionCategory(isOpenSub ? null : key);
+                                  }
+                                }}
+                                className={`flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-[12.5px] transition-colors ${
+                                  isOpenSub ? 'bg-white/[0.09] text-white' : 'text-zinc-200 hover:bg-white/[0.07]'
+                                }`}
+                              >
+                                <span className="flex items-center gap-2.5">
+                                  <Icon className="h-4 w-4 text-zinc-300 stroke-[1.7]" />
+                                  <span>{label}</span>
+                                </span>
+                                {key !== 'asset' && <ChevronRight className="h-3.5 w-3.5 text-zinc-500" />}
+                              </button>
+
+                              {/* Side flyout submenu */}
+                              {isOpenSub && (
+                                <div className="absolute left-[calc(100%+8px)] top-0 z-[65] max-h-[240px] w-[224px] overflow-y-auto rounded-[14px] border border-white/[0.1] bg-[#1E1E20]/[0.92] p-1.5 shadow-[0_18px_46px_rgba(0,0,0,0.78)] backdrop-blur-2xl">
+                                  {key === 'asset' ? (
+                                    <>
+                                      {characters.slice(0, 6).map((c) => (
+                                        <button
+                                          key={`sub-char-${c.id}`}
+                                          type="button"
+                                          onMouseDown={(e) => {
+                                            e.preventDefault();
+                                            if (c.imageUrl) {
+                                              attachAndInsertImageUrl(c.imageUrl, c.name, true);
+                                            } else {
+                                              promptEditorRef.current?.insertTokenAtCursor(c.prompt || c.name, { replaceMention: true });
+                                              closeMentionMenu();
+                                            }
+                                          }}
+                                          className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-zinc-200 hover:bg-white/[0.08]"
+                                        >
+                                          {c.imageUrl ? (
+                                            <img src={c.imageUrl} alt="" className="h-5 w-5 shrink-0 rounded object-cover" />
+                                          ) : (
+                                            <Users className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                                          )}
+                                          <span className="truncate">{c.name}</span>
+                                        </button>
+                                      ))}
+                                      {libraryImageAssets.map((a) => (
+                                        <button
+                                          key={`sub-asset-${a.id}`}
+                                          type="button"
+                                          onMouseDown={(e) => {
+                                            e.preventDefault();
+                                            attachAndInsertImageUrl(a.url, a.name, true);
+                                          }}
+                                          className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-zinc-200 hover:bg-white/[0.08]"
+                                        >
+                                          <img src={a.url} alt="" className="h-5 w-5 shrink-0 rounded object-cover" />
+                                          <span className="truncate">{a.name}</span>
+                                        </button>
+                                      ))}
+                                      <button
+                                        type="button"
+                                        onMouseDown={(e) => {
+                                          e.preventDefault();
+                                          closeMentionMenu();
+                                          openAssetModal('history', node.id);
+                                        }}
+                                        className="mt-1 flex w-full items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.04] py-1.5 text-[11px] text-sky-300 hover:bg-white/[0.1]"
+                                      >
+                                        打开完整资产库…
+                                      </button>
+                                    </>
+                                  ) : subNodes.length === 0 ? (
+                                    <div className="px-2 py-3 text-center text-[11px] text-zinc-500">
+                                      画布暂无可引用的{label}节点
+                                    </div>
+                                  ) : (
+                                    subNodes.map((n) => {
+                                      const tUrl =
+                                        n.kind === 'director'
+                                          ? n.directorData?.snapshotUrl
+                                          : n.lastFrameUrl || (n.kind === 'image' ? n.mediaUrl : undefined);
+                                      return (
+                                        <button
+                                          key={`sub-n-${n.id}`}
+                                          type="button"
+                                          onMouseDown={(e) => {
+                                            e.preventDefault();
+                                            attachAndInsertCanvasNode(n, true);
+                                          }}
+                                          className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-zinc-200 hover:bg-white/[0.08]"
+                                        >
+                                          {tUrl ? (
+                                            <img src={tUrl} alt="" className="h-5 w-5 shrink-0 rounded-[4px] object-cover" />
+                                          ) : (
+                                            <Icon className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+                                          )}
+                                          <span className="truncate flex-1">{n.title}</span>
+                                        </button>
+                                      );
+                                    })
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+        </div>
+
+        {/* Layer 2D: Dedicated Decoupled Preset Bar (风格 / 配色 / 构图 / 节奏 / 相机 / 特效 — never pollutes main prompt!) */}
+        {resolvedPresets.entries.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5 border-t border-white/[0.05] bg-white/[0.015] px-3.5 py-1.5">
+            <span className="text-[10.5px] text-zinc-500 select-none">独立预设栏</span>
+            {resolvedPresets.entries.map((entry) => (
+              <span
+                key={entry.key}
+                title={`生成时自动附加（不改动主提示词）：${entry.promptToken}`}
+                className="inline-flex items-center gap-1.5 rounded-full border border-sky-400/30 bg-sky-500/[0.12] pl-1.5 pr-1 py-0.5 text-[11px] text-sky-100"
+              >
+                <span
+                  style={{ background: entry.swatch }}
+                  className="h-3 w-3 shrink-0 rounded-full border border-white/25"
+                />
                 <button
                   type="button"
                   onClick={() => {
-                    updateNode(node.id, {
-                      videoMode: 'ref2va',
-                      modelPreset: node.modelPreset?.startsWith('h3-fl2va') || node.modelPreset === 'h3-singularity-pika' ? 'h3-cinema-pro' : node.modelPreset,
-                      resolutionTier: node.resolutionTier === '384P' || node.resolutionTier === '480P' ? '768P' : node.resolutionTier,
-                      clipDuration: (node.clipDuration || 5) >= 15 ? 5 : node.clipDuration,
-                      advanced: node.advanced ? { ...node.advanced, steps: 20, loraName: '' } : node.advanced,
-                    });
-                    pushToast('已切换为「多图参考 Ref2VA + 原生 768P 20步电影满血」', 'success');
+                    setOpenMenu(null);
+                    setOpenPresetCat(openPresetCat === entry.key ? null : entry.key);
                   }}
-                  className="inline-flex items-center gap-1 rounded-lg border border-amber-400/45 bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-200 hover:bg-amber-500/25"
+                  className="hover:text-white"
                 >
-                  已连 {imgCount} 张图 · 建议一键切至 Ref2VA + 原生 768P
+                  <span className="text-sky-300/75">{entry.categoryLabel}·</span>
+                  <span>{entry.label}</span>
                 </button>
-              )}
-            {(node.pinnedRefUrls || []).map((pin, idx) => (
-              <span
-                key={`${pin.url}-${idx}`}
-                className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.06] px-2 py-0.5 text-[11px] text-zinc-200"
-              >
-                <span>{pin.role === 'first' ? '首帧' : pin.role === 'last' ? '尾帧' : '参考'}: {pin.label}</span>
                 <button
                   type="button"
-                  onClick={() => updateNode(node.id, { pinnedRefUrls: (node.pinnedRefUrls || []).filter((_, i) => i !== idx) })}
-                  className="text-zinc-400 hover:text-white"
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              </span>
-            ))}
-            {(node.annotations || []).map((tag, idx) => (
-              <span
-                key={`${tag}-${idx}`}
-                className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10.5px] text-amber-200"
-              >
-                #{tag}
-                <button
-                  type="button"
-                  onClick={() => updateNode(node.id, { annotations: (node.annotations || []).filter((_, i) => i !== idx) })}
+                  title={`移除「${entry.label}」`}
+                  onClick={() => clearPresetKey(entry.key)}
+                  className="flex h-3.5 w-3.5 items-center justify-center rounded-full text-sky-200/70 hover:bg-white/15 hover:text-white"
                 >
                   <X className="h-2.5 w-2.5" />
                 </button>
               </span>
             ))}
-            </div>
-          );
-        })()}
-
-        {/* Inline Quality Guard Banner: prevents accidental 480P (0.4MP) or 15s (362f) face-melt runs! */}
-        {isVideo && !isUpscaleMode && (node.resolutionTier === '384P' || node.resolutionTier === '480P' || (node.clipDuration || 5) >= 10) && (
-          <div className="mx-3.5 mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-400/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
-            <span>
-              ⚠ 当前为 <strong>{node.resolutionTier || '544P'} · {node.clipDuration || 5}s</strong>
-              {node.resolutionTier === '384P' || node.resolutionTier === '480P' ? '（仅 0.4MP 草稿画布，人脸像素极少易糊崩）' : ''}
-              {(node.clipDuration || 5) >= 10 ? '（超过 8s 误差累积、人脸最先失真，建议单段 5s–8s）' : ''}
-            </span>
-            <button
-              type="button"
-              onClick={() => {
-                updateNode(node.id, {
-                  modelPreset: 'h3-cinema-pro',
-                  resolutionTier: '768P',
-                  clipDuration: 5,
-                  advanced: node.advanced ? { ...node.advanced, steps: 20, loraName: '' } : node.advanced,
-                });
-                pushToast('已切换至原生 768P (1344×768) · 5s · 20步电影满血档', 'success');
-              }}
-              className="shrink-0 rounded-lg border border-amber-300/45 bg-amber-400/20 px-2 py-0.5 text-[11px] font-medium text-amber-100 hover:bg-amber-400/30"
-            >
-              一键切至 768P · 5s 高清档
-            </button>
+            {resolvedPresets.entries.length > 1 && (
+              <button
+                type="button"
+                onClick={clearAllPresets}
+                className="ml-auto text-[10.5px] text-zinc-500 hover:text-zinc-200"
+              >
+                全部清空
+              </button>
+            )}
           </div>
         )}
-
-        {/* Layer 2C: Prompt Textarea + @ Mention Autocomplete (positioned cleanly BELOW prompt, never hiding top pills) */}
-        <div className="relative px-3.5 py-2.5">
-          <textarea
-            ref={textareaRef}
-            rows={expanded ? 7 : 3}
-            value={node.prompt || ''}
-            onChange={(e) => handlePromptChange(e.target.value)}
-            onFocus={() => {
-              setOpenMenu(null);
-              setOpenPresetCat(null);
-            }}
-            onBlur={() => setTimeout(() => setMentionQuery(null), 160)}
-            placeholder="描述你想要生成的画面，@ 引用素材（支持输入 @ 自动关联画布节点或角色库）"
-            className="w-full resize-none bg-transparent text-[13px] leading-relaxed text-zinc-100 placeholder-zinc-500 outline-none select-text"
-          />
-
-          {mentionQuery !== null && (
-            <div className="absolute left-3.5 top-[calc(100%+58px)] z-50 max-h-[190px] w-[276px] overflow-y-auto rounded-[14px] libtv-glass p-1.5 shadow-2xl">
-              <div className="px-2 py-1 text-[10.5px] text-zinc-400">引用画布节点或角色库资产</div>
-              {mentionCandidates.length === 0 ? (
-                <div className="px-2 py-2.5 text-center text-[11.5px] text-zinc-500">无匹配素材</div>
-              ) : (
-                mentionCandidates.map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onMouseDown={(e) => { e.preventDefault(); insertMention(item); }}
-                    className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-[12px] text-zinc-200 hover:bg-white/[0.08]"
-                  >
-                    <span className="truncate">@{item.label}</span>
-                    <span className="ml-2 shrink-0 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-300">
-                      {item.badge}
-                    </span>
-                  </button>
-                ))
-              )}
-            </div>
-          )}
-        </div>
 
         {/* ===== LAYER 3: Single-Row Compact Params & Generate Trigger Bar ===== */}
         <div className="flex flex-nowrap items-center justify-between gap-2 border-t border-white/[0.06] bg-black/20 px-3 py-2 rounded-b-[18px]">
           {/* Left: Model Dropdown + Mode Dropdown + Aggregated Param Capsule */}
           <div className="flex items-center gap-1.5 shrink-0">
             {/* Model selector */}
-            <div className="relative" data-console-pop="model">
+            <div hidden={!isVideo&&isUpscaleMode} className="relative" data-console-pop="model">
               <button
                 type="button"
                 onClick={() => toggleMenu('model')}
                 className="flex h-8 items-center gap-1.5 whitespace-nowrap rounded-xl border border-white/[0.08] bg-white/[0.04] px-2.5 text-[12px] text-zinc-100 hover:bg-white/[0.09]"
               >
                 <span className="h-2 w-2 rounded-full bg-sky-400 shrink-0" />
-                <span className="max-w-[186px] truncate">{activeModel.label}</span>
+                <span className="max-w-[186px] truncate">{activeModel.label}</span>{node.modelPreset?.startsWith("custom:")&&<span title="尺寸、时长、音轨及提示词以工作流实际映射为准，右键检查和绑定" className="text-[10px] text-sky-300">右键查映射</span>}
                 <ChevronDown className="h-3.5 w-3.5 text-zinc-400 shrink-0" />
               </button>
               {openMenu === 'model' && (
-                <div className={`absolute ${bottomPopDir} left-0 z-50 flex max-h-[430px] w-[316px] flex-col rounded-[14px] libtv-glass p-1.5`}>
-                  <div className="flex-1 overflow-y-auto pr-0.5">
-                    <div className="px-2 py-1 text-[11px] text-zinc-500">
-                      {isVideo ? '选择本地已就绪 MiniMax H3 视频权重' : '选择本地已就绪 MOSS / H3 Image 生图权重'}
-                    </div>
-                    {builtinModelList.map((m) => (
-                      <button
-                        key={m.id}
-                        type="button"
-                        onClick={() => {
-                          const isHqPreset = isVideo && (m.id === 'h3-cinema-pro' || m.id === 'h3-fl2va-quality20');
-                          const shouldBumpRes = isHqPreset && (!node.resolutionTier || node.resolutionTier === '384P' || node.resolutionTier === '480P');
-                          const shouldTrimDur = isHqPreset && (node.clipDuration || 5) >= 15;
-                          updateNode(node.id, {
-                            modelPreset: m.id,
-                            videoMode: isVideo && m.id.includes('ref2va') ? 'ref2va' : node.videoMode,
-                            ...(shouldBumpRes ? { resolutionTier: '768P' as const } : {}),
-                            ...(shouldTrimDur ? { clipDuration: 5 } : {}),
-                            advanced: {
-                              ...(node.advanced!),
-                              steps: m.steps,
-                              cfg: m.id.startsWith('moss') ? 3.0 : 1.0,
-                              ...(isHqPreset ? { loraName: '' } : {}),
-                            },
-                          });
-                          if (shouldBumpRes || shouldTrimDur) {
-                            pushToast('已自动将草稿参数升至 原生 768P · 5s（防止 480P/15s 导致糊脸）', 'info');
-                          }
-                          setOpenMenu(null);
-                        }}
-                        className={`mb-0.5 flex w-full flex-col rounded-xl px-2.5 py-2 text-left transition-colors ${
-                          activeModel.id === m.id ? 'bg-sky-500/18 text-white' : 'text-zinc-200 hover:bg-white/[0.07]'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between text-[12px] font-medium">
-                          <span>{m.label}</span>
-                          <span className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-sky-300">{m.tag}</span>
-                        </div>
-                        <div className="mt-0.5 text-[10.5px] text-zinc-400">{m.desc}</div>
-                      </button>
-                    ))}
-
-                    {customModelList.length > 0 && (
-                      <>
-                        <div className="mt-1.5 border-t border-white/[0.08] px-2 pb-1 pt-2 text-[11px] font-medium text-emerald-300/90">
-                          我的自定义工作流 ({customModelList.length})
-                        </div>
-                        {customModelList.map((m) => (
-                          <button
-                            key={m.id}
-                            type="button"
-                            onClick={() => {
-                              updateNode(node.id, {
-                                modelPreset: m.id,
-                                advanced: {
-                                  ...(node.advanced!),
-                                  steps: m.steps,
-                                },
-                              });
-                              setOpenMenu(null);
-                            }}
-                            className={`mb-0.5 flex w-full flex-col rounded-xl px-2.5 py-2 text-left transition-colors ${
-                              activeModel.id === m.id ? 'bg-emerald-500/20 text-white' : 'text-zinc-200 hover:bg-white/[0.07]'
-                            }`}
-                          >
-                            <div className="flex items-center justify-between gap-2 text-[12px] font-medium">
-                              <span className="truncate">{m.label}</span>
-                              <span className="shrink-0 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] text-emerald-300">
-                                {m.tag}
-                              </span>
-                            </div>
-                            <div className="mt-0.5 text-[10.5px] text-zinc-400">{m.desc}</div>
-                          </button>
-                        ))}
-                      </>
-                    )}
-                  </div>
-
-                  {/* Footer shortcut to open left sidebar Workflows workspace */}
-                  <div className="mt-1 border-t border-white/[0.08] pt-1.5">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setOpenMenu(null);
-                        if (activeSidebarTab !== 'workflows') setSidebarTab('workflows');
-                      }}
-                      className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-sky-400/35 bg-sky-500/10 px-2.5 py-1.5 text-[11.5px] font-medium text-sky-200 transition-colors hover:bg-sky-500/20"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                      <span>导入 / 管理自定义工作流</span>
-                    </button>
-                  </div>
-                </div>
+                <WorkflowPicker key={node.id} video={isVideo} items={modelList} active={activeModel.id} direction={bottomPopDir} node={node} spec={collectGenPayload}
+                  manage={()=>{
+                    setOpenMenu(null);
+                    if (activeSidebarTab !== 'workflows') setSidebarTab('workflows');
+                  }}
+                  pick={(m,values)=>{
+                    useStudioStore.getState().pushHistory();
+                    const hq=isVideo && (m.id==='h3-cinema-pro'||m.id==='h3-fl2va-quality20');
+                    updateNode(node.id,{
+                      modelPreset:m.id,
+                      videoMode:!m.isCustom&&isVideo&&m.id.includes('ref2va')?'ref2va':node.videoMode,
+                      advanced:{...node.advanced!,steps:activeModel.id===m.id?node.advanced?.steps||m.steps:m.steps,
+                        ...(values?{experiment:undefined,workflowValues:{...node.advanced?.workflowValues,[m.id]:values}}:{}),
+                        ...(!m.isCustom&&activeModel.id!==m.id?{cfg:m.id.startsWith('moss')?3:1}:{}),
+                        ...(hq?{loraName:''}:{})}
+                    });
+                    setOpenMenu(null);
+                  }}/>
               )}
             </div>
 
@@ -1290,7 +2061,7 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
             </div>
 
             {/* Aggregated Parameter Capsule */}
-            <div className="relative" data-console-pop="params">
+            <div hidden={!isVideo&&isUpscaleMode} className="relative" data-console-pop="params">
               <button
                 type="button"
                 onClick={() => toggleMenu('params')}
@@ -1351,8 +2122,8 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
                       </span>
                       <span className="text-sky-400">~{vramEstimate} GB</span>
                     </div>
-                    <div className="grid grid-cols-4 gap-1">
-                      {(isVideo ? (['384P', '480P', '544P', '768P'] as const) : (['1K', '2K'] as const)).map((tier) => (
+                    <div className={`grid gap-1 ${isVideo ? 'grid-cols-5' : 'grid-cols-4'}`}>
+                      {(isVideo ? (['384P', '480P', '544P', '768P', '1080P'] as const) : (['384P', '1K', '2K', '4K'] as const)).map((tier) => (
                         <button
                           key={tier}
                           type="button"
@@ -1363,7 +2134,7 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
                               : 'bg-white/[0.05] text-zinc-300'
                           }`}
                         >
-                          {tier}
+                          {!isVideo&&tier==='384P'?'小样 384P':tier}
                         </button>
                       ))}
                     </div>
@@ -1437,23 +2208,6 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
                           </button>
                         ))}
                       </div>
-                      {node.resolutionTier === '768P' && (node.clipDuration || 5) >= 10 && (
-                        <div className="mt-2 rounded-xl border border-amber-400/30 bg-amber-500/10 px-2.5 py-2 text-[10.5px] leading-relaxed text-amber-200">
-                          <div>16GB 显存直出 768P × {node.clipDuration}s 耗时极长且长镜头容易误差累积糊脸。推荐单段 768P × 5s–8s，长片用尾帧接续！</div>
-                          <button
-                            type="button"
-                            onClick={() => updateNode(node.id, { resolutionTier: '768P', clipDuration: 5, modelPreset: 'h3-cinema-pro' })}
-                            className="mt-1.5 rounded-lg border border-amber-400/40 bg-amber-400/15 px-2 py-0.5 text-[10.5px] font-medium text-amber-100 hover:bg-amber-400/25"
-                          >
-                            一键切至 原生 768P · 5s
-                          </button>
-                        </div>
-                      )}
-                      {node.resolutionTier !== '768P' && (node.clipDuration || 5) >= 10 && (
-                        <div className="mt-2 rounded-xl border border-sky-400/25 bg-sky-500/10 px-2.5 py-1.5 text-[10.5px] leading-relaxed text-sky-200">
-                          提示：高动态动作/打斗镜头选 5s–8s 动作爆发力和清晰度最佳；长片建议多段 5s 尾帧接续。
-                        </div>
-                      )}
                     </div>
                   )}
 
@@ -1494,24 +2248,34 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
             </div>
           </div>
 
+          <button onClick={()=>window.dispatchEvent(new CustomEvent('desk',{detail:'节点'}))} title="版本、锁定、参数预设和测试" className="shrink-0 rounded-xl bg-white/5 px-2 py-2 text-xs text-zinc-300 hover:text-sky-300">{node.lockedGeneration?'生成锁':node.lockedContent?'内容锁':node.versions?.length?'V · '+node.versions.length:'版本'}</button>
           {/* Right: Magic Polish + Translate + Advanced Settings + Generate Button */}
           <div className="flex shrink-0 items-center gap-1.5">
+            {(polishing || translating) && <button type="button" className="whitespace-nowrap text-xs text-sky-300" onClick={() => refine(translating)}>{translating ? "翻译" : "润色"} {elapsed}s · 取消</button>}
             <button
               type="button"
-              onClick={handlePolish}
-              disabled={polishing}
-              title="提示词魔法润色（注入 MiniMax H3 镜头+32kHz声场结构）"
-              className="flex h-8 w-8 items-center justify-center rounded-xl border border-white/[0.07] bg-white/[0.04] text-zinc-300 transition-colors hover:bg-white/[0.1] hover:text-sky-300"
+              onClick={()=>refine(false)}
+              disabled={translating}
+              title={polishing ? '正在润色提示词…（再次点击可取消）' : '提示词魔法润色（按当前模型、画幅和生成模式优化，支持离线规则及大模型 API）'}
+              className={`flex h-8 w-8 items-center justify-center rounded-xl border transition-colors ${
+                polishing
+                  ? 'border-sky-400/45 bg-sky-500/15 text-sky-300'
+                  : 'border-white/[0.07] bg-white/[0.04] text-zinc-300 hover:bg-white/[0.1] hover:text-sky-300'
+              }`}
             >
               {polishing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
             </button>
 
             <button
               type="button"
-              onClick={handleTranslate}
-              disabled={translating}
-              title="中英双语提示词优化"
-              className="flex h-8 w-8 items-center justify-center rounded-xl border border-white/[0.07] bg-white/[0.04] text-zinc-300 transition-colors hover:bg-white/[0.1] hover:text-white"
+              onClick={()=>refine(true)}
+              disabled={polishing}
+              title={translating ? '正在翻译提示词…（再次点击可取消）' : '中英双语提示词互译（需配置大模型 API 或本机 Ollama）'}
+              className={`flex h-8 w-8 items-center justify-center rounded-xl border transition-colors ${
+                translating
+                  ? 'border-sky-400/45 bg-sky-500/15 text-sky-300'
+                  : 'border-white/[0.07] bg-white/[0.04] text-zinc-300 hover:bg-white/[0.1] hover:text-white'
+              }`}
             >
               {translating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Languages className="h-3.5 w-3.5" />}
             </button>
@@ -1746,9 +2510,12 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
                 title="点击立即停止当前 ComfyUI 渲染并清空队列"
                 className="group flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-rose-400/50 bg-rose-500/20 pl-3 pr-2 text-[12px] font-semibold text-rose-100 shadow-md transition-all hover:border-rose-400 hover:bg-rose-500 hover:text-white"
               >
-                <span className="flex items-center gap-1 text-[10.5px] font-medium text-rose-200 group-hover:text-white whitespace-nowrap tabular-nums">
+                <span className="flex items-center gap-1 text-[11px] font-medium text-rose-200 group-hover:text-white whitespace-nowrap tabular-nums">
                   <Loader2 className="h-3 w-3 animate-spin shrink-0" />
-                  {node.progress || 0}%
+                  <span>
+                    {node.progress || 0}%
+                    {node.status === 'running' ? ` · ${formatElapsedClock(elapsedSec)}` : ' · 排队中'}
+                  </span>
                 </span>
                 <span className="whitespace-nowrap">停止渲染</span>
                 <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-rose-500 text-white group-hover:bg-white group-hover:text-rose-600">
@@ -1759,17 +2526,37 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
               <button
                 type="button"
                 onClick={handleGenerate}
-                className="flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full bg-zinc-100 pl-3 pr-2 text-[12px] font-semibold text-zinc-950 shadow-md transition-all hover:bg-white"
+                title={
+                  comfy.connected
+                    ? (tight?'当前空闲显存低于估算值，已加载模型可能复用。':'')+'等待 '+queueJobs.filter(j=>j.status==='queued').length+' 项 · '+(median?'同工作流与模式历史中位耗时 '+Math.round(median)+' 秒':'正在收集耗时数据')
+                    : comfy.mode === 'cloud'
+                      ? '云端 ComfyUI 未连通，点击重新检测或前往配置'
+                      : '本地 ComfyUI 未启动，点击重新检测或启动 ComfyUI'
+                }
+                className={`flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full pl-3 pr-2 text-[12px] font-semibold shadow-md transition-all ${
+                  comfy.connected
+                    ? 'bg-zinc-100 text-zinc-950 hover:bg-white'
+                    : 'border border-amber-400/50 bg-amber-500/20 text-amber-100 hover:bg-amber-500/30'
+                }`}
               >
-                <span className="flex items-center gap-1 text-[10.5px] font-medium text-zinc-600 whitespace-nowrap">
-                  <Cpu className="h-3 w-3 shrink-0" />~{vramEstimate}G
-                </span>
-                <span className="whitespace-nowrap">
-                  {isUpscaleMode ? '开始超分' : (node.batchCount || 1) > 1 ? `生成×${node.batchCount}` : '生成'}
-                </span>
-                <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-zinc-950 text-white">
-                  <ArrowUp className="h-3 w-3 stroke-[2.4]" />
-                </span>
+                {comfy.connected ? (
+                  <>
+                    <span className="flex items-center gap-1 text-[10.5px] font-medium text-zinc-600 whitespace-nowrap">
+                      <Cpu className="h-3 w-3 shrink-0" /><span className={tight?"text-amber-700":""}>~{vramEstimate}G{median?" · "+Math.round(median)+"s":""}</span>
+                    </span>
+                    <span className="whitespace-nowrap">
+                      {isUpscaleMode ? '开始超分' : (node.batchCount || 1) > 1 ? `生成×${node.batchCount}` : '生成'}
+                    </span>
+                    <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-zinc-950 text-white">
+                      <ArrowUp className="h-3 w-3 stroke-[2.4]" />
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <span className="h-2 w-2 shrink-0 rounded-full bg-amber-400" />
+                    <span className="whitespace-nowrap">未连 ComfyUI</span>
+                  </>
+                )}
               </button>
             )}
           </div>

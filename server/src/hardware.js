@@ -10,6 +10,54 @@ const execFileAsync = promisify(execFile);
 
 const MODELS_ROOTS = [STUDIO_CONFIG.modelsRoot].filter(Boolean);
 
+let prevCpuSnapshot = null;
+let cachedLocalModels = null;
+let cachedLocalModelsAt = 0;
+const LOCAL_MODELS_CACHE_TTL_MS = 30_000;
+
+function getCachedLocalModels() {
+  const now = Date.now();
+  if (cachedLocalModels && now - cachedLocalModelsAt < LOCAL_MODELS_CACHE_TTL_MS) {
+    return cachedLocalModels;
+  }
+  cachedLocalModels = {
+    diffusion: scanModelDir('diffusion_models').filter((m) => /minimax|h3|moss|seedvr|kandinsky/i.test(m.name)),
+    textEncoders: scanModelDir('text_encoders').filter((m) => /qwen3|minimax|h3|moss/i.test(m.name)),
+    vaes: scanModelDir('vae').filter((m) => /minimax|h3|flux2|qwen|seedvr|kandinsky|^ae\./i.test(m.basename)),
+    loras: scanModelDir('loras').filter((m) => /minimax|h3|moss/i.test(m.name)),
+    latentUpscalers: scanModelDir('latent_upscale_models'),
+    embeddings: scanModelDir('embeddings').filter((m) => /minimax|h3/i.test(m.name)),
+  };
+  cachedLocalModelsAt = now;
+  return cachedLocalModels;
+}
+
+function readCpuTotals() {
+  const cpus = os.cpus();
+  let idle = 0;
+  let total = 0;
+  for (const cpu of cpus) {
+    const t = cpu.times;
+    idle += t.idle;
+    total += t.user + t.nice + t.sys + t.idle + t.irq;
+  }
+  return { idle, total, count: cpus.length, model: cpus[0]?.model?.trim() || 'Unknown CPU' };
+}
+
+async function sampleCpuUsagePct() {
+  if (!prevCpuSnapshot) {
+    prevCpuSnapshot = readCpuTotals();
+    await new Promise((r) => setTimeout(r, 120));
+  }
+  const now = readCpuTotals();
+  const dTotal = now.total - prevCpuSnapshot.total;
+  const dIdle = now.idle - prevCpuSnapshot.idle;
+  prevCpuSnapshot = now;
+  if (dTotal <= 0) return { usagePct: 0, count: now.count, model: now.model };
+  const usagePct = Math.max(0, Math.min(100, Math.round(((dTotal - dIdle) / dTotal) * 100)));
+  return { usagePct, count: now.count, model: now.model };
+}
+
 function scanModelDir(subDir) {
   const results = [];
   const seen = new Set();
@@ -42,14 +90,15 @@ function scanModelDir(subDir) {
 
 export async function getHardwareTelemetry() {
   let gpu = {
-    name: 'Unknown GPU',
+    detected: false,
+    name: '',
     vramTotalMB: 0,
     vramUsedMB: 0,
     vramFreeMB: 0,
     utilizationPct: 0,
     temperatureC: 0,
-    driver: 'Unknown',
-    computeCap: 'Unknown',
+    driver: '',
+    computeCap: '',
   };
 
   try {
@@ -60,28 +109,34 @@ export async function getHardwareTelemetry() {
     const line = stdout.trim().split(/\r?\n/)[0];
     if (line) {
       const [name, total, used, free, util, temp, driver, cap] = line.split(',').map((s) => s.trim());
+      const vramTotalMB = Number(total) || 0;
       gpu = {
-        name,
-        vramTotalMB: Number(total) || 0,
+        detected: Boolean(name && vramTotalMB > 0),
+        name: name || '',
+        vramTotalMB,
         vramUsedMB: Number(used) || 0,
         vramFreeMB: Number(free) || 0,
         utilizationPct: Number(util) || 0,
         temperatureC: Number(temp) || 0,
-        driver,
-        computeCap: cap,
+        driver: driver || '',
+        computeCap: cap || '',
       };
     }
   } catch {
-    // Fallback if nvidia-smi unavailable
+    // Fallback if nvidia-smi unavailable (CPU-only host, non-NVIDIA GPU, or driver missing)
   }
 
-  const cpus = os.cpus();
+  const cpuSample = await sampleCpuUsagePct();
   const totalRamGB = Number((os.totalmem() / 1024 ** 3).toFixed(1));
   const freeRamGB = Number((os.freemem() / 1024 ** 3).toFixed(1));
+  const usedRamGB = Number(Math.max(0, totalRamGB - freeRamGB).toFixed(1));
+  const ramUsagePct = totalRamGB > 0 ? Math.max(0, Math.min(100, Math.round((usedRamGB / totalRamGB) * 100))) : 0;
+  const vramUsagePct =
+    gpu.vramTotalMB > 0 ? Math.max(0, Math.min(100, Math.round((gpu.vramUsedMB / gpu.vramTotalMB) * 100))) : 0;
 
-  const shortGpu = gpu.name && !/unknown/i.test(gpu.name)
+  const shortGpu = gpu.detected && gpu.name
     ? gpu.name.replace(/^NVIDIA\s+(GeForce\s+)?/i, '').trim()
-    : '本地 GPU';
+    : '';
   const vramGB = Math.round(gpu.vramTotalMB / 1024);
   const tier =
     gpu.vramTotalMB >= 24000
@@ -90,17 +145,23 @@ export async function getHardwareTelemetry() {
         ? `${shortGpu} · ${vramGB}GB VRAM 黄金适配`
         : gpu.vramTotalMB > 0
           ? `${shortGpu} · ${vramGB}GB Low-VRAM Offload`
-          : 'CPU / Low-VRAM Offload';
+          : '未检测到本地 NVIDIA GPU（可切换云端算力）';
 
   return {
-    gpu,
+    gpu: {
+      ...gpu,
+      vramUsagePct,
+    },
     cpu: {
-      model: cpus[0]?.model?.trim() || 'Unknown CPU',
-      threads: cpus.length,
+      model: cpuSample.model,
+      threads: cpuSample.count,
+      usagePct: cpuSample.usagePct,
     },
     ram: {
       totalGB: totalRamGB,
       freeGB: freeRamGB,
+      usedGB: usedRamGB,
+      usagePct: ramUsagePct,
     },
     tier,
     recommended: {
@@ -124,14 +185,7 @@ export async function getHardwareTelemetry() {
       vramHeadroomGB: 2.5,
       asyncOffload: 2,
     },
-    localModels: {
-      diffusion: scanModelDir('diffusion_models').filter((m) => /minimax|h3|moss|seedvr|kandinsky/i.test(m.name)),
-      textEncoders: scanModelDir('text_encoders').filter((m) => /qwen3|minimax|h3|moss/i.test(m.name)),
-      vaes: scanModelDir('vae').filter((m) => /minimax|h3|flux2|qwen|seedvr|kandinsky|^ae\./i.test(m.basename)),
-      loras: scanModelDir('loras').filter((m) => /minimax|h3|moss/i.test(m.name)),
-      latentUpscalers: scanModelDir('latent_upscale_models'),
-      embeddings: scanModelDir('embeddings').filter((m) => /minimax|h3/i.test(m.name)),
-    },
+    localModels: getCachedLocalModels(),
   };
 }
 

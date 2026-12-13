@@ -1,5 +1,8 @@
 import type {
   AssetItem,
+  AutosaveSettings,
+  AutosaveSnapshotItem,
+  CacheSettings,
   CharacterItem,
   ComfyEndpointProfile,
   ComfyStatus,
@@ -8,33 +11,94 @@ import type {
   CustomWorkflowMappings,
   HardwareInfo,
   LlmConfig,
+  McpServerItem,
   PromptSkillItem,
   QueueJobItem,
+  RemoteComfyWorkflowItem,
   RemoteGpuInfo,
+  ScriptBible,
+  ScriptShot,
   SkillTemplate,
+  StoryboardAuditReport,
   WorkflowDepsReport,
 } from '../types/canvas';
 
 async function jsonReq<T>(url: string, options?: RequestInit): Promise<T> {
+  const hasBody = options?.body !== undefined && options?.body !== null;
+  const headers: Record<string, string> = {};
+  if (hasBody) headers['Content-Type'] = 'application/json';
   const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json', ...(options?.headers || {}) },
     ...options,
+    headers: { ...headers, ...(options?.headers as Record<string, string> | undefined) },
   });
+  if (!(res.headers.get('content-type') || '').includes('json')) throw new Error('接口未返回 JSON（HTTP ' + res.status + '）。请检查是否还在运行旧版后台，关闭后重新启动整合包。');
   const data = await res.json();
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
   return data;
 }
 
+export interface AgentTaskResult {
+  reply: string;
+  thinking?: string;
+  provider?: string;
+  usedFallback?: boolean;
+  fallbackReason?: string | null;
+  actions: Array<{ type: string; label: string; payload: Record<string, unknown> }>;
+}
+
+export interface AgentTaskSnapshot {
+  id: string;
+  sessionId: string;
+  userMessageId: string;
+  promptPreview: string;
+  status: 'running' | 'completed' | 'error' | 'cancelled';
+  streamStatus: string;
+  thinking: string;
+  chars: number;
+  phase: string;
+  result: AgentTaskResult | null;
+  error: string | null;
+  createdAt: number;
+  updatedAt: number;
+  finishedAt: number | null;
+}
+
 export const api = {
-  getHardware: () => jsonReq<HardwareInfo>('/api/hardware'),
+  getHardware: async () => {
+    const hw = await jsonReq<HardwareInfo>('/api/hardware');
+    if (!hw?.cpu || !hw.gpu || !hw.ram || !Number.isFinite(hw.ram.totalGB)
+        || !Number.isFinite(hw.ram.freeGB) || (hw.ram.usedGB != null && !Number.isFinite(hw.ram.usedGB))) {
+      throw new Error('硬件监控数据不完整，暂时无法显示');
+    }
+    return hw;
+  },
   getComfyStatus: (url?: string) => jsonReq<ComfyStatus>(`/api/comfy/status${url ? `?url=${encodeURIComponent(url)}` : ''}`),
   startComfy: () => jsonReq<{ started: boolean; alreadyRunning?: boolean; baseUrl: string }>('/api/comfy/start', { method: 'POST' }),
-  freeVram: (unloadModels = false) => jsonReq<{ ok: boolean }>('/api/comfy/free', { method: 'POST', body: JSON.stringify({ unloadModels }) }),
+  freeVram: (unloadModels = false) =>
+    jsonReq<{
+      ok: boolean;
+      unloadModels?: boolean;
+      freedMB?: number;
+      vramFreeMB?: number;
+      vramTotalMB?: number;
+      hardware?: HardwareInfo | null;
+      comfy?: ComfyStatus | null;
+    }>('/api/comfy/free', { method: 'POST', body: JSON.stringify({ unloadModels }) }),
+  getCacheSettings: () => jsonReq<{ settings: CacheSettings }>('/api/settings/cache'),
+  saveCacheSettings: (patch: Partial<CacheSettings>) =>
+    jsonReq<{ ok: boolean; settings: CacheSettings }>('/api/settings/cache', {
+      method: 'POST',
+      body: JSON.stringify(patch),
+    }),
   interruptComfy: (opts?: string | { nodeId?: string; jobId?: string; cancelAll?: boolean }) => {
     const body = typeof opts === 'string' ? { nodeId: opts } : (opts || {});
-    return jsonReq<{ ok: boolean; interruptedRunning?: boolean }>('/api/comfy/interrupt', {
+    return jsonReq<{ ok: boolean; interruptedRunning?: boolean; jobs?: QueueJobItem[] }>('/api/comfy/interrupt', {
       method: 'POST',
       body: JSON.stringify(body),
+      signal:
+        typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+          ? AbortSignal.timeout(4000)
+          : undefined,
     });
   },
   getQueue: () => jsonReq<{ jobs: QueueJobItem[] }>('/api/queue'),
@@ -193,11 +257,164 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  breakdownScript: (payload: { story: string; targetDurationSec: number; shotCount?: number }) =>
-    jsonReq<{ title: string; totalDurationSec: number; shotCount: number; provider: string; shots: Array<Record<string, unknown>> }>('/api/script/breakdown', {
+  breakdownScript: (payload: {
+    story: string;
+    targetDurationSec: number;
+    shotCount?: number;
+    bible?: ScriptBible | null;
+    storyboardSkillId?: string;
+  }) =>
+    jsonReq<{
+      title: string;
+      thinking?: string;
+      bible?: ScriptBible | null;
+      audit?: StoryboardAuditReport | null;
+      skillUsed?: { id: string; name: string } | null;
+      totalDurationSec: number;
+      shotCount: number;
+      provider: string;
+      usedFallback?: boolean;
+      fallbackReason?: string | null;
+      shots: Array<Record<string, unknown>>;
+    }>('/api/script/breakdown', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  auditStoryboard: (payload: { shots: ScriptShot[]; bible?: ScriptBible | null }) =>
+    jsonReq<StoryboardAuditReport>('/api/script/audit', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  scriptAgentChat: (payload: {
+    message: string;
+    history?: Array<{ role: 'user' | 'assistant'; text: string }>;
+    story: string;
+    shots: Array<Record<string, unknown>>;
+    bible?: ScriptBible | null;
+    storyboardSkillId?: string;
+    targetDurationSec: number;
+    shotCount: number;
+  }) =>
+    jsonReq<{
+      reply: string;
+      thinking?: string;
+      operation: 'none' | 'replace_all' | 'patch_shots' | 'append_shots';
+      shots: Array<Record<string, unknown>>;
+      patches: Array<Record<string, unknown>>;
+      bible?: ScriptBible | null;
+      audit?: StoryboardAuditReport | null;
+      skillUsed?: { id: string; name: string } | null;
+      updatedStory?: string | null;
+      provider?: string;
+      usedFallback?: boolean;
+      fallbackReason?: string | null;
+    }>('/api/script/agent', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  scriptAgentChatStream: async (
+    payload: {
+      message: string;
+      history?: Array<{ role: 'user' | 'assistant'; text: string }>;
+      story: string;
+      shots: Array<Record<string, unknown>>;
+      bible?: ScriptBible | null;
+      storyboardSkillId?: string;
+      targetDurationSec: number;
+      shotCount: number;
+    },
+    handlers: {
+      onStatus?: (text: string) => void;
+      onThinkingDelta?: (delta: string) => void;
+      onProgress?: (chars: number, phase?: string) => void;
+      onDone?: (result: {
+        reply: string;
+        thinking?: string;
+        operation: 'none' | 'replace_all' | 'patch_shots' | 'append_shots';
+        shots: Array<Record<string, unknown>>;
+        patches: Array<Record<string, unknown>>;
+        bible?: ScriptBible | null;
+        audit?: StoryboardAuditReport | null;
+        skillUsed?: { id: string; name: string } | null;
+        updatedStory?: string | null;
+        provider?: string;
+        usedFallback?: boolean;
+        fallbackReason?: string | null;
+      }) => void;
+      onError?: (errMsg: string) => void;
+      signal?: AbortSignal;
+    } = {}
+  ) => {
+    const res = await fetch('/api/script/agent/stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+      body: JSON.stringify(payload),
+      signal: handlers.signal,
+    });
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      try {
+        const j = await res.json();
+        if (j?.error) msg = j.error;
+      } catch {}
+      throw new Error(msg);
+    }
+    if (!res.body) {
+      throw new Error('当前浏览器不支持流式响应');
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    let finalResult: unknown = null;
+
+    const dispatchEvent = (rawData: string) => {
+      if (!rawData) return;
+      try {
+        const ev = JSON.parse(rawData);
+        if (ev.type === 'status' && typeof ev.text === 'string') {
+          handlers.onStatus?.(ev.text);
+        } else if (ev.type === 'thinking_delta' && typeof ev.delta === 'string') {
+          handlers.onThinkingDelta?.(ev.delta);
+        } else if (ev.type === 'progress') {
+          handlers.onProgress?.(Number(ev.chars || 0), ev.phase);
+        } else if (ev.type === 'done' && ev.result) {
+          finalResult = ev.result;
+          handlers.onDone?.(ev.result);
+        } else if (ev.type === 'error') {
+          handlers.onError?.(ev.error || '流式推演中断');
+        }
+      } catch {
+        // Ignore malformed SSE frame
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const frames = buffer.split(/\r?\n\r?\n/);
+      buffer = frames.pop() || '';
+      for (const frame of frames) {
+        const dataLines = frame
+          .split(/\r?\n/)
+          .filter((l) => l.startsWith('data:'))
+          .map((l) => l.slice(5).trim());
+        if (dataLines.length > 0) dispatchEvent(dataLines.join('\n'));
+      }
+    }
+    if (buffer.trim()) {
+      const dataLines = buffer
+        .split(/\r?\n/)
+        .filter((l) => l.startsWith('data:'))
+        .map((l) => l.slice(5).trim());
+      if (dataLines.length > 0) dispatchEvent(dataLines.join('\n'));
+    }
+    return finalResult;
+  },
 
   importScriptDoc: async (file: File) => {
     const form = new FormData();
@@ -247,17 +464,235 @@ export const api = {
     setTimeout(() => URL.revokeObjectURL(url), 1500);
   },
 
-  enhancePrompt: (payload: { prompt: string; kind: 'video' | 'image'; presets?: Record<string, string | undefined>; duration?: number }) =>
-    jsonReq<{ enhanced: string; provider: string }>('/api/prompt/enhance', { method: 'POST', body: JSON.stringify(payload) }),
+  enhancePrompt: (
+    payload: { prompt: string; kind: 'video' | 'image'; presets?: Record<string, string | undefined>; duration?: number },
+    signal?: AbortSignal
+  ) =>
+    jsonReq<{ enhanced: string; provider: string }>('/api/prompt/enhance', { method: 'POST', body: JSON.stringify(payload), signal }),
 
-  translatePrompt: (prompt: string) =>
-    jsonReq<{ translated: string; direction: string; provider: string }>('/api/prompt/translate', { method: 'POST', body: JSON.stringify({ prompt }) }),
+  translatePrompt: (prompt: string, context: Record<string,unknown> = {}, signal?: AbortSignal) =>
+    jsonReq<{ translated: string; direction: string; provider: string }>('/api/prompt/translate', { method: 'POST', body: JSON.stringify({ ...context,prompt }), signal }),
 
-  agentChat: (message: string, canvasSummary: Record<string, unknown>) =>
-    jsonReq<{ reply: string; actions: Array<{ type: string; label: string; payload: Record<string, unknown> }> }>('/api/agent/chat', {
+  agentChat: (
+    message: string,
+    canvasSummary: Record<string, unknown>,
+    history: Array<{ role: 'user' | 'assistant'; text: string }> = [],
+    options?: { mode?: 'auto' | 'original' | 'adapt' | 'direct'; extraSkillIds?: string[] }
+  ) =>
+    jsonReq<{
+      reply: string;
+      thinking?: string;
+      provider?: string;
+      usedFallback?: boolean;
+      fallbackReason?: string | null;
+      actions: Array<{ type: string; label: string; payload: Record<string, unknown> }>;
+    }>('/api/agent/chat', {
       method: 'POST',
-      body: JSON.stringify({ message, canvasSummary }),
+      body: JSON.stringify({
+        message,
+        canvasSummary,
+        history,
+        ...(options?.mode ? { mode: options.mode } : {}),
+        ...(options?.extraSkillIds?.length ? { extraSkillIds: options.extraSkillIds } : {}),
+      }),
     }),
+
+  agentChatStream: async (
+    payload: {
+      message: string;
+      canvasSummary: Record<string, unknown>;
+      history?: Array<{ role: 'user' | 'assistant'; text: string }>;
+      mode?: 'auto' | 'original' | 'adapt' | 'direct';
+      extraSkillIds?: string[];
+    },
+    handlers: {
+      onStatus?: (text: string) => void;
+      onThinkingDelta?: (delta: string) => void;
+      onProgress?: (chars: number, phase?: string) => void;
+      onDone?: (result: {
+        reply: string;
+        thinking?: string;
+        provider?: string;
+        usedFallback?: boolean;
+        fallbackReason?: string | null;
+        actions: Array<{ type: string; label: string; payload: Record<string, unknown> }>;
+      }) => void;
+      onError?: (errMsg: string) => void;
+      signal?: AbortSignal;
+    } = {}
+  ) => {
+    const res = await fetch('/api/agent/chat/stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+      body: JSON.stringify(payload),
+      signal: handlers.signal,
+    });
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      try {
+        const j = await res.json();
+        if (j?.error) msg = j.error;
+      } catch {}
+      throw new Error(msg);
+    }
+    if (!res.body) throw new Error('当前浏览器不支持流式响应');
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    let finalResult: unknown = null;
+
+    const dispatchEvent = (rawData: string) => {
+      if (!rawData) return;
+      try {
+        const ev = JSON.parse(rawData);
+        if (ev.type === 'status' && typeof ev.text === 'string') {
+          handlers.onStatus?.(ev.text);
+        } else if (ev.type === 'thinking_delta' && typeof ev.delta === 'string') {
+          handlers.onThinkingDelta?.(ev.delta);
+        } else if (ev.type === 'progress') {
+          handlers.onProgress?.(Number(ev.chars || 0), ev.phase);
+        } else if (ev.type === 'done' && ev.result) {
+          finalResult = ev.result;
+          handlers.onDone?.(ev.result);
+        } else if (ev.type === 'error') {
+          handlers.onError?.(ev.error || '创作Agent 流式推演中断');
+        }
+      } catch {
+        // Ignore malformed SSE frame
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const frames = buffer.split(/\r?\n\r?\n/);
+      buffer = frames.pop() || '';
+      for (const frame of frames) {
+        const dataLines = frame
+          .split(/\r?\n/)
+          .filter((l) => l.startsWith('data:'))
+          .map((l) => l.slice(5).trim());
+        if (dataLines.length > 0) dispatchEvent(dataLines.join('\n'));
+      }
+    }
+    if (buffer.trim()) {
+      const dataLines = buffer
+        .split(/\r?\n/)
+        .filter((l) => l.startsWith('data:'))
+        .map((l) => l.slice(5).trim());
+      if (dataLines.length > 0) dispatchEvent(dataLines.join('\n'));
+    }
+    return finalResult;
+  },
+
+  startAgentTask: (payload: {
+    sessionId: string;
+    userMessageId?: string;
+    displayMessage?: string;
+    message: string;
+    canvasSummary: Record<string, unknown>;
+    history?: Array<{ role: 'user' | 'assistant'; text: string }>;
+    mode?: 'auto' | 'original' | 'adapt' | 'direct';
+    extraSkillIds?: string[];
+  }) =>
+    jsonReq<{ ok: boolean; task: AgentTaskSnapshot }>('/api/agent/tasks/start', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  listAgentTasks: (sessionId?: string) =>
+    jsonReq<{ ok: boolean; tasks: AgentTaskSnapshot[] }>(
+      `/api/agent/tasks${sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : ''}`
+    ),
+
+  cancelAgentTask: (taskId: string) =>
+    jsonReq<{ ok: boolean; task: AgentTaskSnapshot }>(`/api/agent/tasks/${encodeURIComponent(taskId)}/cancel`, {
+      method: 'POST',
+    }),
+
+  attachAgentTaskStream: async (
+    taskId: string,
+    handlers: {
+      onSnapshot?: (task: AgentTaskSnapshot) => void;
+      onStatus?: (text: string) => void;
+      onThinkingDelta?: (delta: string) => void;
+      onProgress?: (chars: number, phase?: string) => void;
+      onDone?: (result: AgentTaskResult) => void;
+      onError?: (errMsg: string) => void;
+      onCancelled?: () => void;
+      signal?: AbortSignal;
+    } = {}
+  ) => {
+    const res = await fetch(`/api/agent/tasks/${encodeURIComponent(taskId)}/stream`, {
+      method: 'GET',
+      headers: { Accept: 'text/event-stream' },
+      signal: handlers.signal,
+    });
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      try {
+        const j = await res.json();
+        if (j?.error) msg = j.error;
+      } catch {}
+      throw new Error(msg);
+    }
+    if (!res.body) throw new Error('当前浏览器不支持流式响应');
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    let finalResult: AgentTaskResult | null = null;
+
+    const dispatchEvent = (rawData: string) => {
+      if (!rawData) return;
+      try {
+        const ev = JSON.parse(rawData);
+        if (ev.type === 'snapshot' && ev.task) {
+          handlers.onSnapshot?.(ev.task as AgentTaskSnapshot);
+        } else if (ev.type === 'status' && typeof ev.text === 'string') {
+          handlers.onStatus?.(ev.text);
+        } else if (ev.type === 'thinking_delta' && typeof ev.delta === 'string') {
+          handlers.onThinkingDelta?.(ev.delta);
+        } else if (ev.type === 'progress') {
+          handlers.onProgress?.(Number(ev.chars || 0), ev.phase);
+        } else if (ev.type === 'done' && ev.result) {
+          finalResult = ev.result as AgentTaskResult;
+          handlers.onDone?.(finalResult);
+        } else if (ev.type === 'cancelled') {
+          handlers.onCancelled?.();
+        } else if (ev.type === 'error') {
+          handlers.onError?.(ev.error || '创作Agent 推演失败');
+        }
+      } catch {
+        // Ignore malformed SSE frame
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const frames = buffer.split(/\r?\n\r?\n/);
+      buffer = frames.pop() || '';
+      for (const frame of frames) {
+        const dataLines = frame
+          .split(/\r?\n/)
+          .filter((l) => l.startsWith('data:'))
+          .map((l) => l.slice(5).trim());
+        if (dataLines.length > 0) dispatchEvent(dataLines.join('\n'));
+      }
+    }
+    if (buffer.trim()) {
+      const dataLines = buffer
+        .split(/\r?\n/)
+        .filter((l) => l.startsWith('data:'))
+        .map((l) => l.slice(5).trim());
+      if (dataLines.length > 0) dispatchEvent(dataLines.join('\n'));
+    }
+    return finalResult;
+  },
 
   getAssets: (type = 'all') => jsonReq<{ assets: AssetItem[] }>(`/api/assets?type=${encodeURIComponent(type)}`),
   toggleAssetSaved: (id: string, saved?: boolean) =>
@@ -295,16 +730,72 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(cfg || {}),
     }),
+  fetchLlmModels: (cfg?: Partial<LlmConfig>) =>
+    jsonReq<{ ok: boolean; models: string[]; count?: number; error?: string }>('/api/llm/models', {
+      method: 'POST',
+      body: JSON.stringify(cfg || {}),
+    }),
 
   getCharacters: () => jsonReq<{ characters: CharacterItem[] }>('/api/characters'),
   saveCharacter: (char: Partial<CharacterItem>) => jsonReq<{ character: CharacterItem }>('/api/characters', { method: 'POST', body: JSON.stringify(char) }),
   deleteCharacter: (id: string) => jsonReq<{ ok: boolean }>(`/api/characters/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
+  listProjects:()=>jsonReq<{projects:{id:string;name:string;count:number;active:boolean;updatedAt?:string}[]}>('/api/projects'),
+  changeProject:(payload:{action:string;currentId:string;id?:string;name?:string})=>jsonReq<{ok:boolean}>('/api/projects',{method:'POST',body:JSON.stringify(payload)}),
   getProject: () => jsonReq<{ project: Record<string, unknown> | null }>('/api/project'),
   saveProject: (project: Record<string, unknown>) => jsonReq<{ project: Record<string, unknown> }>('/api/project', { method: 'POST', body: JSON.stringify(project) }),
 
+  getAutosaveSettings: () =>
+    jsonReq<{ settings: AutosaveSettings; snapshots: AutosaveSnapshotItem[]; autosavesDir: string }>('/api/autosave/settings'),
+  saveAutosaveSettings: (patch: Partial<AutosaveSettings>) =>
+    jsonReq<{ ok: boolean; settings: AutosaveSettings; snapshots: AutosaveSnapshotItem[]; autosavesDir: string }>(
+      '/api/autosave/settings',
+      { method: 'POST', body: JSON.stringify(patch) }
+    ),
+  createAutosaveSnapshot: (project: Record<string, unknown>, reason: 'auto' | 'manual' = 'auto') =>
+    jsonReq<{
+      ok: boolean;
+      snapshot: AutosaveSnapshotItem;
+      deleted: string[];
+      snapshots: AutosaveSnapshotItem[];
+      settings: AutosaveSettings;
+      autosavesDir: string;
+    }>('/api/autosave/snapshot', { method: 'POST', body: JSON.stringify({ project, reason }) }),
+  restoreAutosaveSnapshot: (filename: string) =>
+    jsonReq<{ ok: boolean; project: Record<string, unknown>; snapshot: { filename: string; createdAt: string; projectName: string }; snapshots: AutosaveSnapshotItem[] }>(
+      '/api/autosave/restore',
+      { method: 'POST', body: JSON.stringify({ filename }) }
+    ),
+  deleteAutosaveSnapshot: (filename: string) =>
+    jsonReq<{ ok: boolean; snapshots: AutosaveSnapshotItem[] }>(`/api/autosave/snapshots/${encodeURIComponent(filename)}`, {
+      method: 'DELETE',
+    }),
+  browseDirs: (dir?: string) =>
+    jsonReq<{
+      ok: boolean;
+      currentDir: string;
+      parentDir: string;
+      drives: string[];
+      shortcuts: Array<{ label: string; path: string }>;
+      dirs: Array<{ name: string; path: string }>;
+    }>(`/api/system/browse-dirs${dir ? `?dir=${encodeURIComponent(dir)}` : ''}`),
+  createDirectory: (parentDir: string, name: string) =>
+    jsonReq<{ ok: boolean; path: string; name: string }>('/api/system/mkdir', {
+      method: 'POST',
+      body: JSON.stringify({ parentDir, name }),
+    }),
+  pickFolder: (initialDir?: string, title?: string) =>
+    jsonReq<{ ok: boolean; cancelled: boolean; unsupported?: boolean; path: string }>('/api/system/pick-folder', {
+      method: 'POST',
+      body: JSON.stringify({ initialDir, title }),
+    }),
+
   getSystemLogs: () => jsonReq<{ logsDir: string; comfyLog: string; studioLog: string }>('/api/system/logs'),
-  shutdownStudio: () => jsonReq<{ ok: boolean; message: string }>('/api/system/shutdown', { method: 'POST' }),
+  shutdownStudio: () =>
+    jsonReq<{ ok: boolean; message: string }>('/api/system/shutdown', {
+      method: 'POST',
+      headers: { 'X-Qiyu-Confirm': 'shutdown' },
+    }),
   uploadLora: async (file: File) => {
     const form = new FormData();
     form.append('file', file);
@@ -362,6 +853,14 @@ export const api = {
         body: JSON.stringify({ repoUrls }),
       }
     ),
+  probeCustomWorkflowModelSize: (url: string) =>
+    jsonReq<{ ok: boolean; sizeBytes: number | null; sizeLabel: string | null }>(
+      '/api/custom-workflows/probe-model-size',
+      {
+        method: 'POST',
+        body: JSON.stringify({ url }),
+      }
+    ),
   downloadCustomWorkflowModel: (payload: { url: string; filename: string; targetDir: string }) =>
     jsonReq<{ ok: boolean; filename: string; destPath: string; sizeMB: number }>(
       '/api/custom-workflows/download-model',
@@ -390,13 +889,70 @@ export const api = {
     authToken?: string;
     customHeaderName?: string;
   }) =>
-    jsonReq<{ ok: boolean; latencyMs?: number; url?: string; remoteGpu?: RemoteGpuInfo | null; unetCount?: number; error?: string }>(
+    jsonReq<{
+      ok: boolean;
+      latencyMs?: number;
+      url?: string;
+      remoteGpu?: RemoteGpuInfo | null;
+      unetCount?: number;
+      checkpointCount?: number;
+      ggufCount?: number;
+      totalPrimaryModels?: number;
+      error?: string;
+    }>(
       '/api/comfy/endpoints/test',
       {
         method: 'POST',
         body: JSON.stringify(payload),
       }
     ),
+  listRemoteComfyWorkflows: () =>
+    jsonReq<{
+      ok: boolean;
+      connected: boolean;
+      mode: 'local' | 'cloud';
+      baseUrl: string;
+      activeProfileName?: string;
+      workflows: RemoteComfyWorkflowItem[];
+      availableModels?: ComfyStatus['availableModels'];
+    }>('/api/comfy/remote-workflows'),
+  importRemoteComfyWorkflow: (payload: {
+    path: string;
+    label?: string;
+    kind?: 'image' | 'video';
+    mode?: 'save' | 'analyze';
+  }) =>
+    jsonReq<{
+      ok: boolean;
+      convertedFromUi?: boolean;
+      missingNodes?: string[];
+      suggestedLabel?: string;
+      sourceRemotePath?: string;
+      promptGraph?: unknown;
+      analysis?: CustomWorkflowAnalysis;
+      workflow?: CustomWorkflowItem;
+      workflows?: CustomWorkflowItem[];
+    }>('/api/comfy/remote-workflows/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  generateModelWorkflow: (payload: {
+    modelType: 'checkpoint' | 'unet' | 'gguf';
+    modelName: string;
+    clipName?: string;
+    clipName2?: string;
+    vaeName?: string;
+    label?: string;
+  }) =>
+    jsonReq<{
+      ok: boolean;
+      reused?: boolean;
+      workflow: CustomWorkflowItem;
+      workflows: CustomWorkflowItem[];
+    }>('/api/comfy/generate-model-workflow', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   saveComfyProfile: (payload: Partial<ComfyEndpointProfile> & { activate?: boolean }) =>
     jsonReq<{ ok: boolean; profile: ComfyEndpointProfile; state: ComfyStatus }>('/api/comfy/endpoints/profile', {
       method: 'POST',
@@ -410,5 +966,44 @@ export const api = {
   deleteComfyProfile: (id: string) =>
     jsonReq<{ ok: boolean; state: ComfyStatus }>(`/api/comfy/endpoints/profile/${encodeURIComponent(id)}`, {
       method: 'DELETE',
+    }),
+
+  // MCP Client & Server Management
+  getMcpServers: () =>
+    jsonReq<{ servers: McpServerItem[]; enabledToolsCount: number; studioMcpEndpoint: string }>('/api/mcp/servers'),
+  saveMcpServer: (payload: {
+    id?: string;
+    name: string;
+    transport: 'http' | 'stdio';
+    url?: string;
+    command?: string;
+    args?: string[] | string;
+    bearerToken?: string;
+    clearHeaders?: boolean;
+    enabled?: boolean;
+    autoConnect?: boolean;
+  }) =>
+    jsonReq<{ ok: boolean; server: McpServerItem; servers: McpServerItem[] }>('/api/mcp/servers', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteMcpServer: (id: string) =>
+    jsonReq<{ ok: boolean; servers: McpServerItem[] }>(`/api/mcp/servers/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  connectMcpServer: (id: string) =>
+    jsonReq<{ ok: boolean; server: McpServerItem; servers: McpServerItem[]; error?: string }>(
+      `/api/mcp/servers/${encodeURIComponent(id)}/connect`,
+      { method: 'POST' }
+    ),
+  disconnectMcpServer: (id: string) =>
+    jsonReq<{ ok: boolean; server: McpServerItem | null; servers: McpServerItem[] }>(
+      `/api/mcp/servers/${encodeURIComponent(id)}/disconnect`,
+      { method: 'POST' }
+    ),
+  callMcpTool: (serverId: string, toolName: string, args: Record<string, unknown> = {}) =>
+    jsonReq<{ ok: boolean; isError?: boolean; text: string; raw?: unknown }>('/api/mcp/tools/call', {
+      method: 'POST',
+      body: JSON.stringify({ serverId, toolName, arguments: args }),
     }),
 };

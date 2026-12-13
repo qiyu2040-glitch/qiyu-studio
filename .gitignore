@@ -23,6 +23,10 @@ skills/SKILL.md
 assets/libtv-h3-studio.ico
 assets/libtv-h3-studio-v2.ico
 
+# ---- Release Packages & Heavy Optional Local Packs ----
+/releases/
+assets/Qiyu-Expr-Pack.zip
+
 # ---- OS / IDE ----
 .DS_Store
 Thumbs.db
@@ -31,3 +35,23 @@ desktop.ini
 .idea/
 *.tmp
 _tmp_*
+
+# Local release resources, staging, user profiles and model files
+/runtime/
+/assets/gallery/
+/assets/Qiyu-Gallery-Pack.zip
+/server/.install-*/
+/server/.modules-backup-*/
+/ffmpeg/
+.env.*
+!.env.example
+config/*.local.*
+*.sqlite*
+*.db
+*.safetensors
+*.gguf
+*.pem
+*.pfx
+*.key
+.npmrc
+*.bundle

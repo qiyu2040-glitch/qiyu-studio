@@ -5,6 +5,7 @@ import path from 'node:path';
 import { v4 as uuidv4 } from 'uuid';
 import { computeWaveformPeaks, probeMedia } from './ffmpegService.js';
 import { STUDIO_CONFIG } from './config.js';
+import { synthesizeEdgeTtsNode } from './edgeTtsClient.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -47,49 +48,84 @@ export async function synthesizeVoiceover({
   };
   const af = fxFilterMap[fx] || null;
 
-  let provider = 'edge-tts (零显存神经语音)';
+  let provider = 'Microsoft Edge 神经语音';
+  let onlineSuccess = false;
+  let lastOnlineErr = null;
+
+  // Tier 1: Pure Node.js Edge Neural TTS (zero Python/pip dependency — works on 100% of users' PCs!)
   try {
-    await execFileAsync(
-      PYTHON_EXE,
-      [
-        '-m',
-        'edge_tts',
-        '--voice',
-        voice,
-        '--rate',
-        rate,
-        '--pitch',
-        pitch,
-        '--text',
-        cleanText,
-        '--write-media',
-        rawMp3,
-      ],
-      { timeout: 40000 }
-    );
+    await synthesizeEdgeTtsNode({ text: cleanText, voice, rate, pitch, outPath: rawMp3 });
+    onlineSuccess = true;
+  } catch (nodeErr) {
+    lastOnlineErr = nodeErr;
+    fs.rmSync(rawMp3, { force: true });
+    // Tier 2: Python edge_tts fallback (uses `--rate=` / `--pitch=` syntax so negative values like -15% / -6Hz never fail argparse!)
+    try {
+      await execFileAsync(
+        PYTHON_EXE,
+        [
+          '-m',
+          'edge_tts',
+          `--voice=${voice}`,
+          `--rate=${rate}`,
+          `--pitch=${pitch}`,
+          '--text',
+          cleanText,
+          '--write-media',
+          rawMp3,
+        ],
+        { timeout: 35000 }
+      );
+      if (fs.existsSync(rawMp3) && fs.statSync(rawMp3).size > 200) {
+        onlineSuccess = true;
+        provider = 'Edge Neural TTS (Python)';
+      }
+    } catch (pyErr) {
+      lastOnlineErr = pyErr;
+      fs.rmSync(rawMp3, { force: true });
+    }
+  }
+
+  if (onlineSuccess) {
     const ffArgs = ['-y', '-i', rawMp3];
     if (af) ffArgs.push('-af', af);
     ffArgs.push('-acodec', 'pcm_s16le', '-ar', '32000', '-ac', '2', outPath);
     await execFileAsync(FFMPEG, ffArgs, { timeout: 25000 });
     fs.rmSync(rawMp3, { force: true });
-  } catch {
-    // Offline fallback: Windows native System.Speech SAPI
-    fs.rmSync(rawMp3, { force: true });
+  } else {
+    // Tier 3: Offline fallback (Windows SAPI) — match language/gender & rate, and clearly report offline fallback!
+    console.warn('[TTS] Online Edge Neural TTS failed, falling back to offline SAPI:', lastOnlineErr?.message || lastOnlineErr);
     const rawSapi = path.join(outDir, `_tts_sapi_${id}.wav`);
+    const isEn = String(voice).toLowerCase().startsWith('en-');
+    const isMale = /Yunxi|Yunyang|Yunjian|Guy|Male/i.test(String(voice));
+    const rateNum = Math.max(-5, Math.min(5, Math.round((parseInt(String(rate).replace(/[^-\d]/g, ''), 10) || 0) / 10)));
+    const wantCulture = isEn ? 'en' : 'zh';
+    const wantGender = isMale ? 'Male' : 'Female';
     const psScript = `
       Add-Type -AssemblyName System.Speech
       $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+      $voices = $s.GetInstalledVoices() | Where-Object { $_.Enabled } | ForEach-Object { $_.VoiceInfo }
+      $pick = $voices | Where-Object { $_.Culture.Name -like '${wantCulture}*' -and $_.Gender.ToString() -eq '${wantGender}' } | Select-Object -First 1
+      if (-not $pick) { $pick = $voices | Where-Object { $_.Culture.Name -like '${wantCulture}*' } | Select-Object -First 1 }
+      if ($pick) { $s.SelectVoice($pick.Name) }
+      $s.Rate = ${rateNum}
       $s.SetOutputToWaveFile('${rawSapi.replace(/'/g, "''")}')
       $s.Speak('${cleanText.replace(/'/g, "''").replace(/\r?\n/g, ' ')}')
       $s.Dispose()
     `;
     await execFileAsync('powershell.exe', ['-NoProfile', '-Command', psScript], { timeout: 30000 });
+    const offlineFilters = [];
+    // If offline Windows only has 1 Chinese female SAPI voice, gently shape pitch for male presets so voices remain distinct
+    if (!isEn && isMale) {
+      offlineFilters.push('asetrate=32000*0.86,aresample=32000,atempo=1.16');
+    }
+    if (af) offlineFilters.push(af);
     const ffArgs = ['-y', '-i', rawSapi];
-    if (af) ffArgs.push('-af', af);
+    if (offlineFilters.length) ffArgs.push('-af', offlineFilters.join(','));
     ffArgs.push('-acodec', 'pcm_s16le', '-ar', '32000', '-ac', '2', outPath);
     await execFileAsync(FFMPEG, ffArgs, { timeout: 25000 });
     fs.rmSync(rawSapi, { force: true });
-    provider = 'Windows 本地离线语音 (SAPI)';
+    provider = '离线兜底语音 (网络不可达 Edge TTS)';
   }
 
   const peaks = await computeWaveformPeaks(outPath, 140);

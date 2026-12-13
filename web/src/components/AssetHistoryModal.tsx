@@ -1,3 +1,4 @@
+import {PreviewTile} from './PreviewTile'
 import React, { useState } from 'react';
 import { X, Film, Image as ImageIcon, AudioLines, Plus, Users, Trash2, Upload } from 'lucide-react';
 import { useStudioStore } from '../store/studioStore';
@@ -190,11 +191,9 @@ export const AssetHistoryModal: React.FC = () => {
                     className="group flex flex-col overflow-hidden rounded-2xl border border-white/[0.07] bg-[#18181A] transition-all hover:border-white/[0.18]"
                   >
                     <div className="relative h-32 w-full bg-black/50 flex items-center justify-center overflow-hidden">
-                      {a.type === 'video' ? (
-                        <video src={a.url} muted loop playsInline className="h-full w-full object-cover" />
-                      ) : a.type === 'image' ? (
-                        <img src={a.url} alt={a.name} className="h-full w-full object-cover" />
-                      ) : (
+                      {a.type === "image"||a.type === "video" ? (
+ <PreviewTile url={a.url} name={a.name} video={a.type==="video"}/>
+ ) : (
                         <AudioLines className="h-8 w-8 text-sky-400" />
                       )}
                       <span className="absolute left-2 top-2 rounded bg-black/65 px-1.5 py-0.5 text-[10px] text-zinc-200">

@@ -187,7 +187,7 @@ export const AudioPanel: React.FC<Props> = ({ node, onClose }) => {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/72 p-6 backdrop-blur-sm" onMouseDown={onClose}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/[0.72] p-6 backdrop-blur-sm" onMouseDown={onClose}>
       <input ref={fileRef} type="file" accept="audio/*" className="hidden" onChange={handleUpload} />
       <div
         className="flex w-full max-w-[780px] flex-col rounded-[20px] libtv-glass overflow-hidden"
@@ -251,7 +251,7 @@ export const AudioPanel: React.FC<Props> = ({ node, onClose }) => {
                 <select
                   value={ttsVoice}
                   onChange={(e) => setTtsVoice(e.target.value)}
-                  className="rounded-lg border border-white/12 bg-black/45 px-2.5 py-1 text-[11.5px] text-zinc-100 outline-none"
+                  className="rounded-lg border border-white/[0.12] bg-black/45 px-2.5 py-1 text-[11.5px] text-zinc-100 outline-none"
                 >
                   {ttsVoices.map((v) => (
                     <option key={v.id} value={v.id} className="bg-[#18181b]">
@@ -262,7 +262,7 @@ export const AudioPanel: React.FC<Props> = ({ node, onClose }) => {
                 <select
                   value={ttsRate}
                   onChange={(e) => setTtsRate(e.target.value)}
-                  className="rounded-lg border border-white/12 bg-black/45 px-2 py-1 text-[11px] text-zinc-200 outline-none"
+                  className="rounded-lg border border-white/[0.12] bg-black/45 px-2 py-1 text-[11px] text-zinc-200 outline-none"
                 >
                   <option value="-15%" className="bg-[#18181b]">语速 0.85x</option>
                   <option value="+0%" className="bg-[#18181b]">语速 1.0x</option>
@@ -272,7 +272,7 @@ export const AudioPanel: React.FC<Props> = ({ node, onClose }) => {
                 <select
                   value={ttsPitch}
                   onChange={(e) => setTtsPitch(e.target.value)}
-                  className="rounded-lg border border-white/12 bg-black/45 px-2 py-1 text-[11px] text-zinc-200 outline-none"
+                  className="rounded-lg border border-white/[0.12] bg-black/45 px-2 py-1 text-[11px] text-zinc-200 outline-none"
                 >
                   <option value="-6Hz" className="bg-[#18181b]">低沉声调</option>
                   <option value="+0Hz" className="bg-[#18181b]">标准声调</option>
@@ -281,7 +281,7 @@ export const AudioPanel: React.FC<Props> = ({ node, onClose }) => {
                 <select
                   value={ttsFx}
                   onChange={(e) => setTtsFx(e.target.value as 'none' | 'cinema_warm' | 'broadcast' | 'hall_reverb')}
-                  className="rounded-lg border border-white/12 bg-black/45 px-2 py-1 text-[11px] text-emerald-200 outline-none"
+                  className="rounded-lg border border-white/[0.12] bg-black/45 px-2 py-1 text-[11px] text-emerald-200 outline-none"
                 >
                   <option value="none" className="bg-[#18181b]">原声直出</option>
                   <option value="cinema_warm" className="bg-[#18181b]">电影暖声 EQ</option>
@@ -312,9 +312,16 @@ export const AudioPanel: React.FC<Props> = ({ node, onClose }) => {
 
           {/* Interactive Waveform Display */}
           <div className="rounded-2xl border border-white/[0.07] bg-[#141416] p-4">
-            <div className="mb-2 flex items-center justify-between text-[11.5px] text-zinc-400">
-              <span className="truncate text-zinc-200">{state.name}</span>
-              {busy && <span className="flex items-center gap-1 text-sky-300"><Loader2 className="h-3 w-3 animate-spin" /> 处理中…</span>}
+            <div className="mb-2 flex items-center justify-between gap-2 text-[11.5px] text-zinc-400">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="truncate text-zinc-200">{state.name}</span>
+                {state.sourceLabel && (
+                  <span className="shrink-0 rounded-full border border-emerald-400/25 bg-emerald-500/[0.12] px-2 py-0.5 text-[10px] text-emerald-200">
+                    {state.sourceLabel}
+                  </span>
+                )}
+              </div>
+              {busy && <span className="flex shrink-0 items-center gap-1 text-sky-300"><Loader2 className="h-3 w-3 animate-spin" /> 处理中…</span>}
             </div>
             <div className="flex h-28 items-end gap-[2px] rounded-xl bg-black/40 px-3 py-3">
               {(state.peaks.length ? state.peaks : Array.from({ length: 100 }, (_, i) => 0.1 + 0.3 * Math.abs(Math.sin(i * 0.25)))).map((p, idx) => {
@@ -333,7 +340,7 @@ export const AudioPanel: React.FC<Props> = ({ node, onClose }) => {
               })}
             </div>
             {state.url ? (
-              <audio src={state.url} controls className="mt-3 w-full h-9" />
+              <audio key={state.url} src={state.url} controls className="mt-3 w-full h-9" />
             ) : (
               <div className="mt-3 flex items-center justify-center gap-1.5 text-[11.5px] text-zinc-500">
                 <Film className="h-3.5 w-3.5" /> 选择上方视频一键提取 32kHz 立体声或上传本地音频即可波形试听

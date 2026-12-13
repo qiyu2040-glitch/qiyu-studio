@@ -113,13 +113,13 @@ export const CompareModal: React.FC = () => {
 
   return (
     <div
-      className="fixed inset-0 z-[98] bg-black/84 backdrop-blur-md flex items-center justify-center p-5"
+      className="fixed inset-0 z-[98] bg-black/[0.84] backdrop-blur-md flex items-center justify-center p-5"
       onPointerDown={(e) => {
         if (e.target === e.currentTarget) closeCompareModal();
       }}
     >
       <div
-        className="w-[1000px] max-w-[95vw] rounded-2xl border border-white/14 bg-[#141418] shadow-[0_32px_100px_rgba(0,0,0,0.9)] overflow-hidden flex flex-col"
+        className="w-[1000px] max-w-[95vw] rounded-2xl border border-white/[0.14] bg-[#141418] shadow-[0_32px_100px_rgba(0,0,0,0.9)] overflow-hidden flex flex-col"
         onPointerDown={(e) => e.stopPropagation()}
       >
         <div className="px-5 py-3.5 border-b border-white/10 flex flex-wrap items-center justify-between gap-3">
@@ -139,7 +139,7 @@ export const CompareModal: React.FC = () => {
                 key={p}
                 type="button"
                 onClick={() => setSplitPct(p)}
-                className="px-2.5 h-7 rounded-lg bg-white/6 hover:bg-white/12 text-[11px] text-zinc-200 transition"
+                className="px-2.5 h-7 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-[11px] text-zinc-200 transition"
               >
                 {p}%
               </button>
@@ -151,7 +151,7 @@ export const CompareModal: React.FC = () => {
               className={`px-2.5 h-7 rounded-lg border text-[11px] flex items-center gap-1 transition ${
                 zoomed
                   ? 'bg-sky-500/25 border-sky-400/50 text-sky-200'
-                  : 'bg-white/6 border-white/10 text-zinc-200 hover:bg-white/12'
+                  : 'bg-white/[0.06] border-white/10 text-zinc-200 hover:bg-white/[0.12]'
               }`}
             >
               {zoomed ? <ZoomOut className="w-3 h-3" /> : <ZoomIn className="w-3 h-3" />}
@@ -286,7 +286,7 @@ export const CompareModal: React.FC = () => {
               type="button"
               onClick={() => stepFrame(-1)}
               title="上一帧 (-1f)"
-              className="px-2 h-7 rounded-lg bg-white/8 hover:bg-white/14 text-zinc-200 flex items-center gap-1"
+              className="px-2 h-7 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-zinc-200 flex items-center gap-1"
             >
               <SkipBack className="w-3 h-3" /> -1帧
             </button>
@@ -294,7 +294,7 @@ export const CompareModal: React.FC = () => {
               type="button"
               onClick={() => stepFrame(1)}
               title="下一帧 (+1f)"
-              className="px-2 h-7 rounded-lg bg-white/8 hover:bg-white/14 text-zinc-200 flex items-center gap-1"
+              className="px-2 h-7 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-zinc-200 flex items-center gap-1"
             >
               +1帧 <SkipForward className="w-3 h-3" />
             </button>
@@ -314,7 +314,7 @@ export const CompareModal: React.FC = () => {
               type="button"
               onClick={toggleSlowMo}
               className={`px-2.5 h-7 rounded-lg border text-[11px] shrink-0 ${
-                slowMo ? 'bg-amber-500/20 border-amber-400/50 text-amber-200' : 'bg-white/6 border-white/10 text-zinc-300'
+                slowMo ? 'bg-amber-500/20 border-amber-400/50 text-amber-200' : 'bg-white/[0.06] border-white/10 text-zinc-300'
               }`}
             >
               {slowMo ? '0.5x 慢放' : '1.0x 原速'}

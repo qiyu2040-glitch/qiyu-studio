@@ -19,6 +19,15 @@
   }
 }
 
+/* Guarantee native fullscreen <video> controls are always clickable and uncropped */
+video:fullscreen,
+video:-webkit-full-screen {
+  pointer-events: auto !important;
+  object-fit: contain !important;
+  background: #000 !important;
+  outline: none !important;
+}
+
 /* LibTV Matte Dark Scrollbar */
 ::-webkit-scrollbar {
   width: 6px;
@@ -96,3 +105,6 @@
   border: 1px solid rgba(255, 255, 255, 0.085);
   box-shadow: 0 20px 54px rgba(0, 0, 0, 0.62);
 }
+
+[data-asset-select]::after{content:attr(data-asset-select);position:absolute;top:5px;left:5px;background:#18181b;color:white;border-radius:50%;width:22px;height:22px;text-align:center;z-index:4}
+[data-asset-select][aria-selected=true]{outline:2px solid #38bdf8}

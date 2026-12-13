@@ -1,4 +1,5 @@
-import React, { useMemo, useRef, useState } from 'react';
+import {Health,ModelIndex} from './LocalStudio';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   PanelLeftClose,
   Upload,
@@ -23,6 +24,8 @@ import {
   CheckCircle2,
   Link2,
   FolderInput,
+  ScanSearch,
+  RefreshCw,
 } from 'lucide-react';
 import { useStudioStore } from '../store/studioStore';
 import { api } from '../services/api';
@@ -31,6 +34,7 @@ import type {
   CustomWorkflowItem,
   CustomWorkflowMappings,
   CustomWorkflowNodeSummary,
+  RemoteComfyWorkflowItem,
   WorkflowDepsReport,
 } from '../types/canvas';
 
@@ -92,6 +96,11 @@ export const CustomWorkflowsDrawer: React.FC = () => {
   const [draft, setDraft] = useState<DraftState | null>(null);
   const [pasteMode, setPasteMode] = useState(false);
   const [pasteText, setPasteText] = useState('');
+  const [detectOpen, setDetectOpen] = useState(false);
+  const [detectLoading, setDetectLoading] = useState(false);
+  const [detectedWorkflows, setDetectedWorkflows] = useState<RemoteComfyWorkflowItem[]>([]);
+  const [detectSourceLabel, setDetectSourceLabel] = useState('');
+  const [importingRemotePath, setImportingRemotePath] = useState<string | null>(null);
   const [showGuide, setShowGuide] = useState(false);
   const [showAdvancedMap, setShowAdvancedMap] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -102,6 +111,35 @@ export const CustomWorkflowsDrawer: React.FC = () => {
   const [uploadingModelKey, setUploadingModelKey] = useState<string | null>(null);
   const [urlInputKey, setUrlInputKey] = useState<string | null>(null);
   const [urlDraft, setUrlDraft] = useState('');
+  const [probedUrlSize, setProbedUrlSize] = useState<{
+    url: string;
+    loading: boolean;
+    sizeLabel: string | null;
+  } | null>(null);
+
+  useEffect(() => {
+    const clean = urlDraft.trim();
+    if (!urlInputKey || !/^https:\/\/.+\..+/i.test(clean)) {
+      setProbedUrlSize(null);
+      return;
+    }
+    let cancelled = false;
+    setProbedUrlSize({ url: clean, loading: true, sizeLabel: null });
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await api.probeCustomWorkflowModelSize(clean);
+        if (!cancelled) {
+          setProbedUrlSize({ url: clean, loading: false, sizeLabel: res.sizeLabel || null });
+        }
+      } catch {
+        if (!cancelled) setProbedUrlSize({ url: clean, loading: false, sizeLabel: null });
+      }
+    }, 420);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [urlDraft, urlInputKey]);
 
   const apiFileRef = useRef<HTMLInputElement>(null);
   const packFileRef = useRef<HTMLInputElement>(null);
@@ -159,11 +197,67 @@ export const CustomWorkflowsDrawer: React.FC = () => {
     }
   };
 
+  const handleScanComfyWorkflows = async (openPanel = true) => {
+    if (openPanel) setDetectOpen(true);
+    setDetectLoading(true);
+    try {
+      const res = await api.listRemoteComfyWorkflows();
+      setDetectedWorkflows(res.workflows || []);
+      setDetectSourceLabel(
+        res.connected
+          ? `${res.mode === 'cloud' ? '云端' : '本地'} · ${res.activeProfileName || res.baseUrl}`
+          : 'ComfyUI 未连接'
+      );
+      if (!res.connected) {
+        pushToast('当前未连接本地或云端 ComfyUI，请先启动或连接算力节点', 'info');
+      } else if (res.workflows.length === 0) {
+        pushToast('未在当前 ComfyUI 的 workflows 目录检测到已保存工作流，可点上方导入 JSON / PNG', 'info');
+      } else {
+        pushToast(`已自动检测到 ${res.workflows.length} 个 ComfyUI 工作流`, 'success');
+      }
+    } catch (err) {
+      pushToast(`扫描失败: ${(err as Error).message}`, 'error');
+    } finally {
+      setDetectLoading(false);
+    }
+  };
+
+  const handleImportDetectedWorkflow = async (item: RemoteComfyWorkflowItem, mode: 'save' | 'analyze') => {
+    setImportingRemotePath(item.path);
+    try {
+      const res = await api.importRemoteComfyWorkflow({ path: item.path, mode });
+      if (mode === 'analyze' && res.analysis) {
+        const a = res.analysis;
+        setDraft({
+          kind: a.kind,
+          label: res.suggestedLabel || item.name,
+          tag: 'ComfyUI检测',
+          desc: `自动检测自 ComfyUI：${item.path}（${a.nodeCount} 个节点）`,
+          defaultSteps: a.defaultSteps || 20,
+          promptGraph: res.promptGraph,
+          nodes: a.nodes,
+          mappings: a.mappings,
+        });
+        setDetectOpen(false);
+        setShowAdvancedMap(true);
+        pushToast(`已读取「${item.name}」，确认端口映射后点保存即可`, 'success');
+      } else {
+        await refreshCustomWorkflows();
+        await handleScanComfyWorkflows(false);
+        pushToast(`已一键导入「${res.workflow?.label || item.name}」！`, 'success');
+      }
+    } catch (err) {
+      pushToast(`导入失败: ${(err as Error).message}`, 'error');
+    } finally {
+      setImportingRemotePath(null);
+    }
+  };
+
   const handleApiJsonFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const f = e.target.files?.[0];
     if (!f) return;
     try {
-      const text = await f.text();
+      const text = /[.]png$/i.test(f.name)?await pngGraph(f):await f.text();
       const parsed = JSON.parse(text);
       // If user accidentally picked a share pack here, import it seamlessly!
       if (parsed?.format === 'qiyu-studio-workflow-pack' && Array.isArray(parsed.workflows)) {
@@ -174,7 +268,7 @@ export const CustomWorkflowsDrawer: React.FC = () => {
         await analyzeAndOpenDraft(parsed, f.name);
       }
     } catch (err) {
-      pushToast(`读取 JSON 失败: ${(err as Error).message}`, 'error');
+      pushToast(`读取工作流失败: ${(err as Error).message}`, 'error');
     }
     e.target.value = '';
   };
@@ -395,7 +489,7 @@ export const CustomWorkflowsDrawer: React.FC = () => {
       <input
         ref={apiFileRef}
         type="file"
-        accept=".json,application/json"
+        accept=".json,.png,image/png,application/json"
         className="hidden"
         onChange={handleApiJsonFile}
       />
@@ -418,7 +512,7 @@ export const CustomWorkflowsDrawer: React.FC = () => {
       <div className="flex items-center justify-between border-b border-white/[0.06] px-4 py-3">
         <div className="flex items-center gap-2">
           <span className="text-[13.5px] font-medium text-white">自定义工作流</span>
-          <span className="rounded-full bg-sky-500/18 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
+          <span className="rounded-full bg-sky-500/[0.18] px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
             {customWorkflows.length}
           </span>
         </div>
@@ -443,6 +537,7 @@ export const CustomWorkflowsDrawer: React.FC = () => {
         </div>
       </div>
 
+      <ModelIndex/>
       {/* Collapsible Fan Export Guide */}
       {showGuide && (
         <div className="mx-3 mt-2.5 rounded-xl border border-sky-400/25 bg-sky-500/10 p-2.5 text-[11px] leading-relaxed text-sky-100/90">
@@ -460,10 +555,10 @@ export const CustomWorkflowsDrawer: React.FC = () => {
             <button
               type="button"
               onClick={() => apiFileRef.current?.click()}
-              className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-sky-500/22 border border-sky-400/35 px-2.5 py-2 text-[12px] font-medium text-sky-100 hover:bg-sky-500/32 transition-colors"
+              className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-sky-500/[0.22] border border-sky-400/35 px-2.5 py-2 text-[12px] font-medium text-sky-100 hover:bg-sky-500/[0.32] transition-colors"
             >
               <Upload className="h-3.5 w-3.5" />
-              <span>导入工作流 JSON</span>
+              <span>手动导入 JSON</span>
             </button>
             <button
               type="button"
@@ -471,7 +566,7 @@ export const CustomWorkflowsDrawer: React.FC = () => {
               title="直接粘贴 ComfyUI API JSON 文本"
               className={`flex items-center justify-center gap-1 rounded-xl border px-2.5 py-2 text-[11.5px] transition-colors ${
                 pasteMode
-                  ? 'border-sky-400/50 bg-sky-500/18 text-sky-200'
+                  ? 'border-sky-400/50 bg-sky-500/[0.18] text-sky-200'
                   : 'border-white/[0.09] bg-white/[0.04] text-zinc-300 hover:bg-white/[0.08]'
               }`}
             >
@@ -479,6 +574,90 @@ export const CustomWorkflowsDrawer: React.FC = () => {
               <span>粘贴</span>
             </button>
           </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              if (detectOpen) {
+                setDetectOpen(false);
+              } else {
+                handleScanComfyWorkflows(true);
+              }
+            }}
+            className={`flex w-full items-center justify-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11.5px] font-medium transition-colors ${
+              detectOpen
+                ? 'border-violet-400/50 bg-violet-500/20 text-violet-100'
+                : 'border-violet-400/30 bg-violet-500/10 text-violet-200 hover:bg-violet-500/20'
+            }`}
+          >
+            {detectLoading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ScanSearch className="h-3.5 w-3.5" />}
+            <span>自动检测当前 ComfyUI 工作流（本地 / 云端）</span>
+          </button>
+
+          {detectOpen && (
+            <div className="rounded-xl border border-violet-400/25 bg-black/40 p-2 space-y-1.5">
+              <div className="flex items-center justify-between gap-1 text-[10px] text-zinc-400">
+                <span className="truncate">{detectSourceLabel || '扫描 ComfyUI workflows 目录'}</span>
+                <button
+                  type="button"
+                  disabled={detectLoading}
+                  onClick={() => handleScanComfyWorkflows(true)}
+                  className="flex shrink-0 items-center gap-0.5 text-sky-300 hover:text-sky-200 disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-2.5 w-2.5 ${detectLoading ? 'animate-spin' : ''}`} />
+                  <span>刷新</span>
+                </button>
+              </div>
+              {detectLoading ? (
+                <div className="py-2 text-center text-[10.5px] text-zinc-400">正在探测工作流…</div>
+              ) : detectedWorkflows.length === 0 ? (
+                <div className="py-1.5 text-[10.5px] text-zinc-400">
+                  暂未检测到已保存的 `.json` 工作流，可点上方「手动导入 JSON」或先在 ComfyUI 中保存工作流。
+                </div>
+              ) : (
+                <div className="max-h-[164px] space-y-1 overflow-y-auto pr-0.5">
+                  {detectedWorkflows.map((item) => {
+                    const busy = importingRemotePath === item.path;
+                    return (
+                      <div
+                        key={item.path}
+                        className="flex items-center justify-between gap-1.5 rounded-lg border border-white/[0.06] bg-white/[0.03] px-2 py-1.5"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate text-[11px] text-zinc-100" title={item.path}>
+                            {item.name}
+                          </div>
+                          <div className="text-[9.5px] text-zinc-500">
+                            {item.folder ? `${item.folder} · ` : ''}
+                            {item.size > 0 ? `${(item.size / 1024).toFixed(1)} KB` : 'ComfyUI 工作流'}
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handleImportDetectedWorkflow(item, 'analyze')}
+                            title="读取后先手动微调输入映射再保存"
+                            className="rounded-md border border-white/10 bg-white/[0.05] px-1.5 py-0.5 text-[10px] text-zinc-300 hover:bg-white/10 hover:text-white disabled:opacity-50"
+                          >
+                            配映射
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handleImportDetectedWorkflow(item, 'save')}
+                            className="rounded-md border border-sky-400/35 bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-medium text-sky-100 hover:bg-sky-500/30 disabled:opacity-50"
+                          >
+                            {busy ? '导入中…' : item.importedWorkflowId ? '重导' : '一键导入'}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
 
           <div className="flex items-center gap-1.5">
             <button
@@ -733,7 +912,7 @@ export const CustomWorkflowsDrawer: React.FC = () => {
             <button
               type="button"
               onClick={() => apiFileRef.current?.click()}
-              className="mt-4 flex items-center gap-1.5 rounded-xl border border-sky-400/40 bg-sky-500/18 px-3.5 py-2 text-[11.5px] font-medium text-sky-200 hover:bg-sky-500/28"
+              className="mt-4 flex items-center gap-1.5 rounded-xl border border-sky-400/40 bg-sky-500/[0.18] px-3.5 py-2 text-[11.5px] font-medium text-sky-200 hover:bg-sky-500/[0.28]"
             >
               <Plus className="h-3.5 w-3.5" /> 导入第一个 ComfyUI 工作流
             </button>
@@ -754,9 +933,10 @@ export const CustomWorkflowsDrawer: React.FC = () => {
 
               return (
                 <div
-                  key={wf.id}
+                  key={wf.id+wf.updatedAt}
                   className="group rounded-xl border border-white/[0.08] bg-white/[0.03] p-2.5 transition-colors hover:border-sky-400/35 hover:bg-white/[0.05]"
                 >
+                  <Health id={wf.id}/>
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5">
@@ -787,7 +967,7 @@ export const CustomWorkflowsDrawer: React.FC = () => {
                     {mappedChips.map((chip) => (
                       <span
                         key={chip}
-                        className="rounded bg-sky-500/12 px-1.5 py-0.5 text-[9.5px] text-sky-300/90"
+                        className="rounded bg-sky-500/[0.12] px-1.5 py-0.5 text-[9.5px] text-sky-300/90"
                       >
                         {chip}
                       </span>
@@ -799,7 +979,7 @@ export const CustomWorkflowsDrawer: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => handleApplyOrSpawn(wf)}
-                      className="flex flex-1 items-center justify-center gap-1 rounded-lg bg-sky-500/18 px-2 py-1 text-[11px] font-medium text-sky-200 hover:bg-sky-500/30"
+                      className="flex flex-1 items-center justify-center gap-1 rounded-lg bg-sky-500/[0.18] px-2 py-1 text-[11px] font-medium text-sky-200 hover:bg-sky-500/30"
                     >
                       <Plus className="h-3 w-3" />
                       <span>{canApplyToSelected ? '应用到节点' : '新建节点'}</span>
@@ -941,20 +1121,75 @@ export const CustomWorkflowsDrawer: React.FC = () => {
                             {/* Missing Models */}
                             {rep.missingModels.length > 0 && (
                               <div className="space-y-1">
-                                <div className="font-medium text-sky-200">
-                                  缺少 {rep.missingModels.length} 个模型权重：
+                                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                  <span className="font-medium text-sky-200">
+                                    缺少 {rep.missingModels.length} 个模型权重
+                                  </span>
+                                  {rep.totalMissingModelSizeLabel && (
+                                    <span
+                                      className="rounded-full border border-sky-400/25 bg-sky-500/10 px-2 py-0.5 text-[9.5px] font-medium text-sky-200"
+                                      title="下载前请确认对应磁盘分区剩余空间充足"
+                                    >
+                                      {rep.hasEstimatedModelSizes ? '预计共需约 ' : '共需 '}
+                                      {rep.totalMissingModelSizeLabel}
+                                      {(rep.unknownModelSizeCount || 0) > 0
+                                        ? ` (+${rep.unknownModelSizeCount}项未知)`
+                                        : ''}
+                                    </span>
+                                  )}
                                 </div>
                                 {rep.missingModels.map((m) => {
                                   const dlKey = `${wf.id}:${m.filename}`;
                                   const isBusy = downloadingModelKey === dlKey || uploadingModelKey === dlKey;
                                   const isUrlOpen = urlInputKey === dlKey;
+                                  const sizeBadgeCls =
+                                    m.sizeSource === 'exact'
+                                      ? 'border-emerald-400/35 bg-emerald-500/15 text-emerald-200'
+                                      : m.sizeSource === 'catalog'
+                                        ? 'border-sky-400/35 bg-sky-500/15 text-sky-200'
+                                        : m.sizeSource === 'estimated'
+                                          ? 'border-amber-400/30 bg-amber-500/[0.12] text-amber-200'
+                                          : 'border-white/10 bg-white/[0.04] text-zinc-500';
+                                  const sizeTooltip =
+                                    m.sizeSource === 'exact'
+                                      ? '已通过远程直链实测真实文件体积'
+                                      : m.sizeSource === 'catalog'
+                                        ? '来自 ComfyUI 官方模型目录标注体积'
+                                        : m.sizeSource === 'estimated'
+                                          ? '按文件名参数量与精度估算，实际以源站为准'
+                                          : '未附带直链且无法从文件名推断，粘贴下载直链后可自动探测';
                                   return (
                                     <div
                                       key={m.filename}
                                       className="rounded-lg bg-white/[0.04] px-2 py-1.5 space-y-1.5"
                                     >
-                                      <div className="truncate font-mono text-[10px] text-zinc-200" title={m.filename}>
-                                        {m.filename}
+                                      <div className="flex gap-3 text-[11px] text-sky-300">
+                                        <button onClick={()=>window.dispatchEvent(new Event('studio-api-settings'))}>连接大模型 API</button>
+                                        <button disabled={isBusy} onClick={async()=>{
+                                          setDownloadingModelKey(dlKey);
+                                          try {
+                                            const r=await fetch('/api/custom-workflows/ai-model',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({filename:m.filename})});
+                                            const data=await r.json();
+                                            if(!r.ok)throw Error(data.error);
+                                            if(confirm('下载以下模型到 models/'+m.targetDir+'？\n'+data.url))await handleDownloadModel(wf,m,data.url);
+                                          }catch(e){pushToast((e as Error).message,'error')}
+                                          finally{setDownloadingModelKey(null)}
+                                        }}>AI 查找并下载</button>
+                                      </div>
+                                      <div className="flex items-center justify-between gap-1.5">
+                                        <div className="min-w-0 flex-1 truncate font-mono text-[10px] text-zinc-200" title={m.filename}>
+                                          {m.filename}
+                                        </div>
+                                        <span
+                                          title={sizeTooltip}
+                                          className={`shrink-0 rounded border px-1.5 py-0.2 text-[9px] font-medium ${sizeBadgeCls}`}
+                                        >
+                                          {m.sizeLabel
+                                            ? m.sizeSource === 'estimated'
+                                              ? `${m.sizeLabel} · 估算`
+                                              : m.sizeLabel
+                                            : '大小未知'}
+                                        </span>
                                       </div>
                                       <div className="flex flex-wrap items-center justify-between gap-1 text-[9.5px]">
                                         <span className="text-zinc-500">放入 models/{m.targetDir}/</span>
@@ -1032,21 +1267,39 @@ export const CustomWorkflowsDrawer: React.FC = () => {
                                       )}
 
                                       {isUrlOpen && (
-                                        <div className="flex items-center gap-1 pt-0.5">
-                                          <input
-                                            value={urlDraft}
-                                            onChange={(e) => setUrlDraft(e.target.value)}
-                                            placeholder="粘贴 https://... 模型直链"
-                                            className="min-w-0 flex-1 rounded-md border border-white/12 bg-black/50 px-2 py-1 font-mono text-[10px] text-white placeholder-zinc-500 outline-none select-text focus:border-sky-400/60"
-                                          />
-                                          <button
-                                            type="button"
-                                            disabled={!urlDraft.trim() || isBusy}
-                                            onClick={() => handleDownloadModel(wf, m, urlDraft)}
-                                            className="shrink-0 rounded-md bg-sky-500 px-2 py-1 text-[10px] font-semibold text-zinc-950 hover:bg-sky-400 disabled:opacity-40"
-                                          >
-                                            {downloadingModelKey === dlKey ? '下载中' : '下载'}
-                                          </button>
+                                        <div className="space-y-1 pt-0.5">
+                                          <div className="flex items-center gap-1">
+                                            <input
+                                              value={urlDraft}
+                                              onChange={(e) => setUrlDraft(e.target.value)}
+                                              placeholder="粘贴 https://... 模型直链"
+                                              className="min-w-0 flex-1 rounded-md border border-white/[0.12] bg-black/50 px-2 py-1 font-mono text-[10px] text-white placeholder-zinc-500 outline-none select-text focus:border-sky-400/60"
+                                            />
+                                            <button
+                                              type="button"
+                                              disabled={!urlDraft.trim() || isBusy}
+                                              onClick={() => handleDownloadModel(wf, m, urlDraft)}
+                                              className="shrink-0 rounded-md bg-sky-500 px-2 py-1 text-[10px] font-semibold text-zinc-950 hover:bg-sky-400 disabled:opacity-40"
+                                            >
+                                              {downloadingModelKey === dlKey ? '下载中' : '下载'}
+                                            </button>
+                                          </div>
+                                          {probedUrlSize && probedUrlSize.url === urlDraft.trim() && (
+                                            <div className="text-[9.5px] text-zinc-400">
+                                              {probedUrlSize.loading ? (
+                                                <span className="inline-flex items-center gap-1">
+                                                  <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                                                  正在读取远程文件体积…
+                                                </span>
+                                              ) : probedUrlSize.sizeLabel ? (
+                                                <span className="text-emerald-300">
+                                                  直链实测大小：{probedUrlSize.sizeLabel}
+                                                </span>
+                                              ) : (
+                                                <span>未能提前读取大小（目标服务器未返回文件长度）</span>
+                                              )}
+                                            </div>
+                                          )}
                                         </div>
                                       )}
                                     </div>
@@ -1068,3 +1321,34 @@ export const CustomWorkflowsDrawer: React.FC = () => {
     </>
   );
 };
+
+async function pngGraph(file:File){
+ const bytes=new Uint8Array(await file.slice(0,32*1024*1024).arrayBuffer());
+ const view=new DataView(bytes.buffer),decode=new TextDecoder();
+ if(bytes.length<8||view.getUint32(0)!==0x89504e47||view.getUint32(4)!==0x0d0a1a0a)throw Error('PNG 格式错误');
+ let fallback='';
+ for(let pos=8;pos+12<=bytes.length;){
+   const length=view.getUint32(pos),end=pos+8+length;
+   if(end+4>bytes.length)break;
+   const tag=decode.decode(bytes.subarray(pos+4,pos+8));
+   const chunk=bytes.subarray(pos+8,end);
+   pos=end+4;
+   if(tag!=='tEXt'&&tag!=='iTXt')continue;
+   let start=chunk.indexOf(0)+1;
+   if(!start)continue;
+   const key=decode.decode(chunk.subarray(0,start-1));
+   if(key!=='workflow'&&key!=='prompt')continue;
+   if(tag==='iTXt'){
+     if(chunk[start]!==0)continue;
+     start=chunk.indexOf(0,start+2)+1;
+     if(!start)continue;
+     start=chunk.indexOf(0,start)+1;
+     if(!start)continue;
+   }
+   const text=decode.decode(chunk.subarray(start));
+   if(key==='prompt')return text;
+   fallback=text;
+ }
+ if(!fallback)throw Error('PNG 前 32 MB 未找到未压缩的 ComfyUI 工作流');
+ return fallback;
+}

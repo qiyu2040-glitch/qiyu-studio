@@ -5,7 +5,14 @@ import path from 'node:path';
 import { v4 as uuidv4 } from 'uuid';
 import { STUDIO_CONFIG } from './config.js';
 
-const execFileAsync = promisify(execFile);
+const execute = promisify(execFile);
+async function execFileAsync(exe,args,options) {
+  try { return await execute(exe,args,{windowsHide:true,...options}); }
+  catch (e) {
+    if (e.code === 'ENOENT') throw Error('找不到 ' + path.basename(exe) + '，请将 ffmpeg.exe 和 ffprobe.exe 放入工作台的 ffmpeg/bin 目录并重启。');
+    throw e;
+  }
+}
 
 const FFMPEG = STUDIO_CONFIG.ffmpegPath;
 const FFPROBE = STUDIO_CONFIG.ffprobePath;
@@ -23,6 +30,7 @@ export async function probeMedia(filePath) {
   const aStream = info.streams?.find((s) => s.codec_type === 'audio');
   return {
     duration: Number(info.format?.duration || 0),
+    videoDuration: Number(vStream?.duration) || Number(info.format?.duration) || 0,
     sizeBytes: Number(info.format?.size || 0),
     width: vStream?.width || 0,
     height: vStream?.height || 0,
@@ -35,20 +43,25 @@ export async function probeMedia(filePath) {
   };
 }
 
+// Keep the last decoded frame even when timestamps are sparse or the audio runs longer.
+async function writeFrame(file,out,time,last=false){
+  for(const seek of [...new Set(last?[Math.max(0,time-.25),Math.max(0,time-3),0]:[time])]){
+    await execFileAsync(FFMPEG,[
+      '-v','error','-nostdin','-y','-ss',String(seek),'-i',file,'-map','0:v:0','-an',
+      ...(last?['-fps_mode','passthrough','-update','1','-compression_level','1']:['-frames:v','1']),out,
+    ],{timeout:60000,windowsHide:true});
+    if(fs.existsSync(out)&&fs.statSync(out).size)return;
+  }
+  if(!last)return writeFrame(file,out,time,true);
+  throw Error('视频没有可读取的画面');
+}
+
 export async function extractLastFrame(videoPath, outDir) {
   fs.mkdirSync(outDir, { recursive: true });
   const outName = `lastframe_${uuidv4().slice(0, 8)}.png`;
   const outPath = path.join(outDir, outName);
   const meta = await probeMedia(videoPath);
-  const seekSec = Math.max(0, (meta.duration || 1) - 0.08);
-  await execFileAsync(FFMPEG, [
-    '-y',
-    '-ss', String(seekSec.toFixed(3)),
-    '-i', videoPath,
-    '-frames:v', '1',
-    '-q:v', '2',
-    outPath,
-  ], { timeout: 20000 });
+  await writeFrame(videoPath,outPath,meta.videoDuration,true);
   return { filename: outName, fullPath: outPath };
 }
 
@@ -119,22 +132,15 @@ export async function cropVideoAspect(videoPath, outDir, aspect = '9:16', positi
 export async function extractKeyframesStrip(videoPath, outDir, count = 8) {
   fs.mkdirSync(outDir, { recursive: true });
   const meta = await probeMedia(videoPath);
-  const duration = Math.max(0.5, meta.duration || 2.0);
-  const n = Math.max(2, Math.min(16, Number(count) || 8));
+  const duration = meta.videoDuration || meta.duration || 0;
+  const n = Math.max(2, Math.min(16, Math.round(Number(count)) || 8));
   const frames = [];
   for (let i = 0; i < n; i++) {
     const ts = n === 1 ? 0 : (duration * i) / (n - 1);
-    const seek = Math.max(0, Math.min(duration - 0.05, ts));
+    const seek = ts;
     const fname = `kf_${uuidv4().slice(0, 8)}.png`;
     const fpath = path.join(outDir, fname);
-    await execFileAsync(FFMPEG, [
-      '-y',
-      '-ss', seek.toFixed(3),
-      '-i', videoPath,
-      '-frames:v', '1',
-      '-q:v', '2',
-      fpath,
-    ], { timeout: 20000 });
+    await writeFrame(videoPath,fpath,seek,i===n-1);
     frames.push({
       index: i + 1,
       timeSec: Number(seek.toFixed(2)),
@@ -246,6 +252,11 @@ export async function exportTimelineVideo({
   let totalDuration = 0;
 
   try {
+    const validExtraAudio = audioTracks.filter(t=>!t.muted).map((t,i)=>{
+      const absPath=resolvePath(t.url||t.path);
+      if(!absPath||!fs.existsSync(absPath))throw Error('找不到音轨 '+(t.title||t.url||i+1)+'，请重新关联或静音后导出');
+      return {...t,absPath};
+    });
     // 1. Normalize each clip (trim, scale+pad to uniform canvas, 24fps, fade-in/out, ensure stereo 32kHz audio)
     for (let i = 0; i < clips.length; i++) {
       const clip = clips[i];
@@ -255,7 +266,10 @@ export async function exportTimelineVideo({
       }
       const meta = await probeMedia(srcPath);
       const trimStart = Math.max(0, Number(clip.trimStart || 0));
-      const clipDur = Math.max(0.4, (Number(clip.trimEnd) > trimStart ? Number(clip.trimEnd) : meta.duration || 2.33) - trimStart);
+      const sourceEnd = meta.videoDuration || meta.duration;
+      const trimEnd = Number(clip.trimEnd)>0 ? Math.min(sourceEnd,Number(clip.trimEnd)) : sourceEnd;
+      const clipDur=trimEnd-trimStart;
+      if(!Number.isFinite(clipDur)||clipDur<=0)throw Error('第 '+(i+1)+' 个镜头的裁剪范围超出视频时长');
       const speed = Math.max(0.5, Math.min(2.0, Number(clip.speed || 1.0)));
       const effectiveDur = clipDur / speed;
       const fadeIn = Math.min(Number(clip.fadeIn || 0), effectiveDur * 0.4);
@@ -266,20 +280,20 @@ export async function exportTimelineVideo({
       const vfParts = [
         `scale=${width}:${height}:force_original_aspect_ratio=decrease`,
         `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black`,
-        `fps=${fps}`,
         `format=yuv420p`,
       ];
       if (speed !== 1.0) vfParts.push(`setpts=${(1 / speed).toFixed(4)}*PTS`);
+      vfParts.push(`fps=${fps}`);
       if (fadeIn > 0.01) vfParts.push(`fade=t=in:st=0:d=${fadeIn.toFixed(2)}`);
       if (fadeOut > 0.01) vfParts.push(`fade=t=out:st=${Math.max(0, effectiveDur - fadeOut).toFixed(2)}:d=${fadeOut.toFixed(2)}`);
 
       const args = ['-y'];
       if (trimStart > 0) args.push('-ss', trimStart.toFixed(3));
-      args.push('-i', srcPath);
+      args.push('-t', clipDur.toFixed(3), '-i', srcPath);
       if (!meta.hasAudio) {
         args.push('-f', 'lavfi', '-i', `anullsrc=channel_layout=stereo:sample_rate=32000`);
       }
-      args.push('-t', clipDur.toFixed(3));
+      args.push('-t', effectiveDur.toFixed(3));
       args.push('-vf', vfParts.join(','));
 
       if (meta.hasAudio) {
@@ -287,6 +301,7 @@ export async function exportTimelineVideo({
         if (speed !== 1.0) afParts.push(`atempo=${speed.toFixed(2)}`);
         if (fadeIn > 0.01) afParts.push(`afade=t=in:st=0:d=${fadeIn.toFixed(2)}`);
         if (fadeOut > 0.01) afParts.push(`afade=t=out:st=${Math.max(0, effectiveDur - fadeOut).toFixed(2)}:d=${fadeOut.toFixed(2)}`);
+        afParts.push('apad');
         args.push('-af', afParts.join(','));
         args.push('-map', '0:v:0', '-map', '0:a:0');
       } else {
@@ -329,10 +344,6 @@ export async function exportTimelineVideo({
     const finalPath = path.join(outDir, outFilename);
 
     // 3. Optional extra audio tracks (voiceover / SFX / BGM) mixed on top of native stereo soundtrack
-    const validExtraAudio = audioTracks
-      .map((t) => ({ ...t, absPath: resolvePath(t.url || t.path) }))
-      .filter((t) => t.absPath && fs.existsSync(t.absPath) && !t.muted);
-
     if (validExtraAudio.length === 0) {
       fs.copyFileSync(concatPath, finalPath);
     } else {

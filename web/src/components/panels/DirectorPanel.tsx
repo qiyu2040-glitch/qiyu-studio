@@ -22,8 +22,11 @@ import {
   Trash2,
   Bone,
   Crosshair,
+  ImagePlus,
+  Diamond,
+  Film,
 } from 'lucide-react';
-import type { BoneRotationMap, CanvasNode, DirectorActor, DirectorState } from '../../types/canvas';
+import type { BoneRotationMap, CanvasNode, DirectorActor, DirectorKeyframe, DirectorState } from '../../types/canvas';
 import { useStudioStore } from '../../store/studioStore';
 import { api } from '../../services/api';
 import { NewBadge } from '../NewBadge';
@@ -214,6 +217,136 @@ const LIGHT_LABELS: Record<DirectorState['lightingPreset'], string> = {
 const DEG = Math.PI / 180;
 const RAD = 180 / Math.PI;
 
+function lerpNum(a: number, b: number, t: number): number {
+  return a + (b - a) * t;
+}
+
+function lerpAngleDeg(a: number, b: number, t: number): number {
+  const delta = ((b - a + 540) % 360) - 180;
+  return a + delta * t;
+}
+
+function cloneActors(actors: DirectorActor[]): DirectorActor[] {
+  return actors.map((a) => ({
+    ...a,
+    boneRotations: a.boneRotations
+      ? Object.fromEntries(
+          Object.entries(a.boneRotations).map(([k, v]) => [k, [v[0], v[1], v[2]] as [number, number, number]])
+        )
+      : {},
+  }));
+}
+
+interface InterpolatedFrame {
+  cameraAzimuth: number;
+  cameraElevation: number;
+  cameraDistance: number;
+  targetX: number;
+  targetY: number;
+  targetZ: number;
+  fov: number;
+  actors: DirectorActor[];
+}
+
+function interpolateDirectorAtTime(
+  keyframes: DirectorKeyframe[],
+  timeSec: number,
+  fallback: DirectorState
+): InterpolatedFrame {
+  if (!keyframes || keyframes.length === 0) {
+    return {
+      cameraAzimuth: fallback.cameraAzimuth,
+      cameraElevation: fallback.cameraElevation,
+      cameraDistance: fallback.cameraDistance,
+      targetX: fallback.targetX ?? 0,
+      targetY: fallback.targetY ?? 1.05,
+      targetZ: fallback.targetZ ?? 0,
+      fov: fallback.fov,
+      actors: cloneActors(fallback.actors),
+    };
+  }
+  const sorted = [...keyframes].sort((a, b) => a.timeSec - b.timeSec);
+  if (timeSec <= sorted[0].timeSec || sorted.length === 1) {
+    const k = sorted[0];
+    return {
+      cameraAzimuth: k.cameraAzimuth,
+      cameraElevation: k.cameraElevation,
+      cameraDistance: k.cameraDistance,
+      targetX: k.targetX,
+      targetY: k.targetY,
+      targetZ: k.targetZ,
+      fov: k.fov,
+      actors: cloneActors(k.actors),
+    };
+  }
+  const last = sorted[sorted.length - 1];
+  if (timeSec >= last.timeSec) {
+    return {
+      cameraAzimuth: last.cameraAzimuth,
+      cameraElevation: last.cameraElevation,
+      cameraDistance: last.cameraDistance,
+      targetX: last.targetX,
+      targetY: last.targetY,
+      targetZ: last.targetZ,
+      fov: last.fov,
+      actors: cloneActors(last.actors),
+    };
+  }
+
+  let kA = sorted[0];
+  let kB = sorted[1];
+  for (let i = 0; i < sorted.length - 1; i++) {
+    if (timeSec >= sorted[i].timeSec && timeSec <= sorted[i + 1].timeSec) {
+      kA = sorted[i];
+      kB = sorted[i + 1];
+      break;
+    }
+  }
+  const span = Math.max(0.001, kB.timeSec - kA.timeSec);
+  const rawU = Math.max(0, Math.min(1, (timeSec - kA.timeSec) / span));
+  // Smooth cosine ease-in-out interpolation for natural cinema motion
+  const u = 0.5 - 0.5 * Math.cos(Math.PI * rawU);
+
+  const actorMapB = new Map(kB.actors.map((a) => [a.id, a]));
+  const actors: DirectorActor[] = kA.actors.map((a) => {
+    const b = actorMapB.get(a.id);
+    if (!b) return cloneActors([a])[0];
+    const boneRotations: BoneRotationMap = {};
+    for (const def of BONE_DEFS) {
+      const rA = a.boneRotations?.[def.id] || [0, 0, 0];
+      const rB = b.boneRotations?.[def.id] || [0, 0, 0];
+      if (rA[0] || rA[1] || rA[2] || rB[0] || rB[1] || rB[2]) {
+        boneRotations[def.id] = [
+          Number(lerpNum(rA[0], rB[0], u).toFixed(1)),
+          Number(lerpNum(rA[1], rB[1], u).toFixed(1)),
+          Number(lerpNum(rA[2], rB[2], u).toFixed(1)),
+        ];
+      }
+    }
+    return {
+      ...a,
+      x: Number(lerpNum(a.x, b.x, u).toFixed(3)),
+      y: Number(lerpNum(a.y || 0, b.y || 0, u).toFixed(3)),
+      z: Number(lerpNum(a.z, b.z, u).toFixed(3)),
+      rotationY: Number(lerpAngleDeg(a.rotationY, b.rotationY, u).toFixed(1)),
+      scale: Number(lerpNum(a.scale, b.scale, u).toFixed(3)),
+      boneRotations,
+      posePreset: u < 0.01 ? a.posePreset : u > 0.99 ? b.posePreset : 'custom',
+    };
+  });
+
+  return {
+    cameraAzimuth: Number(lerpAngleDeg(kA.cameraAzimuth, kB.cameraAzimuth, u).toFixed(2)),
+    cameraElevation: Number(lerpNum(kA.cameraElevation, kB.cameraElevation, u).toFixed(2)),
+    cameraDistance: Number(lerpNum(kA.cameraDistance, kB.cameraDistance, u).toFixed(2)),
+    targetX: Number(lerpNum(kA.targetX, kB.targetX, u).toFixed(3)),
+    targetY: Number(lerpNum(kA.targetY, kB.targetY, u).toFixed(3)),
+    targetZ: Number(lerpNum(kA.targetZ, kB.targetZ, u).toFixed(3)),
+    fov: Number(lerpNum(kA.fov, kB.fov, u).toFixed(1)),
+    actors,
+  };
+}
+
 function createOctaBoneMesh(tip: [number, number, number], mat: THREE.Material): THREE.Mesh {
   const vec = new THREE.Vector3(...tip);
   const len = Math.max(0.05, vec.length());
@@ -241,6 +374,8 @@ export const DirectorPanel: React.FC<Props> = ({ node, onClose }) => {
   const nodes = useStudioStore((s) => s.nodes);
   const addNode = useStudioStore((s) => s.addNode);
   const addEdge = useStudioStore((s) => s.addEdge);
+  const selectNodes = useStudioStore((s) => s.selectNodes);
+  const refreshAssets = useStudioStore((s) => s.refreshAssets);
   const pushToast = useStudioStore((s) => s.pushToast);
 
   const initial: DirectorState = useMemo(
@@ -297,9 +432,11 @@ export const DirectorPanel: React.FC<Props> = ({ node, onClose }) => {
   const [viewPreset, setViewPreset] = useState<ViewPreset>('perspective');
   const [quadMenu, setQuadMenu] = useState<null | { x: number; y: number }>(null);
   const [previewPlaying, setPreviewPlaying] = useState(false);
+  const [playheadSec, setPlayheadSec] = useState<number>(0);
   const [exporting, setExporting] = useState(false);
   const [undoStack, setUndoStack] = useState<DirectorActor[][]>([]);
   const [redoStack, setRedoStack] = useState<DirectorActor[][]>([]);
+  const [, setHudTick] = useState(0);
 
   const mountRef = useRef<HTMLDivElement>(null);
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
@@ -318,6 +455,10 @@ export const DirectorPanel: React.FC<Props> = ({ node, onClose }) => {
     Map<string, { root: THREE.Group; bones: Map<string, THREE.Group>; joints: Map<string, THREE.Mesh> }>
   >(new Map());
   const pickablesRef = useRef<THREE.Object3D[]>([]);
+  const gizmoDraggingRef = useRef<boolean>(false);
+  const navDraggingRef = useRef<boolean>(false);
+  const playheadRef = useRef<number>(playheadSec);
+  const lastHudSyncRef = useRef<number>(0);
 
   const stateRef = useRef<DirectorState>(state);
   const selectedActorRef = useRef<string>(selectedActorId);
@@ -325,18 +466,44 @@ export const DirectorPanel: React.FC<Props> = ({ node, onClose }) => {
   const gizmoModeRef = useRef<GizmoMode>(gizmoMode);
   const playingRef = useRef<boolean>(previewPlaying);
 
-  stateRef.current = state;
+  if (!gizmoDraggingRef.current && !navDraggingRef.current) {
+    stateRef.current = state;
+  }
   selectedActorRef.current = selectedActorId;
   selectedBoneRef.current = selectedBoneId;
   gizmoModeRef.current = gizmoMode;
   playingRef.current = previewPlaying;
+  playheadRef.current = playheadSec;
+
+  const timelineDuration = Math.max(2, Math.min(15, state.timelineDurationSec || 5));
+  const sortedKeyframes = useMemo(
+    () => [...(state.keyframes || [])].sort((a, b) => a.timeSec - b.timeSec),
+    [state.keyframes]
+  );
+
+  const applyActorsInPlace = useCallback((actors: DirectorActor[]) => {
+    for (const actor of actors) {
+      const rig = rigMapsRef.current.get(actor.id);
+      if (!rig) continue;
+      rig.root.position.set(actor.x, actor.y || 0, actor.z);
+      rig.root.rotation.y = actor.rotationY * DEG;
+      rig.root.scale.setScalar(actor.scale);
+      for (const def of BONE_DEFS) {
+        const bg = rig.bones.get(def.id);
+        if (!bg) continue;
+        const rot = actor.boneRotations?.[def.id] || [0, 0, 0];
+        bg.rotation.set(rot[0] * DEG, rot[1] * DEG, rot[2] * DEG);
+      }
+    }
+  }, []);
 
   const commit = useCallback(
     (next: DirectorState, pushUndo = false) => {
       if (pushUndo) {
-        setUndoStack((u) => [...u.slice(-24), JSON.parse(JSON.stringify(stateRef.current.actors))]);
+        setUndoStack((u) => [...u.slice(-24), cloneActors(stateRef.current.actors)]);
         setRedoStack([]);
       }
+      stateRef.current = next;
       setState(next);
       updateNode(node.id, { directorData: next });
     },
@@ -435,6 +602,31 @@ export const DirectorPanel: React.FC<Props> = ({ node, onClose }) => {
         applyViewPreset('top');
       } else if (k === 'p') {
         applyViewPreset('perspective');
+      } else if (k === 'k') {
+        e.preventDefault();
+        // Shortcut K: add/update keyframe at current playhead
+        const cur = stateRef.current;
+        const t = Number(playheadRef.current.toFixed(1));
+        const kf: DirectorKeyframe = {
+          id: `kf-${Date.now().toString(36)}`,
+          timeSec: t,
+          label: `关键帧 ${t.toFixed(1)}s`,
+          cameraAzimuth: cur.cameraAzimuth,
+          cameraElevation: cur.cameraElevation,
+          cameraDistance: cur.cameraDistance,
+          targetX: cur.targetX ?? 0,
+          targetY: cur.targetY ?? 1.05,
+          targetZ: cur.targetZ ?? 0,
+          fov: cur.fov,
+          actors: cloneActors(cur.actors),
+        };
+        const existing = (cur.keyframes || []).filter((x) => Math.abs(x.timeSec - t) > 0.12);
+        const nextKfs = [...existing, kf].sort((a, b) => a.timeSec - b.timeSec);
+        commit({ ...cur, keyframes: nextKfs });
+        pushToast(`已记录 ${t.toFixed(1)}s 关键帧 (共 ${nextKfs.length} 个)`, 'success');
+      } else if (e.key === ' ') {
+        e.preventDefault();
+        setPreviewPlaying((v) => !v);
       } else if (e.key === 'F3') {
         e.preventDefault();
         const cur = stateRef.current;
@@ -443,7 +635,7 @@ export const DirectorPanel: React.FC<Props> = ({ node, onClose }) => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [applyViewPreset, commit, handleRedo, handleUndo, zoomExtentsSelected]);
+  }, [applyViewPreset, commit, handleRedo, handleUndo, pushToast, zoomExtentsSelected]);
 
   // Initialize Three.js Scene + 3ds Max TransformControls + Authentic Mouse Navigation
   useEffect(() => {
@@ -516,22 +708,29 @@ export const DirectorPanel: React.FC<Props> = ({ node, onClose }) => {
     scene.add(actorRootGroup);
     actorRootGroupRef.current = actorRootGroup;
 
-    // 3ds Max TransformControls Gizmo
+    // 3ds Max TransformControls Gizmo (smooth native 60fps dragging — ZERO mid-drag detach/rebuild!)
     const tCtrl = new TransformControls(camera, renderer.domElement);
-    tCtrl.setSize(0.78);
+    tCtrl.setSize(0.92);
     scene.add(tCtrl.getHelper());
     transformCtrlRef.current = tCtrl;
 
-    let gizmoDragging = false;
     tCtrl.addEventListener('dragging-changed', (ev) => {
-      gizmoDragging = Boolean(ev.value);
-      if (gizmoDragging) {
+      const dragging = Boolean(ev.value);
+      gizmoDraggingRef.current = dragging;
+      if (dragging) {
+        setPreviewPlaying(false);
         // Snapshot pose for Ctrl+Z Undo at start of gizmo drag
-        setUndoStack((u) => [...u.slice(-24), JSON.parse(JSON.stringify(stateRef.current.actors))]);
+        setUndoStack((u) => [...u.slice(-24), cloneActors(stateRef.current.actors)]);
         setRedoStack([]);
       } else {
-        // Persist latest state to Zustand node store on drag release
-        updateNode(node.id, { directorData: stateRef.current });
+        // Commit final smooth transform to React state & Zustand node store once drag finishes
+        const finalState = {
+          ...stateRef.current,
+          actors: cloneActors(stateRef.current.actors),
+        };
+        stateRef.current = finalState;
+        setState(finalState);
+        updateNode(node.id, { directorData: finalState });
       }
     });
 
@@ -543,46 +742,54 @@ export const DirectorPanel: React.FC<Props> = ({ node, onClose }) => {
       const mode = gizmoModeRef.current;
       if (!actorId) return;
 
-      setState((prev) => {
-        const nextActors = prev.actors.map((a) => {
-          if (a.id !== actorId) return a;
-          if (mode === 'translate') {
-            return {
-              ...a,
-              x: Number(obj.position.x.toFixed(2)),
-              y: Number(Math.max(0, obj.position.y).toFixed(2)),
-              z: Number(obj.position.z.toFixed(2)),
-            };
+      const prev = stateRef.current;
+      const nextActors = prev.actors.map((a) => {
+        if (a.id !== actorId) return a;
+        if (mode === 'translate') {
+          const ny = Math.max(0, obj.position.y);
+          if (obj.position.y < 0) obj.position.y = 0;
+          return {
+            ...a,
+            x: Number(obj.position.x.toFixed(3)),
+            y: Number(ny.toFixed(3)),
+            z: Number(obj.position.z.toFixed(3)),
+          };
+        }
+        if (mode === 'scale') {
+          const avg = (obj.scale.x + obj.scale.y + obj.scale.z) / 3;
+          const clamped = Number(Math.max(0.45, Math.min(2.2, avg)).toFixed(3));
+          obj.scale.setScalar(clamped);
+          return { ...a, scale: clamped };
+        }
+        if (mode === 'rotate') {
+          const rx = Number((obj.rotation.x * RAD).toFixed(1));
+          const ry = Number((obj.rotation.y * RAD).toFixed(1));
+          const rz = Number((obj.rotation.z * RAD).toFixed(1));
+          if (boneId === 'actor_root') {
+            return { ...a, rotationY: ry };
           }
-          if (mode === 'scale') {
-            const avg = (obj.scale.x + obj.scale.y + obj.scale.z) / 3;
-            const clamped = Number(Math.max(0.5, Math.min(2.0, avg)).toFixed(2));
-            obj.scale.setScalar(clamped);
-            return { ...a, scale: clamped };
-          }
-          if (mode === 'rotate') {
-            const rx = Math.round(obj.rotation.x * RAD);
-            const ry = Math.round(obj.rotation.y * RAD);
-            const rz = Math.round(obj.rotation.z * RAD);
-            if (boneId === 'actor_root') {
-              return { ...a, rotationY: ry };
-            }
-            return {
-              ...a,
-              boneRotations: {
-                ...(a.boneRotations || {}),
-                [boneId]: [rx, ry, rz] as [number, number, number],
-              },
-              posePreset: 'custom',
-            };
-          }
-          return a;
-        });
-        return { ...prev, actors: nextActors };
+          return {
+            ...a,
+            boneRotations: {
+              ...(a.boneRotations || {}),
+              [boneId]: [rx, ry, rz] as [number, number, number],
+            },
+            posePreset: 'custom',
+          };
+        }
+        return a;
       });
+      stateRef.current = { ...prev, actors: nextActors };
+
+      // Throttled HUD numeric readout refresh only (does NOT trigger 3D scene rebuild!)
+      const now = performance.now();
+      if (now - lastHudSyncRef.current > 50) {
+        lastHudSyncRef.current = now;
+        setHudTick((n) => (n + 1) % 100000);
+      }
     });
 
-    // Authentic 3ds Max Viewport Navigation + Raycast Bone Picking
+    // Smooth 60fps Viewport Navigation + Raycast Bone Picking (supports Right-Drag, Alt+Middle, AND Left-Drag on empty space!)
     const raycaster = new THREE.Raycaster();
     let navMode: null | 'orbit' | 'pan' = null;
     let downX = 0;
@@ -593,7 +800,7 @@ export const DirectorPanel: React.FC<Props> = ({ node, onClose }) => {
     let movedPx = 0;
 
     const onDown = (ev: MouseEvent) => {
-      if (gizmoDragging) return;
+      if (gizmoDraggingRef.current || tCtrl.axis !== null) return;
       downX = lastX = ev.clientX;
       downY = lastY = ev.clientY;
       downButton = ev.button;
@@ -601,14 +808,14 @@ export const DirectorPanel: React.FC<Props> = ({ node, onClose }) => {
 
       if (ev.button === 1) {
         ev.preventDefault();
-        // 3ds Max exact rule: Alt + Middle Drag = Orbit; Middle Drag = Pan!
         navMode = ev.altKey ? 'orbit' : 'pan';
+        navDraggingRef.current = true;
       } else if (ev.button === 2) {
         ev.preventDefault();
-        navMode = 'orbit'; // Right-drag orbits; stationary right-click opens 3ds Max Quad Menu!
+        navMode = 'orbit';
+        navDraggingRef.current = true;
       } else if (ev.button === 0) {
         setQuadMenu(null);
-        // Raycast pick individual bone / joint!
         const rect = renderer.domElement.getBoundingClientRect();
         const ndc = new THREE.Vector2(
           ((ev.clientX - rect.left) / rect.width) * 2 - 1,
@@ -621,40 +828,43 @@ export const DirectorPanel: React.FC<Props> = ({ node, onClose }) => {
           if (ud.actorId && ud.boneId) {
             setSelectedActorId(ud.actorId);
             setSelectedBoneId(ud.boneId);
-            if (gizmoModeRef.current === 'select') {
-              // Stay in select mode if user explicitly chose Q
-            }
           }
+        } else {
+          // Clicking empty background space allows effortless smooth left-drag orbit (or Shift+Left-Drag pan!)
+          navMode = ev.shiftKey ? 'pan' : 'orbit';
+          navDraggingRef.current = true;
         }
       }
     };
 
     const onMove = (ev: MouseEvent) => {
-      if (!navMode || gizmoDragging) return;
+      if (!navMode || gizmoDraggingRef.current) return;
       const dx = ev.clientX - lastX;
       const dy = ev.clientY - lastY;
       lastX = ev.clientX;
       lastY = ev.clientY;
       movedPx = Math.hypot(ev.clientX - downX, ev.clientY - downY);
 
+      const s = stateRef.current;
       if (navMode === 'orbit') {
-        setState((prev) => ({
-          ...prev,
-          cameraAzimuth: Math.round((prev.cameraAzimuth - dx * 0.45) % 360),
-          cameraElevation: Math.max(-12, Math.min(86, Math.round(prev.cameraElevation + dy * 0.38))),
-        }));
+        const nextAz = (s.cameraAzimuth - dx * 0.55) % 360;
+        const nextEl = Math.max(-15, Math.min(86, s.cameraElevation + dy * 0.45));
+        stateRef.current = {
+          ...s,
+          cameraAzimuth: Number(nextAz.toFixed(2)),
+          cameraElevation: Number(nextEl.toFixed(2)),
+        };
       } else if (navMode === 'pan') {
-        const s = stateRef.current;
         const az = s.cameraAzimuth * DEG;
-        const panSpeed = s.cameraDistance * 0.0022;
+        const panSpeed = s.cameraDistance * 0.0026;
         const rightX = Math.cos(az);
         const rightZ = -Math.sin(az);
-        setState((prev) => ({
-          ...prev,
-          targetX: Number(((prev.targetX ?? 0) - dx * panSpeed * rightX).toFixed(2)),
-          targetY: Number(Math.max(0.1, (prev.targetY ?? 1.05) + dy * panSpeed).toFixed(2)),
-          targetZ: Number(((prev.targetZ ?? 0) - dx * panSpeed * rightZ).toFixed(2)),
-        }));
+        stateRef.current = {
+          ...s,
+          targetX: Number(((s.targetX ?? 0) - dx * panSpeed * rightX).toFixed(3)),
+          targetY: Number(Math.max(0.05, (s.targetY ?? 1.05) + dy * panSpeed).toFixed(3)),
+          targetZ: Number(((s.targetZ ?? 0) - dx * panSpeed * rightZ).toFixed(3)),
+        };
       }
     };
 
@@ -662,17 +872,27 @@ export const DirectorPanel: React.FC<Props> = ({ node, onClose }) => {
       if (downButton === 2 && movedPx < 5) {
         setQuadMenu({ x: ev.clientX, y: ev.clientY });
       }
+      if (navDraggingRef.current) {
+        navDraggingRef.current = false;
+        if (movedPx >= 2) {
+          const finalState = { ...stateRef.current };
+          setState(finalState);
+          updateNode(node.id, { directorData: finalState });
+        }
+      }
       navMode = null;
       downButton = -1;
     };
 
     const onWheel = (ev: WheelEvent) => {
       ev.preventDefault();
-      const delta = ev.deltaY > 0 ? 0.35 : -0.35;
-      setState((prev) => ({
-        ...prev,
-        cameraDistance: Number(Math.max(1.4, Math.min(14, prev.cameraDistance + delta)).toFixed(2)),
-      }));
+      const s = stateRef.current;
+      const step = Math.max(0.18, s.cameraDistance * 0.08);
+      const delta = ev.deltaY > 0 ? step : -step;
+      const nextDist = Number(Math.max(1.2, Math.min(16, s.cameraDistance + delta)).toFixed(2));
+      const next = { ...s, cameraDistance: nextDist };
+      stateRef.current = next;
+      setState(next);
     };
 
     const onContext = (ev: MouseEvent) => ev.preventDefault();
@@ -695,36 +915,65 @@ export const DirectorPanel: React.FC<Props> = ({ node, onClose }) => {
     window.addEventListener('resize', onResize);
 
     let rafId = 0;
-    const startTime = performance.now();
+    let lastFrameTs = performance.now();
+    let playUiSyncTs = 0;
 
     const animate = () => {
       rafId = requestAnimationFrame(animate);
-      const s = stateRef.current;
-      const t = playingRef.current ? ((performance.now() - startTime) / 1000) % 4 : 0;
-      const prog = t / 4;
+      const now = performance.now();
+      const dtSec = Math.min(0.1, (now - lastFrameTs) / 1000);
+      lastFrameTs = now;
 
-      let az = s.cameraAzimuth * DEG;
-      let elRad = s.cameraElevation * DEG;
+      const s = stateRef.current;
+      const kfs = s.keyframes || [];
+      const dur = Math.max(2, Math.min(15, s.timelineDurationSec || 5));
+
+      let azDeg = s.cameraAzimuth;
+      let elDeg = s.cameraElevation;
       let dist = s.cameraDistance;
+      let tx = s.targetX ?? 0;
+      let ty = s.targetY ?? 1.05;
+      let tz = s.targetZ ?? 0;
+      let fovMm = s.fov;
 
       if (playingRef.current) {
-        if (s.cameraMotion === 'push_in') dist = Math.max(2.0, s.cameraDistance - prog * 2.0);
-        else if (s.cameraMotion === 'pull_out') dist = s.cameraDistance + prog * 2.0;
-        else if (s.cameraMotion === 'orbit_left') az -= prog * 1.1;
-        else if (s.cameraMotion === 'orbit_right') az += prog * 1.1;
-        else if (s.cameraMotion === 'crane_up') elRad += prog * 0.45;
+        const nextPlayhead = (playheadRef.current + dtSec) % dur;
+        playheadRef.current = nextPlayhead;
+        if (now - playUiSyncTs > 45) {
+          playUiSyncTs = now;
+          setPlayheadSec(Number(nextPlayhead.toFixed(2)));
+        }
+
+        if (kfs.length >= 2) {
+          const interp = interpolateDirectorAtTime(kfs, nextPlayhead, s);
+          azDeg = interp.cameraAzimuth;
+          elDeg = interp.cameraElevation;
+          dist = interp.cameraDistance;
+          tx = interp.targetX;
+          ty = interp.targetY;
+          tz = interp.targetZ;
+          fovMm = interp.fov;
+          applyActorsInPlace(interp.actors);
+        } else {
+          const prog = nextPlayhead / dur;
+          if (s.cameraMotion === 'push_in') dist = Math.max(1.8, s.cameraDistance - prog * 2.0);
+          else if (s.cameraMotion === 'pull_out') dist = s.cameraDistance + prog * 2.0;
+          else if (s.cameraMotion === 'orbit_left') azDeg -= prog * 65;
+          else if (s.cameraMotion === 'orbit_right') azDeg += prog * 65;
+          else if (s.cameraMotion === 'crane_up') elDeg = Math.min(84, elDeg + prog * 26);
+        }
       }
+
+      const az = azDeg * DEG;
+      const elRad = elDeg * DEG;
 
       const cam = cameraRef.current;
       if (cam) {
-        const targetFov = Math.max(18, Math.min(78, (24 / Math.max(18, s.fov)) * 58));
-        if (Math.abs(cam.fov - targetFov) > 0.1) {
+        const targetFov = Math.max(18, Math.min(78, (24 / Math.max(18, fovMm)) * 58));
+        if (Math.abs(cam.fov - targetFov) > 0.08) {
           cam.fov = targetFov;
           cam.updateProjectionMatrix();
         }
-        const tx = s.targetX ?? 0;
-        const ty = s.targetY ?? 1.05;
-        const tz = s.targetZ ?? 0;
         cam.position.set(
           tx + dist * Math.cos(elRad) * Math.sin(az),
           Math.max(0.15, ty + dist * Math.sin(elRad)),
@@ -747,9 +996,15 @@ export const DirectorPanel: React.FC<Props> = ({ node, onClose }) => {
       window.removeEventListener('resize', onResize);
       renderer.dispose();
     };
-  }, [node.id, updateNode]);
+  }, [node.id, updateNode, applyActorsInPlace]);
 
-  // Rebuild / Sync Articulated 19-Bone Skeletal Rigs + Lighting + Render Style
+  // Structural Key: ONLY changes when actors are added/removed/recolored — NEVER during position/rotation dragging!
+  const actorStructureKey = useMemo(
+    () => state.actors.map((a) => `${a.id}:${a.color}`).join('|'),
+    [state.actors]
+  );
+
+  // Effect 1: Build Articulated 19-Bone Skeletal Rigs (ONLY runs on structural / selection / style change!)
   useEffect(() => {
     const group = actorRootGroupRef.current;
     const scene = sceneRef.current;
@@ -787,13 +1042,12 @@ export const DirectorPanel: React.FC<Props> = ({ node, onClose }) => {
         })
       : null;
 
-    // Detach gizmo before rebuilding rig tree
     transformCtrlRef.current?.detach();
     while (group.children.length) group.remove(group.children[0]);
     rigMapsRef.current.clear();
     pickablesRef.current = [];
 
-    state.actors.forEach((actor) => {
+    stateRef.current.actors.forEach((actor) => {
       const actorRoot = new THREE.Group();
       actorRoot.position.set(actor.x, actor.y || 0, actor.z);
       actorRoot.rotation.y = actor.rotationY * DEG;
@@ -912,30 +1166,36 @@ export const DirectorPanel: React.FC<Props> = ({ node, onClose }) => {
       group.add(actorRoot);
       rigMapsRef.current.set(actor.id, { root: actorRoot, bones: boneMap, joints: jointMap });
     });
+  }, [actorStructureKey, state.renderStyle, selectedActorId, selectedBoneId, showGrid]);
 
-    // Attach 3ds Max TransformControls to selected actor root or selected bone!
+  // Effect 2: Attach TransformControls Gizmo cleanly (ONLY on selection / mode / space / visibility change!)
+  useEffect(() => {
     const tCtrl = transformCtrlRef.current;
-    if (tCtrl) {
-      const rig = rigMapsRef.current.get(selectedActorId);
-      if (rig && showGizmo && gizmoMode !== 'select') {
-        if (gizmoMode === 'translate' || gizmoMode === 'scale') {
-          tCtrl.setMode(gizmoMode);
-          tCtrl.setSpace(coordSpace);
-          tCtrl.attach(rig.root);
-        } else {
-          const targetBone = rig.bones.get(selectedBoneId) || rig.bones.get('pelvis');
-          if (targetBone) {
-            tCtrl.setMode('rotate');
-            tCtrl.setSpace(coordSpace);
-            tCtrl.attach(targetBone);
-          }
-        }
+    if (!tCtrl) return;
+    const rig = rigMapsRef.current.get(selectedActorId);
+    if (rig && showGizmo && gizmoMode !== 'select') {
+      if (gizmoMode === 'translate' || gizmoMode === 'scale') {
+        tCtrl.setMode(gizmoMode);
+        tCtrl.setSpace(coordSpace);
+        tCtrl.attach(rig.root);
       } else {
-        tCtrl.detach();
+        const targetBone = rig.bones.get(selectedBoneId) || rig.bones.get('pelvis');
+        if (targetBone) {
+          tCtrl.setMode('rotate');
+          tCtrl.setSpace(coordSpace);
+          tCtrl.attach(targetBone);
+        }
       }
+    } else {
+      tCtrl.detach();
     }
+  }, [actorStructureKey, state.renderStyle, selectedActorId, selectedBoneId, gizmoMode, coordSpace, showGizmo]);
 
-    // Update lighting preset
+  // Effect 3: Fast In-Place Transform & Lighting Sync (runs for sliders/presets/keyframes/undo — NEVER detaches gizmo during drag!)
+  useEffect(() => {
+    if (!gizmoDraggingRef.current) {
+      applyActorsInPlace(state.actors);
+    }
     if (keyLightRef.current && rimLightRef.current) {
       if (state.lightingPreset === 'golden_hour') {
         keyLightRef.current.color.set('#fbbf24');
@@ -951,9 +1211,10 @@ export const DirectorPanel: React.FC<Props> = ({ node, onClose }) => {
         rimLightRef.current.color.set('#38bdf8');
       }
     }
-  }, [state.actors, state.lightingPreset, state.renderStyle, selectedActorId, selectedBoneId, gizmoMode, coordSpace, showGizmo, showGrid]);
+  }, [state.actors, state.lightingPreset, applyActorsInPlace]);
 
-  const activeActor = state.actors.find((a) => a.id === selectedActorId) || state.actors[0];
+  const liveActors = gizmoDraggingRef.current ? stateRef.current.actors : state.actors;
+  const activeActor = liveActors.find((a) => a.id === selectedActorId) || liveActors[0];
   const activeBoneDef = BONE_DEFS.find((b) => b.id === selectedBoneId) || BONE_DEFS[0];
   const activeBoneRot: [number, number, number] = activeActor?.boneRotations?.[selectedBoneId] || [0, 0, 0];
 
@@ -1037,6 +1298,217 @@ export const DirectorPanel: React.FC<Props> = ({ node, onClose }) => {
     const remaining = state.actors.filter((a) => a.id !== activeActor.id);
     commit({ ...state, actors: remaining }, true);
     setSelectedActorId(remaining[0].id);
+  };
+
+  // Keyframe Timeline Helpers
+  const activeKeyframeAtPlayhead = useMemo(
+    () => sortedKeyframes.find((k) => Math.abs(k.timeSec - playheadSec) <= 0.14) || null,
+    [sortedKeyframes, playheadSec]
+  );
+
+  const handleRecordKeyframe = (targetTimeSec?: number) => {
+    const cur = stateRef.current;
+    const t = Number((targetTimeSec ?? playheadSec).toFixed(1));
+    const kf: DirectorKeyframe = {
+      id: `kf-${Date.now().toString(36)}`,
+      timeSec: t,
+      label: t === 0 ? '首帧 0.0s' : `关键帧 ${t.toFixed(1)}s`,
+      cameraAzimuth: cur.cameraAzimuth,
+      cameraElevation: cur.cameraElevation,
+      cameraDistance: cur.cameraDistance,
+      targetX: cur.targetX ?? 0,
+      targetY: cur.targetY ?? 1.05,
+      targetZ: cur.targetZ ?? 0,
+      fov: cur.fov,
+      actors: cloneActors(cur.actors),
+    };
+    const others = (cur.keyframes || []).filter((x) => Math.abs(x.timeSec - t) > 0.12);
+    const nextKfs = [...others, kf].sort((a, b) => a.timeSec - b.timeSec);
+    commit({ ...cur, keyframes: nextKfs });
+    pushToast(`已记录 ${t.toFixed(1)}s 关键帧（相机机位 + 全部角色姿态），共 ${nextKfs.length} 个`, 'success');
+  };
+
+  const handleDeleteKeyframe = (kfId: string) => {
+    const cur = stateRef.current;
+    const nextKfs = (cur.keyframes || []).filter((x) => x.id !== kfId);
+    commit({ ...cur, keyframes: nextKfs });
+    pushToast('已删除关键帧', 'info');
+  };
+
+  const handleScrubPlayhead = (t: number) => {
+    setPreviewPlaying(false);
+    const clamped = Number(Math.max(0, Math.min(timelineDuration, t)).toFixed(2));
+    playheadRef.current = clamped;
+    setPlayheadSec(clamped);
+    if (sortedKeyframes.length > 0) {
+      const interp = interpolateDirectorAtTime(sortedKeyframes, clamped, stateRef.current);
+      const next: DirectorState = {
+        ...stateRef.current,
+        cameraAzimuth: interp.cameraAzimuth,
+        cameraElevation: interp.cameraElevation,
+        cameraDistance: interp.cameraDistance,
+        targetX: interp.targetX,
+        targetY: interp.targetY,
+        targetZ: interp.targetZ,
+        fov: interp.fov,
+        actors: interp.actors,
+      };
+      stateRef.current = next;
+      setState(next);
+      applyActorsInPlace(interp.actors);
+    }
+  };
+
+  // Render a clean frame (without TransformControls gizmo) for any arbitrary camera + actor snapshot
+  const renderCleanSnapshot = (frame?: InterpolatedFrame): string => {
+    const renderer = rendererRef.current!;
+    const scene = sceneRef.current!;
+    const camera = cameraRef.current!;
+    const helper = transformCtrlRef.current?.getHelper();
+    const prevHelperVis = helper ? helper.visible : false;
+    if (helper) helper.visible = false;
+
+    if (frame) {
+      applyActorsInPlace(frame.actors);
+      const az = frame.cameraAzimuth * DEG;
+      const elRad = frame.cameraElevation * DEG;
+      const targetFov = Math.max(18, Math.min(78, (24 / Math.max(18, frame.fov)) * 58));
+      camera.fov = targetFov;
+      camera.updateProjectionMatrix();
+      camera.position.set(
+        frame.targetX + frame.cameraDistance * Math.cos(elRad) * Math.sin(az),
+        Math.max(0.15, frame.targetY + frame.cameraDistance * Math.sin(elRad)),
+        frame.targetZ + frame.cameraDistance * Math.cos(elRad) * Math.cos(az)
+      );
+      camera.lookAt(frame.targetX, frame.targetY, frame.targetZ);
+    }
+
+    renderer.render(scene, camera);
+    const dataUrl = renderer.domElement.toDataURL('image/png');
+    if (helper) helper.visible = prevHelperVis;
+    if (frame) {
+      applyActorsInPlace(stateRef.current.actors);
+    }
+    return dataUrl;
+  };
+
+  /**
+   * Direct 1-Click: Import current 3D Director angle directly into Canvas as a standalone completed Image node!
+   */
+  const handleImportImageToCanvas = async () => {
+    if (!rendererRef.current || !sceneRef.current || !cameraRef.current) return;
+    setExporting(true);
+    try {
+      const dataUrl = renderCleanSnapshot();
+      const styleTag = state.renderStyle || 'studio';
+      const res = await api.saveDataUrl(dataUrl, `${node.title}_${styleTag}_angle.png`, 'director');
+      const next: DirectorState = { ...stateRef.current, snapshotUrl: res.asset.url };
+      commit(next);
+
+      const poseSummary = next.actors
+        .map((a) => `${a.name} (${POSE_PRESETS[a.posePreset || '']?.label || '自定义姿态'})`)
+        .join(', ');
+      const anglePrompt = `35mm cinema composition, ${Math.round(next.fov)}mm lens, camera azimuth ${Math.round(next.cameraAzimuth)}°, elevation ${Math.round(next.cameraElevation)}°, lighting: ${LIGHT_LABELS[next.lightingPreset]}. Blocking: ${poseSummary}.`;
+
+      const imgNode = addNode('image', node.x + node.width + 100, node.y, {
+        title: `导演台成图 · ${Math.round(next.fov)}mm`,
+        mediaUrl: res.asset.url,
+        status: 'completed',
+        progress: 100,
+        prompt: anglePrompt,
+      });
+      addEdge(node.id, imgNode.id, 'context', '3D成图');
+      selectNodes([imgNode.id]);
+      refreshAssets().catch(() => {});
+      pushToast('已将当前 3D 导演台构图成图直接导入画布！', 'success');
+      onClose();
+    } catch (err) {
+      pushToast((err as Error).message, 'error');
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  /**
+   * Keyframe Start & End Export (FLF2V):
+   * Renders Keyframe #1 & Last Keyframe cleanly and spawns Start Image + End Image + wired FLF2V Video Node on Canvas!
+   */
+  const handleExportKeyframesFlf2v = async () => {
+    if (!rendererRef.current || !sceneRef.current || !cameraRef.current) return;
+    if (sortedKeyframes.length < 2) {
+      pushToast('请先在时间轴上至少记录 2 个关键帧（首帧 + 尾帧）', 'info');
+      return;
+    }
+    setExporting(true);
+    setPreviewPlaying(false);
+    try {
+      const firstKf = sortedKeyframes[0];
+      const lastKf = sortedKeyframes[sortedKeyframes.length - 1];
+      const firstDataUrl = renderCleanSnapshot({
+        cameraAzimuth: firstKf.cameraAzimuth,
+        cameraElevation: firstKf.cameraElevation,
+        cameraDistance: firstKf.cameraDistance,
+        targetX: firstKf.targetX,
+        targetY: firstKf.targetY,
+        targetZ: firstKf.targetZ,
+        fov: firstKf.fov,
+        actors: firstKf.actors,
+      });
+      const lastDataUrl = renderCleanSnapshot({
+        cameraAzimuth: lastKf.cameraAzimuth,
+        cameraElevation: lastKf.cameraElevation,
+        cameraDistance: lastKf.cameraDistance,
+        targetX: lastKf.targetX,
+        targetY: lastKf.targetY,
+        targetZ: lastKf.targetZ,
+        fov: lastKf.fov,
+        actors: lastKf.actors,
+      });
+
+      const [firstRes, lastRes] = await Promise.all([
+        api.saveDataUrl(firstDataUrl, `${node.title}_kf_start.png`, 'director'),
+        api.saveDataUrl(lastDataUrl, `${node.title}_kf_end.png`, 'director'),
+      ]);
+
+      commit({ ...stateRef.current, snapshotUrl: firstRes.asset.url });
+
+      const firstImgNode = addNode('image', node.x + node.width + 95, node.y - 115, {
+        title: `导演台首帧 (${firstKf.timeSec.toFixed(1)}s)`,
+        mediaUrl: firstRes.asset.url,
+        status: 'completed',
+        progress: 100,
+      });
+      const lastImgNode = addNode('image', node.x + node.width + 95, node.y + 125, {
+        title: `导演台尾帧 (${lastKf.timeSec.toFixed(1)}s)`,
+        mediaUrl: lastRes.asset.url,
+        status: 'completed',
+        progress: 100,
+      });
+      const flfPrompt = `35mm live-action cinema shot smoothly transitioning from <Picture 1> (${Math.round(firstKf.fov)}mm, az ${Math.round(firstKf.cameraAzimuth)}°, el ${Math.round(firstKf.cameraElevation)}°) to <Picture 2> (${Math.round(lastKf.fov)}mm, az ${Math.round(lastKf.cameraAzimuth)}°, el ${Math.round(lastKf.cameraElevation)}°), lighting: ${LIGHT_LABELS[state.lightingPreset]}. Natural continuous body movement and smooth camera trajectory across ${timelineDuration}s.`;
+      const vidNode = addNode('video', node.x + node.width + 460, node.y, {
+        title: '3D 关键帧首尾帧视频 (FLF2V)',
+        videoMode: 'flf2v',
+        clipDuration: Math.max(1, Math.min(15, Math.round(timelineDuration))),
+        prompt: flfPrompt,
+        pinnedRefUrls: [
+          { label: '关键帧首帧', url: firstRes.asset.url, role: 'first' },
+          { label: '关键帧尾帧', url: lastRes.asset.url, role: 'last' },
+        ],
+      });
+
+      addEdge(node.id, firstImgNode.id, 'context', '首帧');
+      addEdge(node.id, lastImgNode.id, 'context', '尾帧');
+      addEdge(firstImgNode.id, vidNode.id, 'first_frame', '首帧');
+      addEdge(lastImgNode.id, vidNode.id, 'last_frame', '尾帧');
+      selectNodes([vidNode.id]);
+      refreshAssets().catch(() => {});
+      pushToast(`已导出首尾关键帧 (${firstKf.timeSec.toFixed(1)}s → ${lastKf.timeSec.toFixed(1)}s) 并搭建首尾帧视频节点！`, 'success');
+      onClose();
+    } catch (err) {
+      pushToast((err as Error).message, 'error');
+    } finally {
+      setExporting(false);
+    }
   };
 
   const handleCaptureAndSend = async () => {
@@ -1248,7 +1720,7 @@ export const DirectorPanel: React.FC<Props> = ({ node, onClose }) => {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/78 p-4 backdrop-blur-sm" onMouseDown={onClose}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/[0.78] p-4 backdrop-blur-sm" onMouseDown={onClose}>
       <div
         className="flex h-[90vh] w-full max-w-[1320px] flex-col overflow-hidden rounded-[20px] libtv-glass"
         onMouseDown={(e) => {
@@ -1263,7 +1735,7 @@ export const DirectorPanel: React.FC<Props> = ({ node, onClose }) => {
             <span className="text-[13.5px] font-semibold text-white">3D 骨骼导演台</span>
             <NewBadge />
             <span className="hidden xl:inline text-[11px] text-zinc-400">
-              3ds Max 操控 · Q选择 / W移动 / E旋转 / R缩放 · 中键平移 · Alt+中键/右键环绕 · 右键四元菜单
+              Q选择 / W移动 / E旋转 / R缩放 / K记关键帧 · 空白处左键/右键环绕 · 中键平移 · 滚轮缩放
             </span>
           </div>
 
@@ -1340,28 +1812,40 @@ export const DirectorPanel: React.FC<Props> = ({ node, onClose }) => {
               }`}
             >
               {previewPlaying ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
-              <span>{previewPlaying ? '暂停运镜' : '预览运镜'}</span>
+              <span>{previewPlaying ? '暂停' : sortedKeyframes.length >= 2 ? '播关键帧' : '预览运镜'}</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={exporting}
+              onClick={handleImportImageToCanvas}
+              title="将当前摆好的 3D 导演台构图成图直接导入画布生成图片节点"
+              className="flex items-center gap-1.5 rounded-xl bg-emerald-400 px-3 py-1.5 text-[11.5px] font-semibold text-zinc-950 hover:bg-emerald-300 disabled:opacity-50"
+            >
+              {exporting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ImagePlus className="h-3.5 w-3.5" />}
+              <span>成图导入画布</span>
             </button>
 
             <button
               type="button"
               disabled={exporting}
               onClick={handleMultiPassExport}
-              title="一次性导出 RGB + 深度图 (Depth) + OpenPose 彩骨，并自动搭建 MOSS 深度控图 + H3 Fun ControlNet Union 2.0 流水线"
-              className="flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-sky-400 to-cyan-300 px-3 py-1.5 text-[11.5px] font-semibold text-zinc-950 hover:opacity-95 disabled:opacity-50"
+              title="一次性导出 RGB + 深度图 (Depth) + OpenPose 彩骨，并自动搭建 MOSS 深度控图 + H3 ControlNet 2.0 流水线"
+              className="flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-sky-400 to-cyan-300 px-2.5 py-1.5 text-[11.5px] font-semibold text-zinc-950 hover:opacity-95 disabled:opacity-50"
             >
               {exporting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Camera className="h-3.5 w-3.5" />}
-              <span>三通道导出 (RGB+深度+骨骼)</span>
+              <span>三通道</span>
             </button>
 
             <button
               type="button"
               disabled={exporting}
               onClick={handleCaptureAndSend}
-              className="flex items-center gap-1.5 rounded-xl bg-zinc-100 px-3 py-1.5 text-[11.5px] font-semibold text-zinc-950 hover:bg-white"
+              title="将当前构图作为首帧同步给下游视频节点"
+              className="flex items-center gap-1 rounded-xl bg-white/[0.1] px-2.5 py-1.5 text-[11.5px] font-medium text-zinc-100 hover:bg-white/[0.18]"
             >
               {exporting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
-              <span>导出单图</span>
+              <span>送入视频</span>
             </button>
 
             <button type="button" onClick={onClose} className="rounded-lg p-1.5 text-zinc-400 hover:bg-white/[0.08] hover:text-white">
@@ -1451,11 +1935,132 @@ export const DirectorPanel: React.FC<Props> = ({ node, onClose }) => {
             <div ref={mountRef} className="relative flex-1 w-full" />
 
             {/* Subtle Rule-of-Thirds Safe Frame */}
-            <div className="pointer-events-none absolute inset-x-6 bottom-12 top-11 border border-white/[0.06]">
+            <div className="pointer-events-none absolute inset-x-6 bottom-[112px] top-11 border border-white/[0.06]">
               <div className="absolute left-1/3 top-0 bottom-0 w-px bg-white/[0.04]" />
               <div className="absolute left-2/3 top-0 bottom-0 w-px bg-white/[0.04]" />
               <div className="absolute top-1/3 left-0 right-0 h-px bg-white/[0.04]" />
               <div className="absolute top-2/3 left-0 right-0 h-px bg-white/[0.04]" />
+            </div>
+
+            {/* Keyframes Animation Timeline Bar (Camera + 19-Bone Pose Interpolation + FLF2V Export) */}
+            <div className="border-t border-white/[0.08] bg-[#121317] px-3.5 py-2 text-[11px] space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setPreviewPlaying((v) => !v)}
+                    title="播放 / 暂停关键帧动画 (Space)"
+                    className={`flex h-6 w-6 items-center justify-center rounded-lg transition-colors ${
+                      previewPlaying
+                        ? 'bg-sky-500 text-zinc-950'
+                        : 'bg-white/[0.08] text-zinc-200 hover:bg-white/[0.15]'
+                    }`}
+                  >
+                    {previewPlaying ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3 translate-x-[0.5px]" />}
+                  </button>
+                  <span className="font-mono text-[11px] tabular-nums text-sky-300">
+                    {playheadSec.toFixed(1)}s <span className="text-zinc-500">/ {timelineDuration.toFixed(1)}s</span>
+                  </span>
+                  <div className="flex items-center gap-0.5 rounded-lg border border-white/[0.07] bg-black/40 p-0.5 text-[10px]">
+                    {[3, 5, 8, 10].map((sec) => (
+                      <button
+                        key={sec}
+                        type="button"
+                        onClick={() => commit({ ...stateRef.current, timelineDurationSec: sec })}
+                        className={`rounded px-1.5 py-0.5 transition-colors ${
+                          timelineDuration === sec
+                            ? 'bg-sky-500/25 text-sky-200 font-medium'
+                            : 'text-zinc-500 hover:text-zinc-200'
+                        }`}
+                      >
+                        {sec}s
+                      </button>
+                    ))}
+                  </div>
+                  <span className="text-[10.5px] text-zinc-400">
+                    关键帧 ({sortedKeyframes.length})
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => handleRecordKeyframe()}
+                    title="在当前时间点记录相机机位与全部角色骨骼姿态 (快捷键 K)"
+                    className="flex items-center gap-1 rounded-lg border border-amber-400/40 bg-amber-500/[0.18] px-2.5 py-1 text-[10.5px] font-medium text-amber-200 hover:bg-amber-500/30 transition-colors"
+                  >
+                    <Diamond className="h-3 w-3 fill-current" />
+                    <span>{activeKeyframeAtPlayhead ? '更新关键帧' : '+ 记关键帧 (K)'}</span>
+                  </button>
+                  {activeKeyframeAtPlayhead && (
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteKeyframe(activeKeyframeAtPlayhead.id)}
+                      title="删除当前时间点关键帧"
+                      className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10.5px] text-rose-300 hover:bg-rose-500/25"
+                    >
+                      删除
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={exporting || sortedKeyframes.length < 2}
+                    onClick={handleExportKeyframesFlf2v}
+                    title="将首尾两个关键帧直接导出为首帧图 + 尾帧图，并自动连线生成 FLF2V 首尾帧视频节点"
+                    className="flex items-center gap-1 rounded-lg border border-sky-400/40 bg-sky-500/[0.18] px-2.5 py-1 text-[10.5px] font-medium text-sky-200 hover:bg-sky-500/30 disabled:opacity-35 transition-colors"
+                  >
+                    <Film className="h-3 w-3" />
+                    <span>导出首尾帧视频</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Interactive Timeline Track + Golden Keyframe Diamonds */}
+              <div className="relative flex h-6 items-center">
+                <div className="relative h-1.5 w-full rounded-full bg-white/[0.08]">
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-sky-400/70 to-amber-400/80"
+                    style={{ width: `${Math.min(100, (playheadSec / timelineDuration) * 100)}%` }}
+                  />
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={timelineDuration}
+                  step={0.1}
+                  value={Math.min(playheadSec, timelineDuration)}
+                  onChange={(e) => handleScrubPlayhead(Number(e.target.value))}
+                  className="absolute inset-0 h-full w-full cursor-pointer opacity-0 z-10"
+                />
+                {/* Clickable Keyframe Diamond Markers */}
+                {sortedKeyframes.map((kf) => {
+                  const pct = Math.max(0, Math.min(100, (kf.timeSec / timelineDuration) * 100));
+                  const isActive = Math.abs(kf.timeSec - playheadSec) <= 0.14;
+                  return (
+                    <button
+                      key={kf.id}
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleScrubPlayhead(kf.timeSec);
+                      }}
+                      title={`${kf.label || '关键帧'} (${kf.timeSec.toFixed(1)}s) — 点击跳转`}
+                      style={{ left: `calc(${pct}% - 6px)` }}
+                      className={`absolute top-1/2 -translate-y-1/2 z-20 flex h-3 w-3 items-center justify-center transition-transform hover:scale-125 ${
+                        isActive ? 'text-amber-300 scale-125' : 'text-amber-400/80'
+                      }`}
+                    >
+                      <span
+                        className={`block h-2.5 w-2.5 rotate-45 border ${
+                          isActive
+                            ? 'border-white bg-amber-300 shadow-[0_0_10px_rgba(251,191,36,0.9)]'
+                            : 'border-amber-200/80 bg-amber-500/85'
+                        }`}
+                      />
+                    </button>
+                  );
+                })}
+              </div>
             </div>
 
             {/* 3ds Max Bottom Transform Type-In Bar (Live X / Y / Z Spinners!) */}
@@ -1530,7 +2135,7 @@ export const DirectorPanel: React.FC<Props> = ({ node, onClose }) => {
               <div
                 style={{ left: Math.min(quadMenu.x, window.innerWidth - 260), top: Math.min(quadMenu.y, window.innerHeight - 260) }}
                 onMouseDown={(e) => e.stopPropagation()}
-                className="fixed z-50 w-[224px] rounded-2xl border border-sky-400/35 bg-[#1b1c20]/96 p-1.5 text-[12px] shadow-2xl backdrop-blur-xl"
+                className="fixed z-50 w-[224px] rounded-2xl border border-sky-400/35 bg-[#1b1c20]/[0.92] p-1.5 text-[12px] shadow-2xl backdrop-blur-xl"
               >
                 <div className="border-b border-white/[0.07] px-2.5 py-1 text-[10.5px] font-semibold text-sky-300">
                   3ds Max 四元菜单 · {activeBoneDef.label}
@@ -1614,7 +2219,7 @@ export const DirectorPanel: React.FC<Props> = ({ node, onClose }) => {
                     onClick={() => setSelectedActorId(a.id)}
                     className={`flex items-center gap-1.5 rounded-xl border px-2.5 py-1 text-[11px] ${
                       selectedActorId === a.id
-                        ? 'border-sky-400/60 bg-sky-500/18 text-white'
+                        ? 'border-sky-400/60 bg-sky-500/[0.18] text-white'
                         : 'border-white/[0.06] bg-white/[0.04] text-zinc-400 hover:text-zinc-200'
                     }`}
                   >

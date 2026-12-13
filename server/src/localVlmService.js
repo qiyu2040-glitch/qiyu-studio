@@ -25,6 +25,7 @@ class LocalVlmService {
     this.reqSeq = 1;
     this.readyPromise = null;
     this.idleTimer = null;
+    this.idleMs=90000;
     this.loaded = false;
     this.modelName = 'Qwen/Qwen2.5-VL-3B-Instruct';
   }
@@ -64,10 +65,11 @@ class LocalVlmService {
   scheduleIdleUnload() {
     if (this.idleTimer) clearTimeout(this.idleTimer);
     this.idleTimer = setTimeout(() => {
-      if (this.loaded) {
+      if (this.pending.size) return this.scheduleIdleUnload();
+      if (this.proc) {
         this.unload().catch(() => {});
       }
-    }, 90_000);
+    }, this.idleMs);
   }
 
   ensureWorker() {
@@ -83,7 +85,8 @@ class LocalVlmService {
           LOCAL_VLM_MODEL: STUDIO_CONFIG.localVlmModel,
           PYTHONIOENCODING: 'utf-8',
         },
-        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'ignore'],
       });
       this.proc = proc;
       let resolved = false;
@@ -97,6 +100,7 @@ class LocalVlmService {
           if (msg.event === 'ready') {
             if (!resolved) {
               resolved = true;
+              clearTimeout(startup);
               resolve(true);
             }
             return;
@@ -113,21 +117,29 @@ class LocalVlmService {
         }
       });
 
-      proc.on('exit', () => {
-        this.proc = null;
-        this.loaded = false;
-        this.readyPromise = null;
-        for (const [, entry] of this.pending.entries()) {
+      const ended = () => {
+        clearTimeout(startup);
+        if (!resolved) reject(new Error('本地语言模型未能启动，请检查 Python 环境'));
+        if(this.proc===proc){
+          clearTimeout(this.idleTimer);
+          this.proc = null;
+          this.loaded = false;
+          this.readyPromise = null;
+        }
+        for (const [id, entry] of this.pending.entries()) {
+          if(entry.owner!==proc)continue;
+          this.pending.delete(id);
           clearTimeout(entry.timer);
           entry.reject(new Error('Local VLM worker exited'));
         }
-        this.pending.clear();
-        if (!resolved) reject(new Error('Local VLM worker failed to start'));
-      });
-
-      setTimeout(() => {
+      };
+      proc.once('exit',ended);
+      proc.once('error',ended);
+      proc.stdin.on('error',()=>{if(!proc.killed)proc.kill()});
+      const startup=setTimeout(() => {
         if (!resolved) {
           resolved = true;
+          if(!proc.killed)proc.kill();
           reject(new Error('Local VLM worker startup timeout'));
         }
       }, 25000);
@@ -136,14 +148,19 @@ class LocalVlmService {
   }
 
   async send(payload, timeoutMs = 90000) {
+    clearTimeout(this.idleTimer);
     await this.ensureWorker();
+    const owner=this.proc;
+    if(!owner||owner.killed)throw Error('本地语言模型正在释放显存，请重试');
     const id = `vlm-${this.reqSeq++}`;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
+        if(!this.pending.size&&!owner.killed)owner.kill();
         reject(new Error('Local VLM request timeout'));
       }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, { resolve, reject, timer, owner });
+      if(payload.cmd!=='unload')this.scheduleIdleUnload();
       try {
         this.proc.stdin.write(`${JSON.stringify({ id, ...payload })}\n`);
       } catch (err) {
@@ -162,9 +179,9 @@ class LocalVlmService {
     return { text: res.text, provider: `本地视觉大脑 (${this.modelName})` };
   }
 
-  async chatText(system, prompt, { maxTokens = 512 } = {}) {
+  async chatText(system, prompt, { maxTokens = 512, timeoutMs = 90000 } = {}) {
     if (!this.isModelDownloaded()) return null;
-    const res = await this.send({ cmd: 'text', system, prompt, maxTokens }, 90000);
+    const res = await this.send({ cmd: 'text', system, prompt, maxTokens }, timeoutMs);
     this.loaded = true;
     this.scheduleIdleUnload();
     return { text: res.text, provider: `本地大脑 (${this.modelName})` };
@@ -182,7 +199,7 @@ class LocalVlmService {
       this.loaded = false;
       return { ok: true, loaded: false };
     }
-    if (this.loaded) {
+    if (this.loaded && !terminate) {
       try {
         await this.send({ cmd: 'unload' }, 10000);
       } catch {
@@ -209,7 +226,8 @@ class LocalVlmService {
           finish();
         }, 2000);
       });
-      if (this.proc === proc) this.proc = null;
+      if(this.proc&&this.proc!==proc)return {ok:true,loaded:this.loaded};
+      this.proc=null;
       this.readyPromise = null;
     }
     this.loaded = false;

@@ -2,7 +2,7 @@
 setlocal
 chcp 65001 >nul
 echo ============================================================
-echo   Qiyu Studio Setup ^(Node.js 18+^)
+echo   Qiyu Studio Setup ^(Windows x64^)
 echo ============================================================
 echo.
 
@@ -12,7 +12,7 @@ if not exist "%~dp0scripts\Initialize-Studio.ps1" (
     exit /b 1
 )
 
-"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\Initialize-Studio.ps1" -Reinstall
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\Initialize-Studio.ps1"
 set "studio_exit=%errorlevel%"
 if not "%studio_exit%"=="0" goto :fail
 

@@ -1,7 +1,7 @@
 {
-  "name": "Qiyu Studio",
-  "short_name": "Qiyu Studio",
-  "description": "Qiyu Studio · 本地 AI 无限画布长视频工作台",
+  "name": "弃淤画布",
+  "short_name": "弃淤画布",
+  "description": "弃淤画布 · 本地 AI 无限画布长视频工作台",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#0e0e10",

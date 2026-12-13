@@ -21,32 +21,35 @@ export function resolveDimensions(aspect = '16:9', resolutionTier = '544P') {
     '480P': { '16:9': [864, 480], '9:16': [480, 864], '1:1': [640, 640], '21:9': [960, 416], Auto: [864, 480] },
     '544P': { '16:9': [960, 544], '9:16': [544, 960], '1:1': [736, 736], '21:9': [1088, 480], Auto: [960, 544] },
     '768P': { '16:9': [1344, 768], '9:16': [768, 1344], '1:1': [960, 960], '21:9': [1344, 576], Auto: [1344, 768] },
+    '1080P': { '16:9': [1920, 1088], '9:16': [1088, 1920], '1:1': [1440, 1440], '21:9': [1920, 832], Auto: [1920, 1088] },
     '1K': { '16:9': [1280, 736], '9:16': [736, 1280], '1:1': [1024, 1024], '21:9': [1408, 608], Auto: [1280, 736] },
     '2K': { '16:9': [1920, 1088], '9:16': [1088, 1920], '1:1': [1536, 1536], '21:9': [2048, 896], Auto: [1920, 1088] },
+    '4K': { '16:9': [3840, 2160], '9:16': [2160, 3840], '1:1': [3072, 3072], '21:9': [4096, 1728], Auto: [3840, 2160] },
   };
   const tier = presets[resolutionTier] || presets['544P'];
   return tier[aspect] || tier['16:9'];
 }
 
-export function estimateVramGB({ kind, modelPreset = '', resolutionTier = '544P', duration = 5, mode = 't2v', latentUpscale = false }) {
+export function estimateVramGB({ kind, modelPreset = '', resolution='544P', resolutionTier = resolution, duration = 5, mode = 't2v', latentUpscale = false }) {
   if (mode === 'upscale_seedvr2') return kind === 'video' ? 10.2 : 6.8;
   if (mode === 'upscale_kandinsky') return kind === 'video' ? 10.5 : 7.2;
   if (mode === 'upscale_relayvsr') return 9.4;
   if (kind === 'image') {
-    if (modelPreset === 'moss-sft-int8') return resolutionTier === '2K' ? 10.6 : 8.8;
-    if (modelPreset === 'moss-sft-bf16' || modelPreset === 'moss-sft-bf16-hq') return resolutionTier === '2K' ? 14.2 : 12.6;
-    return resolutionTier === '2K' ? 14.2 : 11.8;
+    if (modelPreset === 'moss-sft-int8') return resolutionTier === '4K' ? 16.8 : resolutionTier === '2K' ? 10.6 : 8.8;
+    if (modelPreset === 'moss-sft-bf16' || modelPreset === 'moss-sft-bf16-hq') return resolutionTier === '4K' ? 21.4 : resolutionTier === '2K' ? 14.2 : 12.6;
+    return resolutionTier === '4K' ? 21.8 : resolutionTier === '2K' ? 14.2 : 11.8;
   }
   let base = 11.4;
   if (resolutionTier === '384P') base = 10.6;
   else if (resolutionTier === '480P') base = 12.1;
   else if (resolutionTier === '544P') base = 13.0;
   else if (resolutionTier === '768P') base = 14.9;
+  else if (resolutionTier === '1080P') base = 21.5;
   if (modelPreset === 'h3-cinema-pro' || modelPreset === 'h3-fl2va-quality20') base += 0.4;
   if (duration >= 10) base += 0.7;
   if (mode === 'ref2va') base += 0.4;
   if (latentUpscale) base += 0.6;
-  return Number(Math.min(15.6, base).toFixed(1));
+  return Number((resolutionTier === '1080P' ? Math.min(28.0, base) : Math.min(15.6, base)).toFixed(1));
 }
 
 function pathBase(p = '') {
@@ -593,7 +596,7 @@ export function buildVideoApiPrompt(params, availableModels = {}) {
     graph['51'] = { class_type: 'LoadImage', inputs: { image: ctrlImg } };
     graph['52'] = {
       class_type: 'ImageScale',
-      inputs: { image: ['51', 0], upscale_method: 'lanczos', width, height, crop: 'center' },
+      inputs: { image: ['51', 0], upscale_method: 'lanczos', width, height, crop: 'disabled' },
     };
     graph['53'] = {
       class_type: 'MiniMaxH3FunControlNetApply',
@@ -717,7 +720,7 @@ export function buildVideoApiPrompt(params, availableModels = {}) {
   const useTwoStageLatentRefiner =
     availableModels.supportsLatentUpscale !== false &&
     hasH3LatentUpscaler &&
-    (latentUpscale || (isCinemaPro && resolution !== '768P'));
+    (latentUpscale || (isCinemaPro && resolution !== '768P' && resolution !== '1080P'));
 
   if (useTwoStageLatentRefiner) {
     const [upW, upH] = resolveDimensions(aspect, upscaleTarget || '768P');
@@ -838,12 +841,36 @@ export function buildImageApiPrompt(params, availableModels = {}) {
   const effectiveImagePrompt = mergeLoraTriggers(prompt, normalizedExtraLoras);
   const [width, height] = resolveDimensions(aspect, resolution);
 
+  const isMossPreset = modelPreset === 'moss-sft-int8' || modelPreset === 'moss-sft-bf16' || modelPreset === 'moss-sft-bf16-hq';
+  const hasPictureToken = /<Picture\s+\d+>/i.test(effectiveImagePrompt);
+  const hasMossEditLora =
+    /edit/i.test(String(loraName || '')) ||
+    normalizedExtraLoras.some((l) => /moss.*edit|edit.*moss/i.test(String(l.name || '')));
+  const hasH3ImageInstalled =
+    availableModels.supportsImageH3 !== false &&
+    Array.isArray(availableModels.unets) &&
+    availableModels.unets.some((u) => /minimax_h3_image/i.test(u));
+
+  // If user stays on default MOSS T2I but explicitly wired reference image(s) AND used <Picture N> tags
+  // (and isn't using MOSS depth control or a MOSS edit LoRA), route cleanly to MiniMax H3 Image if installed
+  // so <Picture 1..N> character locking works out of the box instead of being ignored by MOSS CLIP!
+  const autoRoutedToH3ForPictureRef =
+    isMossPreset &&
+    !depthMapComfyName &&
+    !hasMossEditLora &&
+    refImageComfyNames.length > 0 &&
+    hasPictureToken &&
+    hasH3ImageInstalled;
+
   // ---- Branch A: Local MOSS-Image SFT (INT8 5.04GB / BF16 9.47GB / BF16+观澜 HQ) ----
   // Matches exact official ComfyUI image_moss_image_t2i.json: NO ModelSamplingSD3, sampler=er_sde, scheduler=simple, cfg=2.5!
-  if (modelPreset === 'moss-sft-int8' || modelPreset === 'moss-sft-bf16' || modelPreset === 'moss-sft-bf16-hq') {
+  if (isMossPreset && !autoRoutedToH3ForPictureRef) {
     const isInt8 = modelPreset === 'moss-sft-int8';
     const isHq = modelPreset === 'moss-sft-bf16-hq';
     const resolvedSteps = Number(steps) || (isHq ? 32 : 25);
+    // MOSS-Image CLIPTextEncode (Qwen3.5-9B) does NOT understand MiniMax H3's `<Picture N>` angle-bracket syntax;
+    // translate any `<Picture N>` into natural Chinese `参考图N` so MOSS never chokes on literal H3 tags.
+    const mossSafePrompt = effectiveImagePrompt.replace(/<Picture\s+(\d+)>/gi, (_m, n) => `参考图${n}`);
     const unetFile = pickModelFilename(
       availableModels.unets,
       isInt8 ? 'MOSS-Image\\moss_image_sft_int8_convrot.safetensors' : 'MOSS-Image\\moss_image_sft_bf16.safetensors',
@@ -864,7 +891,7 @@ export function buildImageApiPrompt(params, availableModels = {}) {
       '1': { class_type: 'UNETLoader', inputs: { unet_name: unetFile, weight_dtype: 'default' } },
       '2': { class_type: 'CLIPLoader', inputs: { clip_name: clipFile, type: 'moss_image', device: 'default' } },
       '3': { class_type: 'VAELoader', inputs: { vae_name: vaeFile } },
-      '4': { class_type: 'CLIPTextEncode', inputs: { text: effectiveImagePrompt, clip: ['2', 0] } },
+      '4': { class_type: 'CLIPTextEncode', inputs: { text: mossSafePrompt, clip: ['2', 0] } },
       '5': { class_type: 'CLIPTextEncode', inputs: { text: '', clip: ['2', 0] } },
     };
 
@@ -906,7 +933,7 @@ export function buildImageApiPrompt(params, availableModels = {}) {
       graph['25'] = { class_type: 'LoadImage', inputs: { image: depthMapComfyName } };
       graph['26'] = {
         class_type: 'ImageScale',
-        inputs: { image: ['25', 0], upscale_method: 'lanczos', width, height, crop: 'center' },
+        inputs: { image: ['25', 0], upscale_method: 'lanczos', width, height, crop: 'disabled' },
       };
       graph['27'] = {
         class_type: 'MOSSImageControl',
@@ -926,7 +953,7 @@ export function buildImageApiPrompt(params, availableModels = {}) {
 
     let latentRef = ['6', 0];
     let samplerDenoise = 1.0;
-    if (mode === 'edit' && refImageComfyNames.length > 0 && !depthMapComfyName) {
+    if ((mode === 'edit' || hasPictureToken) && refImageComfyNames.length > 0 && !depthMapComfyName) {
       graph['20'] = { class_type: 'LoadImage', inputs: { image: refImageComfyNames[0] } };
       graph['21'] = { class_type: 'VAEEncode', inputs: { pixels: ['20', 0], vae: ['3', 0] } };
       latentRef = ['21', 0];
@@ -960,7 +987,7 @@ export function buildImageApiPrompt(params, availableModels = {}) {
   }
 
   // ---- Branch B: Local MiniMax H3 Image INT8 (Supports BOTH T2I 文生图 & I2I/Multi-Ref Edit <Picture 1..N>) ----
-  const resolvedSteps = Number(steps) || 16;
+  const resolvedSteps = autoRoutedToH3ForPictureRef ? 16 : (Number(steps) || 16);
   const unetFile = pickModelFilename(availableModels.unets, 'MiniMax-H3\\minimax_h3_image_pruned_int8_convrot.safetensors', 'minimax_h3_image_pruned_int8_convrot.safetensors');
   const clipFile = pickModelFilename(availableModels.clips, 'MiniMax-H3\\qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors', 'qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors');
   const imageVaeFile = pickModelFilename(availableModels.vaes, 'MiniMax-H3\\minimax_h3_image_vae_fp16.safetensors', 'minimax_h3_image_vae_fp16.safetensors');
@@ -973,8 +1000,11 @@ export function buildImageApiPrompt(params, availableModels = {}) {
 
   let h3ImgModelRef = ['1', 0];
   let appliedH3ImgLoras = [];
-  if (normalizedExtraLoras.length > 0) {
-    const chained = applyExtraLorasToGraph(graph, h3ImgModelRef, normalizedExtraLoras, availableModels.loras, 60, []);
+  const h3SafeExtraLoras = autoRoutedToH3ForPictureRef
+    ? normalizedExtraLoras.filter((l) => !/moss/i.test(String(l.name || '')))
+    : normalizedExtraLoras;
+  if (h3SafeExtraLoras.length > 0) {
+    const chained = applyExtraLorasToGraph(graph, h3ImgModelRef, h3SafeExtraLoras, availableModels.loras, 60, []);
     h3ImgModelRef = chained.modelRef;
     appliedH3ImgLoras = chained.appliedLoras;
   }
@@ -1015,6 +1045,15 @@ export function buildImageApiPrompt(params, availableModels = {}) {
 
   return {
     prompt: graph,
-    meta: { width, height, steps: resolvedSteps, unetFile, clipFile, engine: 'MiniMax-H3-Image', mode, appliedLoras: appliedH3ImgLoras },
+    meta: {
+      width,
+      height,
+      steps: resolvedSteps,
+      unetFile,
+      clipFile,
+      engine: autoRoutedToH3ForPictureRef ? 'MiniMax-H3-Image (自动适配参考图)' : 'MiniMax-H3-Image',
+      mode: autoRoutedToH3ForPictureRef ? 'edit' : mode,
+      appliedLoras: appliedH3ImgLoras,
+    },
   };
 }

@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     Silent Desktop App Launcher for Qiyu Studio
@@ -16,97 +16,21 @@ $logsDir = Join-Path $root "data\logs"
 $profileDir = Join-Path $root "data\app_profile"
 New-Item -ItemType Directory -Force -Path $logsDir, $profileDir | Out-Null
 
-# Load optional root .env file into current process environment
-$envFile = Join-Path $root ".env"
-if (Test-Path $envFile) {
-    Get-Content $envFile -Encoding UTF8 | ForEach-Object {
-        $line = $_.Trim()
-        if ($line -and -not $line.StartsWith("#")) {
-            $eq = $line.IndexOf("=")
-            if ($eq -gt 0) {
-                $k = $line.Substring(0, $eq).Trim()
-                $v = $line.Substring($eq + 1).Trim().Trim('"').Trim("'")
-                if ($k -and [string]::IsNullOrEmpty([Environment]::GetEnvironmentVariable($k, "Process"))) {
-                    [Environment]::SetEnvironmentVariable($k, $v, "Process")
-                }
-            }
-        }
-    }
-}
-
-$studioPort = if ($env:PORT) { $env:PORT } else { "3090" }
-$appUrl = "http://127.0.0.1:$studioPort"
-$healthUrl = "$appUrl/api/health"
-
-$comfyLog = Join-Path $logsDir "comfyui.log"
-$comfyErr = Join-Path $logsDir "comfyui_err.log"
 $studioLog = Join-Path $logsDir "studio.log"
 $studioErr = Join-Path $logsDir "studio_err.log"
 $launcherErr = Join-Path $logsDir 'launcher_err.log'
 
 try {
-    & (Join-Path $root 'scripts\Initialize-Studio.ps1')
+    . (Join-Path $root 'scripts\Studio-Environment.ps1')
+    $appUrl = $studioUrl
+    $studioUp = & (Join-Path $root 'scripts\Test-StudioBackend.ps1') -Root $root -Port $studioPort
+    if (!$studioUp) { & (Join-Path $root 'scripts\Initialize-Studio.ps1') }
     Set-Content -LiteralPath $launcherErr -Value '' -Encoding UTF8
+    $env:QIYU_AUTO_COMFY = if ($SkipComfyUI) { '0' } else { '1' }
 } catch {
     Set-Content -LiteralPath $launcherErr -Value $_.Exception.Message -Encoding UTF8
     throw
 }
-
-# 1. Start local ComfyUI silently on 8189 (if COMFYUI_DIR is configured and not already listening)
-if (-not $SkipComfyUI) {
-    $comfyUp = $false
-    foreach ($p in @(8189, 8000, 8188, 8190)) {
-        try {
-            $r = Invoke-WebRequest -Uri "http://127.0.0.1:$p/system_stats" -TimeoutSec 2 -UseBasicParsing
-            if ($r.StatusCode -eq 200) { $comfyUp = $true; break }
-        } catch {}
-    }
-    if (-not $comfyUp) {
-        $comfyDir = $env:COMFYUI_DIR
-        $pyExe = $env:COMFYUI_PYTHON
-        if ($comfyDir -and (-not $pyExe)) {
-            foreach ($cand in @(
-                (Join-Path $comfyDir "venv\Scripts\python.exe"),
-                (Join-Path $comfyDir ".venv\Scripts\python.exe"),
-                (Join-Path $comfyDir "..\python_embeded\python.exe")
-            )) {
-                if (Test-Path $cand) { $pyExe = $cand; break }
-            }
-        }
-        $extraCfg = Join-Path $root "config\extra_model_paths.yaml"
-        $outDir = Join-Path $root "data\comfy_output"
-        $inDir = Join-Path $root "data\comfy_input"
-        New-Item -ItemType Directory -Force -Path $outDir, $inDir | Out-Null
-
-        if ($comfyDir -and $pyExe -and (Test-Path (Join-Path $comfyDir "main.py")) -and (Test-Path $pyExe)) {
-            $comfyArgs = @(
-                "-s", "main.py",
-                "--listen", "127.0.0.1",
-                "--port", "8189",
-                "--vram-headroom", "2.5",
-                "--disable-nvml-pressure",
-                "--reserve-vram", "1.5",
-                "--async-offload", "2",
-                "--preview-method", "none",
-                "--output-directory", $outDir,
-                "--input-directory", $inDir
-            )
-            if (Test-Path $extraCfg) {
-                $comfyArgs += @("--extra-model-paths-config", $extraCfg)
-            }
-            Start-Process -FilePath $pyExe -WorkingDirectory $comfyDir -WindowStyle Hidden `
-                -RedirectStandardOutput $comfyLog -RedirectStandardError $comfyErr `
-                -ArgumentList $comfyArgs
-        }
-    }
-}
-
-# 2. Start Studio Node Backend silently if not already listening
-$studioUp = $false
-try {
-    $health = Invoke-RestMethod -Uri $healthUrl -TimeoutSec 2 -UseBasicParsing
-    $studioUp = $health.ok -and $health.service -eq 'LibTV H3 Studio Server'
-} catch {}
 
 if (-not $studioUp) {
     $nodeExe = (Get-Command node.exe -ErrorAction SilentlyContinue).Source
@@ -120,7 +44,7 @@ if (-not $studioUp) {
         Start-Sleep -Milliseconds 500
         try {
             $health = Invoke-RestMethod -Uri $healthUrl -TimeoutSec 2 -UseBasicParsing
-            if ($health.ok -and $health.service -eq 'LibTV H3 Studio Server') {
+            if ($health.ok -and $health.service -eq 'Qiyu Studio Server' -and $health.studioRoot -eq $root) {
                 $studioUp = $true
                 break
             }
@@ -136,6 +60,38 @@ if (-not $studioUp) {
 
 # 3. Launch dedicated frameless desktop application window (Chrome preferred, Edge fallback)
 if (-not $NoWindow) {
+    # Prevent accidental saved browser zoom (e.g. 25% UI chrome after stray Ctrl+Wheel) in dedicated app profile
+    $prefPath = Join-Path $profileDir "Default\Preferences"
+    if (Test-Path $prefPath) {
+        try {
+            $prefRaw = Get-Content -LiteralPath $prefPath -Raw -Encoding UTF8
+            $prefObj = $prefRaw | ConvertFrom-Json
+            if ($prefObj.partition -and $prefObj.partition.per_host_zoom_levels) {
+                $changed = $false
+                foreach ($prop in $prefObj.partition.per_host_zoom_levels.PSObject.Properties) {
+                    $hostMap = $prop.Value
+                    if ($hostMap -and $hostMap.PSObject.Properties['127.0.0.1']) {
+                        $zl = $hostMap.'127.0.0.1'.zoom_level
+                        if ($null -ne $zl -and [math]::Abs([double]$zl) -gt 0.05) {
+                            $hostMap.'127.0.0.1'.zoom_level = 0.0
+                            $changed = $true
+                        }
+                    }
+                    if ($hostMap -and $hostMap.PSObject.Properties['localhost']) {
+                        $zl2 = $hostMap.'localhost'.zoom_level
+                        if ($null -ne $zl2 -and [math]::Abs([double]$zl2) -gt 0.05) {
+                            $hostMap.'localhost'.zoom_level = 0.0
+                            $changed = $true
+                        }
+                    }
+                }
+                if ($changed) {
+                    $prefObj | ConvertTo-Json -Depth 32 -Compress | Set-Content -LiteralPath $prefPath -Encoding UTF8
+                }
+            }
+        } catch {}
+    }
+
     $browserExe = $null
     foreach ($cand in @(
         "C:\Program Files\Google\Chrome\Application\chrome.exe",

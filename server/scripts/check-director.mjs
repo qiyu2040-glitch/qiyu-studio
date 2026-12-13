@@ -1,0 +1,25 @@
+import assert from 'node:assert/strict';
+import {localVlm} from '../src/localVlmService.js';
+import {breakdownScript} from '../src/scriptEngine.js';
+import {direct} from '../src/director.js';
+
+global.fetch=async()=>{throw Error('Offline test')};
+localVlm.chatText=async()=>null;
+const lines=Array.from({length:64},(_,i)=>(i<32?'母亲':'张载')+'：第'+(i+1)+'句。');
+const r=await breakdownScript({story:lines.join('\n'),shotCount:64,targetDurationSec:960,characters:[{name:'林夏'}]});
+assert.equal(r.shots.length,64);
+assert.equal(r.totalDurationSec,960);
+assert(!JSON.stringify(r).includes('林夏'));
+assert(r.shots.every((s,i)=>s.h3Prompt.includes(lines[i]) && s.h3Prompt.includes(i<32?'<Picture 1>':'<Picture 2>')));
+const opts={kind:'image',prompt:'<Picture 1> 雨夜'};
+assert.equal((await direct(opts,async()=>({text:'Rainy night'}),true)).translated,'<Picture 1> Rainy night');
+await assert.rejects(direct({...opts,prompt:'雨中 <Picture 1> 站立'},async()=>({text:'Standing in rain'}),true));
+await assert.rejects(direct(opts,async()=>({text:'<Picture 2> Rainy night'}),true));
+const short=await direct({kind:'image',prompt:'九天之上凝聚出一把巨剑向下坠去'},async()=>({text:'九天之上凝聚出一把巨剑，向下方坠落。'}));
+assert.match(short.enhanced,/仰视/);
+assert.equal((await direct(opts,async()=>({text:'<Picture 1> on a rainy night'}),true)).direction,'中 → 英');
+const video=await direct({kind:'video',prompt:'九天之上凝聚出一把巨剑向下坠去',modelPreset:'h3-fl2va-turbo8',duration:5,nativeAudio:false},async()=>null);
+assert.match(video.enhanced,/凝聚.*坠/);
+assert.match(video.enhanced,/overall_soundscape: N\/A/);
+assert.doesNotMatch(video.enhanced,/Shot 2/);
+console.log('Director checks passed');

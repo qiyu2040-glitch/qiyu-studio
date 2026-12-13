@@ -758,7 +758,7 @@ export const EditorPanel: React.FC<Props> = ({ node, onClose }) => {
                         }}
                         className={`flex w-[186px] shrink-0 cursor-pointer flex-col justify-between rounded-xl border p-2 transition-all ${
                           selectedClipId === c.id
-                            ? 'border-sky-400/80 bg-sky-500/18 text-white'
+                            ? 'border-sky-400/80 bg-sky-500/[0.18] text-white'
                             : 'border-white/[0.08] bg-white/[0.04] text-zinc-300 hover:border-white/[0.2]'
                         }`}
                       >
@@ -829,7 +829,7 @@ export const EditorPanel: React.FC<Props> = ({ node, onClose }) => {
             </div>
             <div className="space-y-1.5">
               {state.audioTracks.map((tr) => (
-                <div key={tr.id} className="flex items-center justify-between rounded-lg border border-violet-400/25 bg-violet-500/12 px-3 py-1.5 text-[11.5px] text-violet-100">
+                <div key={tr.id} className="flex items-center justify-between rounded-lg border border-violet-400/25 bg-violet-500/[0.12] px-3 py-1.5 text-[11.5px] text-violet-100">
                   <span className="truncate max-w-[240px]">{tr.title}</span>
                   <div className="flex items-center gap-3">
                     <label className="flex items-center gap-1 text-[11px] text-zinc-300">

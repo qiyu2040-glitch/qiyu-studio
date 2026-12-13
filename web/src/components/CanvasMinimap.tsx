@@ -26,7 +26,15 @@ export const CanvasMinimap: React.FC = () => {
   const setViewport = useStudioStore((s) => s.setViewport);
 
   const svgRef = useRef<SVGSVGElement | null>(null);
-  const draggingRef = useRef(false);
+  const drag = useRef<{scale:number;offsetX:number;offsetY:number}|null>(null);
+  const [size,resize]=React.useState(()=>[window.innerWidth,window.innerHeight]);
+  React.useEffect(()=>{
+    const measure=()=>resize([window.innerWidth,window.innerHeight]);
+    window.addEventListener('resize',measure);
+    return ()=>window.removeEventListener('resize',measure);
+  },[]);
+  const lookup=useMemo(()=>new Map(minimapOpen?nodes.map(n=>[n.id,n] as const):[]),[minimapOpen,nodes]);
+  const selected=useMemo(()=>new Set(selectedNodeIds),[selectedNodeIds]);
 
   const W = 216;
   const H = 132;
@@ -42,7 +50,7 @@ export const CanvasMinimap: React.FC = () => {
     let maxX = viewRight;
     let maxY = viewBottom;
 
-    for (const n of nodes) {
+    if(minimapOpen)for (const n of nodes) {
       minX = Math.min(minX, n.x - 80);
       minY = Math.min(minY, n.y - 80);
       maxX = Math.max(maxX, n.x + n.width + 80);
@@ -56,17 +64,18 @@ export const CanvasMinimap: React.FC = () => {
     const offsetY = (H - spanH * scale) / 2 - minY * scale;
 
     return { scale, offsetX, offsetY, viewLeft, viewTop, viewRight, viewBottom };
-  }, [nodes, panX, panY, zoom]);
+  }, [nodes, panX, panY, zoom, minimapOpen, size]);
 
   if (!minimapOpen || nodes.length === 0) return null;
 
   const jumpToClient = (clientX: number, clientY: number) => {
     const rect = svgRef.current?.getBoundingClientRect();
     if (!rect) return;
-    const mx = clientX - rect.left;
-    const my = clientY - rect.top;
-    const worldX = (mx - bounds.offsetX) / bounds.scale;
-    const worldY = (my - bounds.offsetY) / bounds.scale;
+    const mx = Math.min(W,Math.max(0,clientX - rect.left));
+    const my = Math.min(H,Math.max(0,clientY - rect.top));
+    const transform=drag.current||bounds;
+    const worldX = (mx - transform.offsetX) / transform.scale;
+    const worldY = (my - transform.offsetY) / transform.scale;
     setViewport(window.innerWidth / 2 - worldX * zoom, window.innerHeight / 2 - worldY * zoom, zoom);
   };
 
@@ -79,7 +88,7 @@ export const CanvasMinimap: React.FC = () => {
     <div
       onMouseDown={(e) => e.stopPropagation()}
       onDoubleClick={(e) => e.stopPropagation()}
-      className="fixed bottom-[76px] right-5 z-[34] overflow-hidden rounded-2xl border border-white/12 bg-[#141418]/92 shadow-[0_18px_48px_rgba(0,0,0,0.68)] backdrop-blur-xl"
+      className="fixed bottom-[76px] right-5 z-[34] overflow-hidden rounded-2xl border border-white/[0.12] bg-[#141418]/[0.92] shadow-[0_18px_48px_rgba(0,0,0,0.68)] backdrop-blur-xl"
     >
       <div className="flex items-center justify-between border-b border-white/[0.07] px-2.5 py-1.5 text-[10.5px] text-zinc-400">
         <span className="flex items-center gap-1.5 text-zinc-200">
@@ -101,29 +110,31 @@ export const CanvasMinimap: React.FC = () => {
         height={H}
         className="block cursor-crosshair bg-[#0d0e11]"
         onPointerDown={(e) => {
-          draggingRef.current = true;
+          drag.current = bounds;
           e.currentTarget.setPointerCapture(e.pointerId);
           jumpToClient(e.clientX, e.clientY);
         }}
         onPointerMove={(e) => {
-          if (!draggingRef.current) return;
+          if (!drag.current) return;
           jumpToClient(e.clientX, e.clientY);
         }}
+        onLostPointerCapture={()=>{ drag.current=null }}
+        onPointerCancel={()=>{ drag.current=null }}
         onPointerUp={() => {
-          draggingRef.current = false;
+          drag.current = null;
         }}
       >
         {edges.map((e) => {
-          const s = nodes.find((n) => n.id === e.sourceId);
-          const t = nodes.find((n) => n.id === e.targetId);
+          const s = lookup.get(e.sourceId);
+          const t = lookup.get(e.targetId);
           if (!s || !t) return null;
           return (
             <line
               key={e.id}
               x1={(s.x + s.width) * bounds.scale + bounds.offsetX}
-              y1={(s.y + s.height / 2) * bounds.scale + bounds.offsetY}
+              y1={(s.y + 24 + s.height / 2) * bounds.scale + bounds.offsetY}
               x2={t.x * bounds.scale + bounds.offsetX}
-              y2={(t.y + t.height / 2) * bounds.scale + bounds.offsetY}
+              y2={(t.y + 24 + t.height / 2) * bounds.scale + bounds.offsetY}
               stroke="rgba(56,189,248,0.38)"
               strokeWidth={1}
             />
@@ -131,14 +142,14 @@ export const CanvasMinimap: React.FC = () => {
         })}
 
         {nodes.map((n) => {
-          const isSel = selectedNodeIds.includes(n.id);
+          const isSel = selected.has(n.id);
           return (
             <rect
               key={n.id}
               x={n.x * bounds.scale + bounds.offsetX}
               y={n.y * bounds.scale + bounds.offsetY}
               width={Math.max(4, n.width * bounds.scale)}
-              height={Math.max(3, n.height * bounds.scale)}
+              height={Math.max(3, (n.height+24) * bounds.scale)}
               rx={1.5}
               fill={KIND_COLOR[n.kind] || '#94a3b8'}
               fillOpacity={isSel ? 1 : 0.72}

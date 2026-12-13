@@ -1,4 +1,7 @@
-import React, { useEffect, useRef } from 'react';
+import {previewUrl} from './PreviewTile'
+import {QueuePlan} from './QueuePlan'
+import {QueueTools,queueAction} from './LocalStudio';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   X,
   ListChecks,
@@ -16,7 +19,65 @@ import {
 } from 'lucide-react';
 import { useStudioStore } from '../store/studioStore';
 import { api } from '../services/api';
+import { formatElapsedClock, formatElapsedZh } from '../utils/timeFormat';
 
+function queueTime(value: unknown) {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
+  if (typeof value !== 'string') return 0;
+  return /^\d+$/.test(value) ? Number(value) : Date.parse(value) || 0;
+}
+
+// Decode a single frame at a time. Keep only the small bitmap in the drawer.
+let pendingThumb=Promise.resolve()
+function OutputThumb({url,video}:{url:string;video:boolean}){
+ const src=previewUrl(url)
+ const [fallback,retry]=useState(false)
+ const anchor=useRef<HTMLAnchorElement>(null)
+ const canvas=useRef<HTMLCanvasElement>(null)
+ const [error,fail]=useState(false)
+ useEffect(()=>{
+   if(src&&!fallback)return
+   let stopped=false,abort=()=>{}
+   const io=new IntersectionObserver(([item])=>{
+    if(!item.isIntersecting)return
+    io.disconnect()
+    pendingThumb=pendingThumb.then(()=>new Promise<void>(resolve=>{
+      if(stopped||!canvas.current)return resolve()
+      const media=video?document.createElement('video'):new Image()
+      const release=()=>{
+        clearTimeout(timer)
+        media.onerror=null
+        media.onload=null
+        if(media instanceof HTMLVideoElement){media.onloadeddata=null;media.removeAttribute('src');media.load()}
+        resolve()
+      }
+      abort=release
+      const bad=()=>{if(!stopped)fail(true);release()}
+      const timer=setTimeout(bad,9000)
+      const ready=()=>{
+        try{
+          const el=canvas.current
+          if(!el||stopped)return release()
+          const [w,h]=media instanceof HTMLVideoElement?[media.videoWidth,media.videoHeight]:[media.naturalWidth,media.naturalHeight]
+          const k=Math.min(el.width/w,el.height/h)
+          el.getContext('2d')!.drawImage(media,(el.width-w*k)/2,(el.height-h*k)/2,w*k,h*k)
+          release()
+        }catch{bad()}
+      }
+      media.onerror=bad
+      if(media instanceof HTMLVideoElement){media.muted=true;media.preload='auto';media.onloadeddata=ready}
+      else media.onload=ready
+      media.src=url
+    })).catch(()=>{if(!stopped)fail(true)})
+   },{rootMargin:'100px'})
+   if(anchor.current)io.observe(anchor.current)
+   return ()=>{stopped=true;io.disconnect();abort()}
+ },[src,fallback,url,video])
+ return <a ref={anchor} href={url} target="_blank" rel="noreferrer" title={video?'打开生成视频':'打开生成图片'} className="relative grid h-16 w-[88px] shrink-0 place-items-center overflow-hidden rounded-lg border border-white/10 bg-black/40 text-[10px] text-zinc-500 hover:border-sky-400">
+ {src&&!fallback?<img alt={video?'视频首帧':'生成图片'} loading="lazy" decoding="async" src={src} onError={()=>retry(true)} className="w-full h-16 object-contain"/>:error?'预览不可用':<canvas width={176} height={128} className="h-16 w-full" ref={canvas} aria-label={video?'视频首帧':'生成图片'}/> }
+ {video&&!error&&<Play className="absolute bottom-1 right-1 h-4 w-4 rounded-full bg-black/70 p-0.5 text-white"/>}
+ </a>
+}
 const STATUS_META: Record<string, { label: string; color: string; bg: string }> = {
   running: { label: '渲染中', color: '#38bdf8', bg: 'rgba(56,189,248,0.14)' },
   queued: { label: '排队中', color: '#fbbf24', bg: 'rgba(251,191,36,0.14)' },
@@ -35,8 +96,20 @@ export const RenderQueueDrawer: React.FC = () => {
   const hardware = useStudioStore((s) => s.hardware);
   const comfy = useStudioStore((s) => s.comfy);
   const focusNode = useStudioStore((s) => s.focusNode);
+  const forceStopJobs = useStudioStore((s) => s.forceStopJobs);
+  const setHardwareModalOpen = useStudioStore((s) => s.setHardwareModalOpen);
+  const setSidebarTab = useStudioStore((s) => s.setSidebarTab);
   const pushToast = useStudioStore((s) => s.pushToast);
   const drawerRef = useRef<HTMLDivElement>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const hasRunning = queueJobs.some((j) => j.status === 'running');
+
+  useEffect(() => {
+    if (!queueDrawerOpen || !hasRunning) return;
+    setNowMs(Date.now());
+    const t = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(t);
+  }, [queueDrawerOpen, hasRunning]);
 
   useEffect(() => {
     if (queueDrawerOpen) {
@@ -63,7 +136,8 @@ export const RenderQueueDrawer: React.FC = () => {
     };
   }, [queueDrawerOpen, setQueueDrawerOpen]);
 
-  if (!queueDrawerOpen) return null;
+  const plan=<QueuePlan jobs={queueJobs} now={nowMs} open={queueDrawerOpen}/>;
+  if (!queueDrawerOpen) return plan;
 
   const activeJobs = queueJobs.filter((j) => j.status === 'running' || j.status === 'queued');
   const recoveredJobs = queueJobs.filter((j) => j.status === 'paused_recovery');
@@ -71,7 +145,8 @@ export const RenderQueueDrawer: React.FC = () => {
   const sortedJobs = [...queueJobs].sort((a, b) => {
     const rank = (s: string) => (s === 'running' ? 0 : s === 'queued' ? 1 : s === 'paused_recovery' ? 2 : 3);
     if (rank(a.status) !== rank(b.status)) return rank(a.status) - rank(b.status);
-    return (b.createdAt || '').localeCompare(a.createdAt || '');
+    if(a.status==='queued')return 0;
+    return queueTime(b.createdAt) - queueTime(a.createdAt);
   });
 
   const handleResumeRecovered = async () => {
@@ -95,23 +170,11 @@ export const RenderQueueDrawer: React.FC = () => {
   };
 
   const handleCancelJob = async (jobId: string) => {
-    try {
-      await api.interruptComfy({ jobId });
-      await refreshQueue();
-      pushToast('已发送取消指令', 'info');
-    } catch (err: any) {
-      pushToast(`取消失败: ${err?.message || err}`, 'error');
-    }
+    await forceStopJobs({ jobId });
   };
 
   const handleCancelAll = async () => {
-    try {
-      await api.interruptComfy({ cancelAll: true });
-      await refreshQueue();
-      pushToast('已终止当前任务并清空所有排队队列', 'info');
-    } catch (err: any) {
-      pushToast(`清空队列失败: ${err?.message || err}`, 'error');
-    }
+    await forceStopJobs({ cancelAll: true });
   };
 
   const handleFreeVram = async () => {
@@ -126,7 +189,7 @@ export const RenderQueueDrawer: React.FC = () => {
   return (
     <div
       ref={drawerRef}
-      className="fixed top-[56px] right-4 bottom-4 z-[85] w-[380px] rounded-2xl border border-white/12 bg-[#141418]/95 backdrop-blur-xl shadow-[0_24px_70px_rgba(0,0,0,0.72)] flex flex-col overflow-hidden"
+      className="fixed top-[56px] right-4 bottom-4 z-[85] w-[380px] rounded-2xl border border-white/[0.12] bg-[#141418]/95 backdrop-blur-xl shadow-[0_24px_70px_rgba(0,0,0,0.72)] flex flex-col overflow-hidden"
       onMouseDown={(e) => e.stopPropagation()}
       onPointerDown={(e) => e.stopPropagation()}
     >
@@ -156,22 +219,42 @@ export const RenderQueueDrawer: React.FC = () => {
           <button
             onClick={() => refreshQueue()}
             title="刷新队列"
-            className="w-7 h-7 rounded-lg flex items-center justify-center text-zinc-400 hover:text-zinc-100 hover:bg-white/8 transition"
+            className="w-7 h-7 rounded-lg flex items-center justify-center text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.08] transition"
           >
             <RefreshCw className="w-3.5 h-3.5" />
           </button>
           <button
             onClick={() => setQueueDrawerOpen(false)}
-            className="w-7 h-7 rounded-lg flex items-center justify-center text-zinc-400 hover:text-zinc-100 hover:bg-white/8 transition"
+            className="w-7 h-7 rounded-lg flex items-center justify-center text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.08] transition"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
       </div>
 
+      {/* Offline ComfyUI Warning Banner */}
+      {!comfy.connected && (
+        <div className="px-4 py-2 border-b border-amber-400/25 bg-amber-500/[0.12] flex items-center justify-between gap-2">
+          <div className="text-[11px] text-amber-200">
+            {comfy.mode === 'cloud' ? '云端 ComfyUI 未连通' : '本地 ComfyUI 未启动，请先启动再跑图'}
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setQueueDrawerOpen(false);
+              if (comfy.mode === 'cloud') setSidebarTab('cloud');
+              else setHardwareModalOpen(true);
+            }}
+            className="px-2.5 h-6 rounded-lg bg-amber-400 hover:bg-amber-300 text-zinc-950 text-[10.5px] font-semibold shrink-0"
+          >
+            {comfy.mode === 'cloud' ? '检查云端' : '去启动'}
+          </button>
+        </div>
+      )}
+
       {/* Crash-Recovery Resume Banner */}
       {recoveredJobs.length > 0 && (
-        <div className="px-4 py-2.5 border-b border-amber-400/25 bg-amber-500/12 flex items-center justify-between gap-2">
+        <div className="px-4 py-2.5 border-b border-amber-400/25 bg-amber-500/[0.12] flex items-center justify-between gap-2">
           <div className="text-[11px] text-amber-200">
             检测到 <span className="font-semibold">{recoveredJobs.length}</span> 个上次重启中断的任务
           </div>
@@ -186,10 +269,11 @@ export const RenderQueueDrawer: React.FC = () => {
       )}
 
       {/* Action Bar */}
-      <div className="px-4 py-2.5 border-b border-white/8 bg-white/[0.02] flex items-center gap-1.5">
+      <QueueTools/>{plan}
+      <div className="px-4 py-2.5 border-b border-white/[0.08] bg-white/[0.02] flex items-center gap-1.5">
         <button
           onClick={handleFreeVram}
-          className="flex-1 h-8 rounded-lg bg-white/6 hover:bg-white/10 border border-white/10 text-zinc-200 text-[11px] font-medium flex items-center justify-center gap-1 transition"
+          className="flex-1 h-8 rounded-lg bg-white/[0.06] hover:bg-white/10 border border-white/10 text-zinc-200 text-[11px] font-medium flex items-center justify-center gap-1 transition"
         >
           <Cpu className="w-3.5 h-3.5 text-emerald-400" />
           释放显存
@@ -197,7 +281,7 @@ export const RenderQueueDrawer: React.FC = () => {
         <button
           onClick={handleCancelAll}
           disabled={activeJobs.length === 0}
-          className="flex-1 h-8 rounded-lg bg-rose-500/12 hover:bg-rose-500/22 disabled:opacity-40 disabled:pointer-events-none border border-rose-500/25 text-rose-300 text-[11px] font-medium flex items-center justify-center gap-1 transition"
+          className="flex-1 h-8 rounded-lg bg-rose-500/[0.12] hover:bg-rose-500/[0.22] disabled:opacity-40 disabled:pointer-events-none border border-rose-500/25 text-rose-300 text-[11px] font-medium flex items-center justify-center gap-1 transition"
         >
           <Square className="w-3 h-3 fill-current" />
           全停 ({activeJobs.length})
@@ -206,7 +290,7 @@ export const RenderQueueDrawer: React.FC = () => {
           onClick={handleClearFinished}
           disabled={finishedCount === 0}
           title="清理已完成/已取消的历史队列记录"
-          className="h-8 px-2.5 rounded-lg bg-white/6 hover:bg-white/10 disabled:opacity-35 disabled:pointer-events-none border border-white/10 text-zinc-300 text-[11px] flex items-center justify-center"
+          className="h-8 px-2.5 rounded-lg bg-white/[0.06] hover:bg-white/10 disabled:opacity-35 disabled:pointer-events-none border border-white/10 text-zinc-300 text-[11px] flex items-center justify-center"
         >
           <Trash2 className="w-3.5 h-3.5" />
         </button>
@@ -229,15 +313,21 @@ export const RenderQueueDrawer: React.FC = () => {
             const meta = STATUS_META[job.status] || STATUS_META.queued;
             const linkedNode = nodes.find((n) => n.id === job.nodeId);
             const isActive = job.status === 'running' || job.status === 'queued';
-            const title = linkedNode?.title || `${job.kind === 'video' ? '视频' : '图片'}任务 (${job.id.slice(-5)})`;
+            const url=job.status==='completed'?job.result?.url:null;
+            const title = job.title || linkedNode?.title || `${job.kind === 'video' ? '视频' : '图片'}任务 (${job.id.slice(-5)})`;
             const pct = Math.max(0, Math.min(100, Math.round(job.progress || 0)));
 
             return (
               <div
                 key={job.id}
-                className="rounded-xl border border-white/10 bg-[#1a1a20]/90 p-3 hover:border-white/18 transition"
+                draggable={job.status==='queued'}
+                onDragStart={e=>{e.stopPropagation();e.dataTransfer.setData('application/x-qiyu-job',job.id)}}
+                onDragOver={e=>{e.stopPropagation();if(job.status==='queued')e.preventDefault()}}
+                onDrop={e=>{e.preventDefault();e.stopPropagation();const from=e.dataTransfer.getData('application/x-qiyu-job');if(from&&job.status==='queued')queueAction('move',from,job.id)}}
+                className="rounded-xl border border-white/10 bg-[#1a1a20]/90 p-3 hover:border-white/[0.18] transition"
               >
                 <div className="flex items-start justify-between gap-2">
+                  {url&&<OutputThumb key={url} url={url} video={job.kind==='video'}/>}
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
                       {job.status === 'running' && <Loader2 className="w-3.5 h-3.5 text-sky-400 animate-spin shrink-0" />}
@@ -254,13 +344,25 @@ export const RenderQueueDrawer: React.FC = () => {
                       >
                         {meta.label}
                       </span>
-                      {job.kind && <span className="uppercase">{job.kind}</span>}
+                      {!url&&job.kind && <span className="uppercase">{job.kind}</span>}
                       {job.chainId && (
                         <span className="px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-300">
                           长视频串行链
                         </span>
                       )}
-                      {job.status === 'running' && <span className="ml-auto font-mono text-sky-300">{pct}%</span>}
+                      {job.status === 'running' && (
+                        <span className="ml-auto font-mono tabular-nums text-sky-300">
+                          {pct}%
+                          {job.startedAt
+                            ? ` · ${formatElapsedClock(Math.max(0, Math.floor((nowMs - Date.parse(job.startedAt)) / 1000)))}`
+                            : ''}
+                        </span>
+                      )}
+                      {job.status === 'completed' && job.elapsedSec && (
+                        <span className="ml-auto font-mono tabular-nums text-emerald-300/90">
+                          {job.peakMB?<span title='任务期间第一张 NVIDIA 显卡总占用，每 2.5 秒采样'>峰值 {(job.peakMB/1024).toFixed(1)}G · </span>:null}耗时 {formatElapsedZh(job.elapsedSec)}
+                        </span>
+                      )}
                     </div>
                   </div>
 
@@ -269,11 +371,17 @@ export const RenderQueueDrawer: React.FC = () => {
                       <button
                         onClick={() => focusNode(linkedNode.id)}
                         title="定位到画布节点"
-                        className="w-6 h-6 rounded-md bg-white/5 hover:bg-white/12 text-zinc-300 flex items-center justify-center transition"
+                        className="w-6 h-6 rounded-md bg-white/5 hover:bg-white/[0.12] text-zinc-300 flex items-center justify-center transition"
                       >
                         <Crosshair className="w-3 h-3" />
                       </button>
                     )}
+                    <button className="text-xs text-zinc-400 hover:text-rose-300" onClick={async e=>{
+                      e.stopPropagation();
+                      if(job.status==='running'&&!confirm('停止并删除正在运行的任务？'))return;
+                      const r=await fetch('/api/queue/'+encodeURIComponent(job.id),{method:'DELETE'});
+                      if(!r.ok) alert('任务删除失败');
+                    }}>删除</button>
                     {isActive && (
                       <button
                         onClick={() => handleCancelJob(job.id)}
@@ -297,6 +405,9 @@ export const RenderQueueDrawer: React.FC = () => {
                   </div>
                 )}
 
+                {job.status==='queued'&&<button className="mt-2 text-xs text-sky-300" onClick={()=>queueAction('move',job.id)}>移到队首 · 可拖动任务排序</button>}
+                {job.status==='failed'&&job.retryable&&<button className="mt-2 text-xs text-sky-300" onClick={()=>queueAction('retry',job.id)}>重试任务</button>}
+                {job.result?.outputs&&job.result.outputs.length>1&&<div className="mt-2 flex flex-wrap gap-2">{job.result.outputs.map((f,i)=>f.url===url?null:f.mediaType==='audio'?<a key={i} href={f.url} target="_blank" rel="noreferrer">音频 {i+1}</a>:<OutputThumb key={f.url} url={f.url} video={f.mediaType==='video'}/>)}</div>}
                 {job.status === 'failed' && job.error && (
                   <div className="mt-2 text-[10px] text-rose-300/90 bg-rose-500/10 border border-rose-500/20 rounded-lg px-2 py-1.5 break-words">
                     {job.error}

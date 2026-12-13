@@ -1,3 +1,5 @@
+import { pipeline } from 'node:stream/promises';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
@@ -59,6 +61,225 @@ const MODEL_EXT_RE = /\.(safetensors|gguf|ckpt|pt|pth|bin|onnx)$/i;
 
 let cachedManagerMap = null;
 let cachedManagerAt = 0;
+let cachedModelMap = null;
+let cachedModelAt = 0;
+const remoteSizeCache = new Map(); // url -> { bytes: number | null, at: number }
+
+function parseSizeTextToBytes(raw) {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return Math.round(raw);
+  const s = String(raw || '').trim();
+  const m = s.match(/(\d+(?:\.\d+)?)\s*(tb|gb|mb|kb|b)\b/i);
+  if (!m) return null;
+  const val = Number(m[1]);
+  if (!Number.isFinite(val) || val <= 0) return null;
+  const unit = m[2].toLowerCase();
+  const mult =
+    unit === 'tb'
+      ? 1024 ** 4
+      : unit === 'gb'
+        ? 1024 ** 3
+        : unit === 'mb'
+          ? 1024 ** 2
+          : unit === 'kb'
+            ? 1024
+            : 1;
+  return Math.round(val * mult);
+}
+
+export function formatModelBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return null;
+  const gb = bytes / (1024 ** 3);
+  if (gb >= 1) {
+    return `${gb >= 10 ? gb.toFixed(1) : gb.toFixed(2)} GB`;
+  }
+  const mb = bytes / (1024 ** 2);
+  if (mb >= 1) {
+    return `${Math.round(mb)} MB`;
+  }
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+async function getManagerModelMap() {
+  if (cachedModelMap && Date.now() - cachedModelAt < 24 * 60 * 60 * 1000) {
+    return cachedModelMap;
+  }
+  const urls = [
+    'https://raw.githubusercontent.com/ltdrdata/ComfyUI-Manager/main/model-list.json',
+    'https://cdn.jsdelivr.net/gh/ltdrdata/ComfyUI-Manager@main/model-list.json',
+  ];
+  for (const url of urls) {
+    try {
+      const r = await fetch(url, { signal: AbortSignal.timeout(4500) });
+      if (!r.ok) continue;
+      const json = await r.json();
+      const map = new Map();
+      const list = Array.isArray(json?.models) ? json.models : [];
+      for (const item of list) {
+        const fname = String(item?.filename || '').trim();
+        if (!fname) continue;
+        const key = fname.toLowerCase();
+        if (map.has(key)) continue;
+        const sizeBytes = parseSizeTextToBytes(item?.size);
+        map.set(key, {
+          filename: fname,
+          url: typeof item?.url === 'string' && /^https:\/\//i.test(item.url) ? item.url : null,
+          sizeBytes,
+          sizeText: typeof item?.size === 'string' ? item.size.trim() : null,
+          savePath: typeof item?.save_path === 'string' ? item.save_path.trim() : null,
+        });
+      }
+      cachedModelMap = map;
+      cachedModelAt = Date.now();
+      return map;
+    } catch {
+      // try next mirror
+    }
+  }
+  return new Map();
+}
+
+export async function probeRemoteModelSize(rawUrl) {
+  const url = String(rawUrl || '').trim();
+  if (!/^https:\/\//i.test(url)) return null;
+
+  const cached = remoteSizeCache.get(url);
+  if (cached && Date.now() - cached.at < 6 * 60 * 60 * 1000) {
+    return cached.bytes;
+  }
+
+  let foundBytes = null;
+  const headers = { 'User-Agent': 'Qiyu-Studio/1.1' };
+
+  try {
+    const headRes = await fetch(url, {
+      method: 'HEAD',
+      redirect: 'follow',
+      headers,
+      signal: AbortSignal.timeout(3500),
+    });
+    if (headRes.ok) {
+      const linked = Number(headRes.headers.get('x-linked-size') || 0);
+      const cl = Number(headRes.headers.get('content-length') || 0);
+      const best = linked > 1024 ? linked : cl > 1024 ? cl : 0;
+      if (best > 0) foundBytes = best;
+    }
+  } catch {
+    // fall through to range GET probe
+  }
+
+  if (!foundBytes) {
+    try {
+      const rangeRes = await fetch(url, {
+        method: 'GET',
+        redirect: 'follow',
+        headers: { ...headers, Range: 'bytes=0-0' },
+        signal: AbortSignal.timeout(3500),
+      });
+      const linked = Number(rangeRes.headers.get('x-linked-size') || 0);
+      const cr = String(rangeRes.headers.get('content-range') || '');
+      const crMatch = cr.match(/\/(\d+)$/);
+      const totalFromRange = crMatch ? Number(crMatch[1]) : 0;
+      const cl = rangeRes.status === 200 ? Number(rangeRes.headers.get('content-length') || 0) : 0;
+      try {
+        await rangeRes.body?.cancel();
+      } catch {}
+      const best =
+        linked > 1024
+          ? linked
+          : totalFromRange > 1024
+            ? totalFromRange
+            : cl > 1024
+              ? cl
+              : 0;
+      if (best > 0) foundBytes = best;
+    } catch {
+      // ignore network error
+    }
+  }
+
+  remoteSizeCache.set(url, { bytes: foundBytes, at: Date.now() });
+  return foundBytes;
+}
+
+const KNOWN_MODEL_ESTIMATES_MB = [
+  [/^ae\.safetensors$/i, 335],
+  [/^clip_l\.safetensors$/i, 246],
+  [/^clip_g\.safetensors$/i, 1390],
+  [/t5xxl_fp8/i, 4890],
+  [/t5xxl_fp16/i, 9780],
+  [/umt5_xxl_fp8/i, 6740],
+  [/umt5_xxl_fp16/i, 11350],
+  [/flux1[-_.]?(dev|schnell).*fp8/i, 11900],
+  [/flux1[-_.]?(dev|schnell)/i, 23800],
+  [/seedvr2.*7b.*fp8.*mixed/i, 8150],
+  [/seedvr2.*7b.*fp8/i, 7400],
+  [/seedvr2.*7b.*fp16/i, 14600],
+  [/seedvr2.*3b.*fp8/i, 3450],
+  [/seedvr2.*3b.*fp16/i, 6750],
+  [/ema_vae_fp16/i, 505],
+  [/ema_vae_fp32/i, 1010],
+  [/qwen_?2\.5_?vl_?7b.*fp8/i, 8300],
+  [/qwen_?3.*9b.*fp8/i, 9600],
+  [/^(?!.*(lightning|lora|vae)).*qwen[-_]?image.*(fp8|e4m3|e5m2|int8)/i, 20890],
+  [/^(?!.*(lightning|lora|vae)).*qwen[-_]?image.*(bf16|fp16)/i, 41780],
+  [/^(?!.*(lightning|lora|vae)).*qwen[-_]?image.*q8/i, 22320],
+  [/^(?!.*(lightning|lora|vae)).*qwen[-_]?image.*(q4|int4|nf4)/i, 12100],
+  [/qwen[-_]?image.*vae/i, 254],
+  [/minimax_h3.*int8/i, 13200],
+  [/moss_image.*int8/i, 5160],
+  [/(4x[-_]?ultrasharp|realesrgan|esrgan|nmkd|swinir|omnisr|remacri)/i, 67],
+  [/sam_vit_h/i, 2560],
+  [/sam_vit_b/i, 375],
+  [/groundingdino_swint/i, 694],
+  [/control_v11|controlnet.*sd15/i, 1450],
+  [/controlnet.*sdxl|controlnet.*union/i, 2500],
+];
+
+export function estimateModelSizeFromFilename(filename, targetDir = '') {
+  const name = String(filename || '').trim();
+  if (!name) return null;
+
+  for (const [re, mb] of KNOWN_MODEL_ESTIMATES_MB) {
+    if (re.test(name)) {
+      return Math.round(mb * 1024 * 1024);
+    }
+  }
+
+  // Generic parameter-count + quantization math (e.g. 7b_fp8, 14B_Q4_K_M, 1.3b_bf16)
+  const paramMatch = name.match(/(?:^|[_\-.\s])(\d+(?:\.\d+)?)b(?=[_\-.\s]|$)/i);
+  if (paramMatch) {
+    const billions = Number(paramMatch[1]);
+    if (Number.isFinite(billions) && billions >= 0.3 && billions <= 120) {
+      const lower = name.toLowerCase();
+      let bytesPerParam = 2.0; // default fp16/bf16
+      if (/fp32|f32/.test(lower)) bytesPerParam = 4.0;
+      else if (/fp8.*mixed|mixed.*fp16/.test(lower)) bytesPerParam = 1.18;
+      else if (/fp8|e4m3|e5m2|int8|q8/.test(lower)) bytesPerParam = 1.05;
+      else if (/q6/.test(lower)) bytesPerParam = 0.82;
+      else if (/q5/.test(lower)) bytesPerParam = 0.70;
+      else if (/int4|nf4|fp4|nvfp4|q4|iq4/.test(lower)) bytesPerParam = 0.58;
+      else if (/q3|iq3/.test(lower)) bytesPerParam = 0.48;
+      else if (/q2|iq2/.test(lower)) bytesPerParam = 0.38;
+      else if (/fp16|bf16|f16/.test(lower)) bytesPerParam = 2.0;
+      return Math.round(billions * bytesPerParam * 1024 ** 3);
+    }
+  }
+
+  // Video / Image VAEs without parameter counts
+  if (targetDir === 'vae' || /(^|[_\-.])vae([_\-.]|$)/i.test(name)) {
+    const lower = name.toLowerCase();
+    if (/video|wan|hunyuan|ltx|minimax|mochi|cogvideo|seedvr|ema_vae/.test(lower)) {
+      return Math.round((/fp32|f32/.test(lower) ? 1000 : 500) * 1024 * 1024);
+    }
+    return Math.round((/fp32|f32/.test(lower) ? 670 : 335) * 1024 * 1024);
+  }
+
+  if (targetDir === 'upscale_models') {
+    return Math.round(67 * 1024 * 1024);
+  }
+
+  return null;
+}
 
 async function getManagerNodeMap() {
   if (cachedManagerMap && Date.now() - cachedManagerAt < 24 * 60 * 60 * 1000) {
@@ -251,7 +472,60 @@ export async function inspectWorkflowDeps(workflow, comfyBridge) {
       });
     }
   }
-  const missingModels = Array.from(missingModelsMap.values());
+  const rawMissingModels = Array.from(missingModelsMap.values());
+  const managerModelMap = rawMissingModels.length > 0 ? await getManagerModelMap() : new Map();
+
+  // Enrich each missing model with 3-tier size resolution (exact HEAD/Range -> official catalog -> parameter estimate)
+  const missingModels = await Promise.all(
+    rawMissingModels.map(async (item) => {
+      const cat = managerModelMap.get(item.filename.toLowerCase()) || null;
+      const resolvedUrl = item.url || cat?.url || null;
+
+      let sizeBytes = null;
+      let sizeSource = 'unknown';
+
+      if (resolvedUrl) {
+        const probed = await probeRemoteModelSize(resolvedUrl);
+        if (probed && probed > 0) {
+          sizeBytes = probed;
+          sizeSource = 'exact';
+        }
+      }
+
+      if (!sizeBytes && cat?.sizeBytes) {
+        sizeBytes = cat.sizeBytes;
+        sizeSource = 'catalog';
+      }
+
+      if (!sizeBytes) {
+        const est = estimateModelSizeFromFilename(item.filename, item.targetDir);
+        if (est && est > 0) {
+          sizeBytes = est;
+          sizeSource = 'estimated';
+        }
+      }
+
+      const formatted = sizeBytes ? formatModelBytes(sizeBytes) : null;
+      const sizeLabel = !formatted
+        ? null
+        : sizeSource === 'estimated'
+          ? `约 ${formatted}`
+          : formatted;
+
+      return {
+        ...item,
+        url: resolvedUrl,
+        sizeBytes,
+        sizeLabel,
+        sizeSource,
+      };
+    })
+  );
+
+  const totalMissingModelBytes = missingModels.reduce((acc, m) => acc + (m.sizeBytes || 0), 0);
+  const unknownModelSizeCount = missingModels.filter((m) => !m.sizeBytes).length;
+  const hasEstimatedModelSizes = missingModels.some((m) => m.sizeSource === 'estimated');
+  const totalMissingModelSizeLabel = totalMissingModelBytes > 0 ? formatModelBytes(totalMissingModelBytes) : null;
 
   return {
     comfyConnected,
@@ -263,6 +537,10 @@ export async function inspectWorkflowDeps(workflow, comfyBridge) {
     missingPlugins,
     unmappedNodes,
     missingModels,
+    totalMissingModelBytes,
+    totalMissingModelSizeLabel,
+    unknownModelSizeCount,
+    hasEstimatedModelSizes,
   };
 }
 
@@ -326,7 +604,7 @@ export async function installComfyPlugins(repoUrls = []) {
   return { ok: results.some((r) => r.status !== 'failed'), results };
 }
 
-export async function downloadModelFile({ url, filename, targetDir = 'diffusion_models' }) {
+export async function downloadModelFile({ url, filename, targetDir = 'diffusion_models', resume = true }) {
   const cleanUrl = String(url || '').trim();
   if (!/^https:\/\//i.test(cleanUrl)) {
     throw new Error('仅支持安全的 HTTPS 模型直链下载');
@@ -347,29 +625,85 @@ export async function downloadModelFile({ url, filename, targetDir = 'diffusion_
   const destDir = path.join(baseModelsRoot, safeSub || 'diffusion_models');
   fs.mkdirSync(destDir, { recursive: true });
   const destPath = path.join(destDir, safeName);
-  const partPath = `${destPath}.part`;
+  const partPath = resume ? `${destPath}.qiyu.part` : `${destPath}.${randomUUID()}.part`;
 
-  const res = await fetch(cleanUrl, { signal: AbortSignal.timeout(30 * 60 * 1000) });
+  let existingBytes = 0;
+  if (resume && fs.existsSync(partPath)) {
+    try {
+      existingBytes = fs.statSync(partPath).size;
+    } catch {
+      existingBytes = 0;
+    }
+  }
+
+  const fetchWithRange = async (offset) => {
+    const headers = offset > 0 ? { Range: `bytes=${offset}-` } : undefined;
+    return fetch(cleanUrl, {
+      ...(headers ? { headers } : {}),
+      signal: AbortSignal.timeout(30 * 60 * 1000),
+    });
+  };
+
+  let res = await fetchWithRange(existingBytes);
+  if (existingBytes > 0 && res.status === 416) {
+    // Stale partial file exceeds remote size: reset and retry from byte 0
+    if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
+    existingBytes = 0;
+    res = await fetchWithRange(0);
+  }
   if (!res.ok || !res.body) {
     throw new Error(`下载失败: HTTP ${res.status}`);
   }
 
-  const fileStream = fs.createWriteStream(partPath);
+  const resumedFromBytes = existingBytes > 0 && res.status === 206 ? existingBytes : 0;
+  const writeFlags = resumedFromBytes > 0 ? 'a' : 'w';
   let bytes = 0;
-  for await (const chunk of res.body) {
-    bytes += chunk.length;
-    fileStream.write(chunk);
+  let discardPart = false;
+  try {
+    if (/text\/html/i.test(res.headers.get('content-type') || '')) {
+      discardPart = true;
+      throw Error('下载地址返回网页，请检查模型直链');
+    }
+    await pipeline(res.body, fs.createWriteStream(partPath, { flags: writeFlags }));
+    bytes = fs.statSync(partPath).size;
+    if (!bytes) {
+      discardPart = true;
+      throw Error('下载文件为空');
+    }
+    if (/\.safetensors$/i.test(safeName)) {
+      const fd = fs.openSync(partPath, 'r');
+      try {
+        const prefix = Buffer.alloc(9);
+        fs.readSync(fd, prefix, 0, 9, 0);
+        const size = Number(prefix.readBigUInt64LE());
+        if (prefix[8] !== 123 || size < 2 || size > 100000000 || size + 8 > bytes) {
+          discardPart = true;
+          throw Error('不是有效的 safetensors 文件');
+        }
+        const header = Buffer.alloc(size);
+        fs.readSync(fd, header, 0, size, 8);
+        let end = 0;
+        for (const tensor of Object.values(JSON.parse(header.toString()))) {
+          end = Math.max(end, Number(tensor?.data_offsets?.[1] || 0));
+        }
+        if (!end || end + size + 8 !== bytes) {
+          discardPart = true;
+          throw Error('模型数据长度不符，请重新下载');
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+    fs.renameSync(partPath, destPath);
+  } catch (e) {
+    if ((discardPart || !resume) && fs.existsSync(partPath)) fs.unlinkSync(partPath);
+    throw e;
   }
-  await new Promise((resolve, reject) => {
-    fileStream.on('finish', resolve);
-    fileStream.on('error', reject);
-    fileStream.end();
-  });
-  fs.renameSync(partPath, destPath);
   return {
     ok: true,
     filename: safeName,
     destPath,
     sizeMB: Number((bytes / (1024 * 1024)).toFixed(1)),
+    resumedFromBytes,
   };
 }

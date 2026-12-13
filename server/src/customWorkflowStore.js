@@ -189,6 +189,7 @@ export async function convertUiWorkflowToApi(uiJson, comfyBridge) {
 
   const apiGraph = {};
   const embeddedModels = [];
+  const widgetIndexMap = {};
   for (const n of execNodes) {
     if (Array.isArray(n.properties?.models)) {
       for (const m of n.properties.models) {
@@ -232,16 +233,22 @@ export async function convertUiWorkflowToApi(uiJson, comfyBridge) {
         ...Object.entries(info.input.optional || {}),
       ];
       let wi = 0;
+      const nodeWidgetIdx = {};
       for (const [inputName, inputDef] of orderedDefs) {
         if (!isWidgetSpec(inputDef)) continue;
         if (wi >= wv.length) break;
+        const slotIdx = wi;
         const val = wv[wi++];
         if (!linkedInputNames.has(inputName) && val !== undefined) {
           apiInputs[inputName] = val;
+          nodeWidgetIdx[inputName] = slotIdx;
         }
         if (hasControlAfterGenerate(inputName, inputDef) && wi < wv.length && CONTROL_AFTER_GEN_VALUES.has(String(wv[wi]))) {
           wi += 1;
         }
+      }
+      if (Object.keys(nodeWidgetIdx).length > 0) {
+        widgetIndexMap[idStr] = nodeWidgetIdx;
       }
     }
 
@@ -256,7 +263,38 @@ export async function convertUiWorkflowToApi(uiJson, comfyBridge) {
     throw new Error('未能从该画布 JSON 中提取到可执行节点');
   }
 
-  return { promptGraph: apiGraph, convertedFromUi: true, missingNodes, embeddedModels };
+  return { promptGraph: apiGraph, convertedFromUi: true, missingNodes, embeddedModels, widgetIndexMap };
+}
+
+/**
+ * Sync updated primitive values from promptGraph back into a preserved ComfyUI LiteGraph UI JSON,
+ * keeping all node coordinates (pos), sizes, groups, links, extra metadata, and Note/Reroute nodes intact.
+ */
+export function syncUiGraphWithPromptGraph(uiGraph, promptGraph, widgetIndexMap = null) {
+  if (!isUiWorkflowGraph(uiGraph)) return promptGraph;
+  const cloned = JSON.parse(JSON.stringify(uiGraph));
+  const nodes = Array.isArray(cloned.nodes) ? cloned.nodes : [];
+  for (const node of nodes) {
+    if (!node || node.id === undefined) continue;
+    const idStr = String(node.id);
+    const apiNode = promptGraph?.[idStr];
+    if (!apiNode || !apiNode.inputs || typeof apiNode.inputs !== 'object') continue;
+    const wv = node.widgets_values;
+    if (wv && !Array.isArray(wv) && typeof wv === 'object') {
+      for (const [k, v] of Object.entries(apiNode.inputs)) {
+        if (isPrimitiveInput(v) && Object.hasOwn(wv, k)) {
+          wv[k] = v;
+        }
+      }
+    } else if (Array.isArray(wv) && widgetIndexMap && widgetIndexMap[idStr]) {
+      for (const [k, idx] of Object.entries(widgetIndexMap[idStr])) {
+        if (Number.isInteger(idx) && idx >= 0 && idx < wv.length && isPrimitiveInput(apiNode.inputs[k])) {
+          wv[idx] = apiNode.inputs[k];
+        }
+      }
+    }
+  }
+  return cloned;
 }
 
 export function analyzeComfyApiWorkflow(rawJson) {
@@ -411,6 +449,323 @@ export function analyzeComfyApiWorkflow(rawJson) {
   };
 }
 
+function pathBaseLower(p = '') {
+  return (String(p).replace(/\\/g, '/').split('/').pop() || '').toLowerCase();
+}
+
+function matchAvailableModel(rawVal, list) {
+  if (typeof rawVal !== 'string' || !rawVal.trim() || !Array.isArray(list) || list.length === 0) return null;
+  if (list.includes(rawVal)) return rawVal;
+  const normTarget = rawVal.replace(/\\/g, '/').toLowerCase();
+  const slashMatch = list.find((item) => String(item).replace(/\\/g, '/').toLowerCase() === normTarget);
+  if (slashMatch) return slashMatch;
+  const baseTarget = pathBaseLower(rawVal);
+  if (!baseTarget) return null;
+  const baseMatch = list.find((item) => pathBaseLower(item) === baseTarget);
+  return baseMatch || null;
+}
+
+export function remapGraphModels(graph, availableModels) {
+  if (!graph || typeof graph !== 'object' || !availableModels || typeof availableModels !== 'object') {
+    return [];
+  }
+  const remapped = [];
+  for (const [nodeId, node] of Object.entries(graph)) {
+    if (!node || typeof node !== 'object' || !node.inputs || typeof node.inputs !== 'object') continue;
+    const cls = String(node.class_type || '');
+    for (const [field, val] of Object.entries(node.inputs)) {
+      if (typeof val !== 'string' || !val.trim()) continue;
+      let pool = null;
+      if (field === 'ckpt_name') {
+        pool = availableModels.checkpoints;
+      } else if (field === 'unet_name') {
+        pool = /gguf/i.test(cls)
+          ? [...(availableModels.ggufUnets || []), ...(availableModels.unets || [])]
+          : [...(availableModels.unets || []), ...(availableModels.ggufUnets || [])];
+      } else if (field === 'clip_name' || field === 'clip_name1' || field === 'clip_name2' || field === 'clip_name3') {
+        pool = availableModels.clips;
+      } else if (field === 'vae_name') {
+        pool = availableModels.vaes;
+      } else if (field === 'lora_name') {
+        pool = availableModels.loras;
+      }
+      if (!pool || pool.length === 0) continue;
+      const matched = matchAvailableModel(val, pool);
+      if (matched && matched !== val) {
+        node.inputs[field] = matched;
+        remapped.push({ nodeId, field, from: val, to: matched });
+      }
+    }
+  }
+  return remapped;
+}
+
+function pickPreferredModel(list = [], regexList = []) {
+  if (!Array.isArray(list) || list.length === 0) return '';
+  for (const re of regexList) {
+    const found = list.find((item) => re.test(String(item)));
+    if (found) return found;
+  }
+  return list[0] || '';
+}
+
+export function buildStarterWorkflowForModel({
+  modelType = 'checkpoint',
+  modelName,
+  clipName,
+  clipName2,
+  vaeName,
+  availableModels = {},
+  label,
+  isCloud = false,
+} = {}) {
+  const cleanModel = String(modelName || '').trim();
+  if (!cleanModel) {
+    throw new Error('请选择要生成工作流的模型文件名');
+  }
+  const baseNoExt = (cleanModel.replace(/\\/g, '/').split('/').pop() || cleanModel).replace(/\.(safetensors|ckpt|gguf|pt|pth|bin)$/i, '');
+  const shortLabel = String(label || `${isCloud ? '云端·' : ''}${baseNoExt}`).trim().slice(0, 44);
+  const low = cleanModel.toLowerCase();
+  const isFlux = /flux|krea/i.test(low);
+  const isTurbo = /turbo|lightning|lcm|hyper|schnell|distill/i.test(low);
+  const isQwen = /qwen/i.test(low);
+  const isLumina = /z[_-]?image|lumina/i.test(low);
+  const isSd3 = /sd3/i.test(low);
+  const isXl = /xl|pony|illustrious|noob|juggernaut|animagine/i.test(low);
+
+  if (modelType === 'checkpoint') {
+    const steps = isTurbo ? 8 : isFlux ? 20 : isXl ? 25 : 24;
+    const cfg = isFlux ? 1.0 : isTurbo ? 2.0 : isXl ? 6.5 : 7.0;
+    const samplerName = isXl && !isTurbo ? 'dpmpp_2m' : 'euler';
+    const scheduler = isFlux ? 'simple' : isTurbo ? 'sgm_uniform' : isXl ? 'karras' : 'normal';
+    const width = isFlux || isXl || isTurbo ? 1024 : 768;
+    const height = width;
+
+    const promptGraph = {
+      '1': {
+        class_type: 'CheckpointLoaderSimple',
+        inputs: { ckpt_name: cleanModel },
+        _meta: { title: 'Load Checkpoint' },
+      },
+      '2': {
+        class_type: 'CLIPTextEncode',
+        inputs: {
+          text: 'masterpiece, best quality, cinematic lighting, ultra detailed',
+          clip: ['1', 1],
+        },
+        _meta: { title: 'Positive Prompt' },
+      },
+      '3': {
+        class_type: 'CLIPTextEncode',
+        inputs: {
+          text: 'worst quality, low quality, blurry, watermark, deformed',
+          clip: ['1', 1],
+        },
+        _meta: { title: 'Negative Prompt' },
+      },
+      '4': {
+        class_type: 'EmptyLatentImage',
+        inputs: { width, height, batch_size: 1 },
+        _meta: { title: 'Empty Latent Image' },
+      },
+      '5': {
+        class_type: 'KSampler',
+        inputs: {
+          model: ['1', 0],
+          positive: ['2', 0],
+          negative: ['3', 0],
+          latent_image: ['4', 0],
+          seed: 42,
+          steps,
+          cfg,
+          sampler_name: samplerName,
+          scheduler,
+          denoise: 1,
+        },
+        _meta: { title: 'KSampler' },
+      },
+      '6': {
+        class_type: 'VAEDecode',
+        inputs: { samples: ['5', 0], vae: ['1', 2] },
+        _meta: { title: 'VAE Decode' },
+      },
+      '7': {
+        class_type: 'SaveImage',
+        inputs: { images: ['6', 0], filename_prefix: 'QiyuStudio_Cloud' },
+        _meta: { title: 'Save Image' },
+      },
+    };
+
+    return {
+      kind: 'image',
+      label: shortLabel,
+      tag: isCloud ? '云端直连' : 'Checkpoint',
+      desc: `自动绑定已安装 Checkpoint「${cleanModel}」，无需上传本地模型`,
+      defaultSteps: steps,
+      sourceModelKey: `checkpoint:${cleanModel}`,
+      promptGraph,
+      mappings: {
+        prompt: { nodeId: '2', field: 'text' },
+        negativePrompt: { nodeId: '3', field: 'text' },
+        seed: { nodeId: '5', field: 'seed' },
+        steps: { nodeId: '5', field: 'steps' },
+        width: { nodeId: '4', field: 'width' },
+        height: { nodeId: '4', field: 'height' },
+      },
+    };
+  }
+
+  // UNET / GGUF diffusion model
+  const clips = Array.isArray(availableModels?.clips) ? availableModels.clips : [];
+  const vaes = Array.isArray(availableModels?.vaes) ? availableModels.vaes : [];
+  const supportedNodes = availableModels?.supportedNodes || {};
+
+  const chosenVae =
+    vaeName ||
+    pickPreferredModel(
+      vaes,
+      isQwen
+        ? [/qwen.*vae/i, /ae\.safetensors/i]
+        : isFlux || isLumina
+          ? [/^ae\.safetensors$/i, /\/ae\.safetensors$/i, /flux.*vae/i, /ae\b/i]
+          : [/sdxl.*vae|vae-ft-mse/i]
+    );
+  if (!chosenVae) {
+    throw new Error('当前 ComfyUI 未检测到可用的 VAE 文件，无法为该 UNET 模型自动组装工作流');
+  }
+
+  const t5Clip = clips.find((c) => /t5/i.test(c));
+  const clipL = clips.find((c) => /clip_l/i.test(c));
+  const useDualFlux =
+    isFlux &&
+    !clipName &&
+    Boolean(t5Clip && clipL) &&
+    supportedNodes.DualCLIPLoader !== false;
+
+  const chosenClip1 =
+    clipName ||
+    (useDualFlux
+      ? t5Clip
+      : pickPreferredModel(
+          clips,
+          isQwen
+            ? [/qwen/i]
+            : isLumina
+              ? [/qwen|gemma/i]
+              : isFlux
+                ? [/t5/i, /clip_l/i]
+                : [/clip|t5|qwen/i]
+        ));
+  if (!chosenClip1) {
+    throw new Error('当前 ComfyUI 未检测到可用的文本编码器 (CLIP/T5/Qwen)，无法为该 UNET 模型自动组装工作流');
+  }
+
+  const clipType = isQwen ? 'qwen_image' : isLumina ? 'lumina2' : isFlux ? 'flux' : isSd3 ? 'sd3' : 'stable_diffusion';
+  const steps = isTurbo ? 8 : isLumina ? 9 : 20;
+  const cfg = isFlux || isLumina ? 1.0 : isQwen ? 4.0 : isSd3 ? 4.5 : 5.0;
+  const latentClass = (isFlux || isQwen || isLumina || isSd3) && supportedNodes.EmptySD3LatentImage ? 'EmptySD3LatentImage' : 'EmptyLatentImage';
+
+  const loaderNode =
+    modelType === 'gguf'
+      ? { class_type: 'UnetLoaderGGUF', inputs: { unet_name: cleanModel }, _meta: { title: 'Load GGUF UNET' } }
+      : { class_type: 'UNETLoader', inputs: { unet_name: cleanModel, weight_dtype: 'default' }, _meta: { title: 'Load Diffusion Model' } };
+
+  const clipNode =
+    useDualFlux || (clipName && clipName2)
+      ? {
+          class_type: 'DualCLIPLoader',
+          inputs: {
+            clip_name1: chosenClip1,
+            clip_name2: clipName2 || clipL,
+            type: isFlux ? 'flux' : 'sdxl',
+          },
+          _meta: { title: 'DualCLIPLoader' },
+        }
+      : {
+          class_type: 'CLIPLoader',
+          inputs: {
+            clip_name: chosenClip1,
+            type: clipType,
+          },
+          _meta: { title: 'CLIPLoader' },
+        };
+
+  const promptGraph = {
+    '1': loaderNode,
+    '2': clipNode,
+    '3': {
+      class_type: 'VAELoader',
+      inputs: { vae_name: chosenVae },
+      _meta: { title: 'Load VAE' },
+    },
+    '4': {
+      class_type: 'CLIPTextEncode',
+      inputs: {
+        text: 'masterpiece, cinematic lighting, ultra detailed',
+        clip: ['2', 0],
+      },
+      _meta: { title: 'Positive Prompt' },
+    },
+    '5': {
+      class_type: 'CLIPTextEncode',
+      inputs: {
+        text: isFlux || isLumina ? '' : 'blurry, low quality, worst quality, deformed',
+        clip: ['2', 0],
+      },
+      _meta: { title: 'Negative Prompt' },
+    },
+    '6': {
+      class_type: latentClass,
+      inputs: { width: 1024, height: 1024, batch_size: 1 },
+      _meta: { title: 'Empty Latent' },
+    },
+    '7': {
+      class_type: 'KSampler',
+      inputs: {
+        model: ['1', 0],
+        positive: ['4', 0],
+        negative: ['5', 0],
+        latent_image: ['6', 0],
+        seed: 42,
+        steps,
+        cfg,
+        sampler_name: 'euler',
+        scheduler: 'simple',
+        denoise: 1,
+      },
+      _meta: { title: 'KSampler' },
+    },
+    '8': {
+      class_type: 'VAEDecode',
+      inputs: { samples: ['7', 0], vae: ['3', 0] },
+      _meta: { title: 'VAE Decode' },
+    },
+    '9': {
+      class_type: 'SaveImage',
+      inputs: { images: ['8', 0], filename_prefix: 'QiyuStudio_Cloud' },
+      _meta: { title: 'Save Image' },
+    },
+  };
+
+  return {
+    kind: 'image',
+    label: shortLabel,
+    tag: isCloud ? '云端直连' : modelType === 'gguf' ? 'GGUF' : 'UNET',
+    desc: `自动绑定已安装主模型「${cleanModel}」+ CLIP + VAE，无需上传本地权重`,
+    defaultSteps: steps,
+    sourceModelKey: `${modelType}:${cleanModel}`,
+    promptGraph,
+    mappings: {
+      prompt: { nodeId: '4', field: 'text' },
+      negativePrompt: { nodeId: '5', field: 'text' },
+      seed: { nodeId: '7', field: 'seed' },
+      steps: { nodeId: '7', field: 'steps' },
+      width: { nodeId: '6', field: 'width' },
+      height: { nodeId: '6', field: 'height' },
+    },
+  };
+}
+
 export class CustomWorkflowStore {
   constructor(dataDir) {
     this.dataDir = dataDir;
@@ -431,7 +786,7 @@ export class CustomWorkflowStore {
     }
   }
 
-  saveDisk() {
+  saveDisk(strict=false) {
     try {
       fs.mkdirSync(this.dataDir, { recursive: true });
       const tmp = `${this.filePath}.tmp`;
@@ -441,8 +796,8 @@ export class CustomWorkflowStore {
         'utf8'
       );
       fs.renameSync(tmp, this.filePath);
-    } catch {
-      // non-fatal
+    } catch(e) {
+      if(strict)throw e;
     }
   }
 
@@ -458,9 +813,24 @@ export class CustomWorkflowStore {
       nodeCount: w.nodeCount || Object.keys(w.promptGraph || {}).length,
       mappings: w.mappings || {},
       nodes: w.nodes || [],
+      sourceRemotePath: w.sourceRemotePath || undefined,
+      sourceModelKey: w.sourceModelKey || undefined,
+      hasUiLayout: Boolean(w.uiGraph),
       createdAt: w.createdAt,
       updatedAt: w.updatedAt,
     };
+  }
+
+  findByRemotePath(relPath) {
+    if (!relPath) return null;
+    const norm = String(relPath).replace(/\\/g, '/').trim().toLowerCase();
+    return this.workflows.find((w) => String(w.sourceRemotePath || '').replace(/\\/g, '/').trim().toLowerCase() === norm) || null;
+  }
+
+  findBySourceModelKey(modelKey) {
+    if (!modelKey) return null;
+    const norm = String(modelKey).trim().toLowerCase();
+    return this.workflows.find((w) => String(w.sourceModelKey || '').trim().toLowerCase() === norm) || null;
   }
 
   list() {
@@ -507,26 +877,33 @@ export class CustomWorkflowStore {
       embeddedModels: Array.isArray(payload.embeddedModels)
         ? payload.embeddedModels
         : existing?.embeddedModels || [],
+      sourceRemotePath: payload.sourceRemotePath !== undefined ? String(payload.sourceRemotePath || '') : existing?.sourceRemotePath || '',
+      sourceModelKey: payload.sourceModelKey !== undefined ? String(payload.sourceModelKey || '') : existing?.sourceModelKey || '',
+      uiGraph: payload.uiGraph !== undefined ? payload.uiGraph : existing?.uiGraph || null,
+      uiWidgetMap: payload.uiWidgetMap !== undefined ? payload.uiWidgetMap : existing?.uiWidgetMap || null,
       promptGraph,
       createdAt: existing ? existing.createdAt : now,
       updatedAt: now,
     };
 
+    const beforeWrite = this.workflows;
     if (existing) {
       this.workflows = this.workflows.map((w) => (w.id === existing.id ? record : w));
     } else {
-      this.workflows.unshift(record);
+      this.workflows = [record, ...this.workflows];
     }
-    this.saveDisk();
+    try { this.saveDisk(true); }
+    catch (error) { this.workflows = beforeWrite; throw error; }
     return this.serializeSummary(record);
   }
 
-  remove(id) {
+  remove(id,strict=false) {
+    const original=this.workflows;
     const cleanId = String(id).startsWith('custom:') ? String(id).slice('custom:'.length) : String(id);
     const before = this.workflows.length;
     this.workflows = this.workflows.filter((w) => w.id !== cleanId);
     if (this.workflows.length !== before) {
-      this.saveDisk();
+      try{this.saveDisk(strict)}catch(e){this.workflows=original;throw e}
       return true;
     }
     return false;
@@ -547,6 +924,7 @@ export class CustomWorkflowStore {
         defaultSteps: w.defaultSteps,
         mappings: w.mappings,
         promptGraph: w.promptGraph,
+        ...(w.uiGraph ? { uiGraph: w.uiGraph, uiWidgetMap: w.uiWidgetMap || null } : {}),
       })),
     };
   }
@@ -583,13 +961,14 @@ export class CustomWorkflowStore {
     return imported;
   }
 
-  buildPrompt(idOrPreset, spec = {}) {
+  buildPrompt(idOrPreset, spec = {}, availableModels = null) {
     const wf = this.getByIdOrPreset(idOrPreset);
     if (!wf) {
       throw new Error(`未找到自定义工作流 (${idOrPreset})，可能已被删除`);
     }
 
     const graph = JSON.parse(JSON.stringify(wf.promptGraph));
+    const remappedModels = availableModels ? remapGraphModels(graph, availableModels) : [];
     const m = wf.mappings || {};
 
     const setMapped = (mapping, value) => {
@@ -634,6 +1013,7 @@ export class CustomWorkflowStore {
         height,
         steps: Math.round(stepsVal),
         durationSec: Number(spec.duration || 5),
+        ...(remappedModels.length > 0 ? { remappedModels } : {}),
       },
     };
   }

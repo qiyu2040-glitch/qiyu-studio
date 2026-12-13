@@ -78,11 +78,11 @@ export const VideoToolsModal: React.FC = () => {
   useEffect(() => {
     if (modal.open) {
       setTab(modal.initialTab || 'keyframes');
-      const fallback = modal.videoUrl || videoCandidates[0]?.url || '';
+      const fallback = modal.videoUrl || (videoCandidates.length===1 ? videoCandidates[0].url : '');
       setSelectedUrl(fallback);
       setFrames([]);
     }
-  }, [modal.open, modal.initialTab, modal.videoUrl, videoCandidates]);
+  }, [modal.open, modal.initialTab, modal.videoUrl]);
 
   useEffect(() => {
     if (!modal.open) return;
@@ -196,7 +196,7 @@ export const VideoToolsModal: React.FC = () => {
       }}
     >
       <div
-        className="w-[780px] max-w-[95vw] max-h-[88vh] rounded-2xl border border-white/12 bg-[#141418] shadow-[0_30px_90px_rgba(0,0,0,0.85)] flex flex-col overflow-hidden"
+        className="w-[780px] max-w-[95vw] max-h-[88vh] rounded-2xl border border-white/[0.12] bg-[#141418] shadow-[0_30px_90px_rgba(0,0,0,0.85)] flex flex-col overflow-hidden"
         onPointerDown={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -212,14 +212,14 @@ export const VideoToolsModal: React.FC = () => {
           </div>
           <button
             onClick={closeVideoToolsModal}
-            className="w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-zinc-100 hover:bg-white/8 transition"
+            className="w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.08] transition"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
         {/* Tabs */}
-        <div className="px-5 pt-3 flex items-center gap-2 border-b border-white/8 pb-3">
+        <div className="px-5 pt-3 flex items-center gap-2 border-b border-white/[0.08] pb-3">
           {[
             { id: 'keyframes' as ToolTab, label: '逐帧拉片抽锚点', icon: Sparkles },
             { id: 'trim' as ToolTab, label: '片段精确截取', icon: Scissors },
@@ -252,10 +252,10 @@ export const VideoToolsModal: React.FC = () => {
               <label className="text-[11px] font-medium text-zinc-400 block">选择源视频（支持画布节点或本地资产库）</label>
               <select
                 value={selectedUrl}
-                onChange={(e) => setSelectedUrl(e.target.value)}
-                className="w-full h-9 rounded-xl bg-black/40 border border-white/12 px-3 text-[12px] text-zinc-100 focus:outline-none focus:border-sky-400/50"
+                onChange={(e) => {setSelectedUrl(e.target.value);setFrames([]);setStartSec(0)}}
+                className="w-full h-9 rounded-xl bg-black/40 border border-white/[0.12] px-3 text-[12px] text-zinc-100 focus:outline-none focus:border-sky-400/50"
               >
-                {videoCandidates.length === 0 && <option value="">当前画布和资产库暂无视频</option>}
+                <option value="">{videoCandidates.length ? "请选择源视频" : "当前画布和资产库暂无视频"}</option>
                 {videoCandidates.map((c) => (
                   <option key={c.url} value={c.url}>
                     {c.label}
@@ -307,12 +307,12 @@ export const VideoToolsModal: React.FC = () => {
                           step={0.1}
                           value={startSec}
                           onChange={(e) => setStartSec(Math.max(0, Number(e.target.value)))}
-                          className="w-full h-8 rounded-lg bg-black/40 border border-white/12 px-2.5 text-[12px] text-zinc-100"
+                          className="w-full h-8 rounded-lg bg-black/40 border border-white/[0.12] px-2.5 text-[12px] text-zinc-100"
                         />
                         <button
                           onClick={() => videoRef.current && setStartSec(Number(videoRef.current.currentTime.toFixed(1)))}
                           title="读取当前播放位置"
-                          className="px-2 h-8 rounded-lg bg-white/8 hover:bg-white/14 text-[10px] text-zinc-200 shrink-0"
+                          className="px-2 h-8 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-[10px] text-zinc-200 shrink-0"
                         >
                           当前
                         </button>
@@ -328,12 +328,12 @@ export const VideoToolsModal: React.FC = () => {
                           step={0.1}
                           value={endSec}
                           onChange={(e) => setEndSec(Math.max(0.5, Number(e.target.value)))}
-                          className="w-full h-8 rounded-lg bg-black/40 border border-white/12 px-2.5 text-[12px] text-zinc-100"
+                          className="w-full h-8 rounded-lg bg-black/40 border border-white/[0.12] px-2.5 text-[12px] text-zinc-100"
                         />
                         <button
                           onClick={() => videoRef.current && setEndSec(Number(videoRef.current.currentTime.toFixed(1)))}
                           title="读取当前播放位置"
-                          className="px-2 h-8 rounded-lg bg-white/8 hover:bg-white/14 text-[10px] text-zinc-200 shrink-0"
+                          className="px-2 h-8 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-[10px] text-zinc-200 shrink-0"
                         >
                           当前
                         </button>
@@ -364,8 +364,8 @@ export const VideoToolsModal: React.FC = () => {
                         onClick={() => setAspect(opt.id)}
                         className={`p-2 rounded-xl border text-left transition ${
                           aspect === opt.id
-                            ? 'bg-sky-500/18 border-sky-400/50 text-sky-100'
-                            : 'bg-white/4 border-white/10 text-zinc-300 hover:bg-white/8'
+                            ? 'bg-sky-500/[0.18] border-sky-400/50 text-sky-100'
+                            : 'bg-white/[0.04] border-white/10 text-zinc-300 hover:bg-white/[0.08]'
                         }`}
                       >
                         <div className="text-[12px] font-semibold flex items-center justify-between">
@@ -385,7 +385,7 @@ export const VideoToolsModal: React.FC = () => {
                         className={`px-2.5 h-7 rounded-lg border transition ${
                           cropMode === m
                             ? 'bg-white/15 border-white/30 text-white'
-                            : 'bg-white/4 border-white/10 text-zinc-400 hover:text-zinc-200'
+                            : 'bg-white/[0.04] border-white/10 text-zinc-400 hover:text-zinc-200'
                         }`}
                       >
                         {m === 'center' ? '居中' : m === 'left' ? '偏左/偏上' : '偏右/偏下'}

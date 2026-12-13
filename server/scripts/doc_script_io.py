@@ -117,13 +117,15 @@ def extract_shots_from_grid(rows):
         visual = get_col("visual")
         h3_prompt = get_col("h3Prompt")
         dialogue = get_col("dialogueAudio")
-        scale = get_col("scale", "中景 Medium") or "中景 Medium"
-        camera = get_col("camera", "缓慢推镜 Slow Push-In") or "缓慢推镜 Slow Push-In"
+        names = list(dict.fromkeys(re.findall(r"([\u4e00-\u9fff]{1,6})[：:]", dialogue)))
+        moving = re.search(r"奔|跑|追|疾|坠|冲|跃", visual)
+        scale = get_col("scale") or ("全景" if moving else "双人中景" if len(names)>1 else "近景" if dialogue else "远景" if re.search("山|城|天际|街道", visual) else "中景")
+        camera = get_col("camera") or ("沿动作方向跟拍" if moving else "保持轴线，焦点随发言者转移" if len(names)>1 else "固定机位，留出视线方向空间" if dialogue else "稳定构图，保留环境层次")
         arc = get_col("arc", f"镜头 {len(shots) + 1}") or f"镜头 {len(shots) + 1}"
-        character = get_col("character", "主角") or "主角"
+        character = get_col("character") or "、".join(names) or "主角"
         dur_raw = row[col_map["duration"]] if ("duration" in col_map and col_map["duration"] < len(row)) else None
-        duration = parse_duration(dur_raw, 5)
-        mode = parse_mode(get_col("recommendedMode"), len(shots))
+        duration = parse_duration(dur_raw, min(15, max(4, (len(dialogue)+4)//5)) if dialogue else 5)
+        mode = parse_mode(get_col("recommendedMode"), len(shots)) if get_col("recommendedMode") else ("t2v" if len(shots)%6 == 0 else "i2v")
 
         # Skip summary/total rows at the bottom of Excel sheets
         joined_row = " ".join(str(c or "").strip() for c in row[:3])
@@ -133,16 +135,9 @@ def extract_shots_from_grid(rows):
             continue
 
         if not visual:
-            visual = h3_prompt or dialogue
+            visual = h3_prompt or (f"{names[0]}开口，{names[1]}听完后回应，视线保持相接" if len(names)>1 else f"{character}说话，句末停顿，镜头留在面部反应上")
         if not h3_prompt:
-            parts = [visual]
-            if scale:
-                parts.append(f"景别：{scale}")
-            if camera:
-                parts.append(f"运镜：{camera}")
-            if dialogue:
-                parts.append(f"Audio (32kHz native stereo): {dialogue}")
-            h3_prompt = "；".join(parts)
+            h3_prompt = f"integrated_multimodal_description:\n[Shot 1] {scale}，{camera}。{visual}\noverall_soundscape: {dialogue or '现场环境声'}\nnon_diegetic_music: N/A"
 
         shot_num = len(shots) + 1
         raw_num = get_col("shotNumber")
@@ -264,9 +259,26 @@ def import_document(filepath, original_name=""):
             txt = (page.extract_text() or "").strip()
             if txt:
                 text_blocks.append(txt)
+        # Only restore the bounded, typed storyboard attached to a Studio export.
+        try:
+            embedded = reader.attachments.get("qiyu-storyboard.json", [])
+            if embedded and len(embedded[0]) <= 8 * 1024 * 1024:
+                saved = json.loads(embedded[0])
+                records = saved.get("shots")
+                if saved.get("version") == 1 and isinstance(records, list) and 0 < len(records) <= 2000:
+                    fields = ["arc", "location", "character", "camera", "scale", "visual", "dialogueAudio", "transitionNote", "h3Prompt", "recommendedMode"]
+                    restored = []
+                    for i, row in enumerate(records):
+                        entry = {key: str(row.get(key) or "") for key in fields}
+                        entry.update(id=f"pdf-shot-{i+1}", shotNumber=i+1, duration=max(1, int(row.get("duration") or 5)))
+                        restored.append(entry)
+                    shots = restored
+                    text_blocks = [str(saved.get("story") or base_title)]
+        except (AttributeError, KeyError, ValueError, IndexError, TypeError, OverflowError):
+            pass
         # Also attempt simple pipe/tab table detection on extracted PDF text
         joined_pdf = "\n".join(text_blocks)
-        if "\t" in joined_pdf or "|" in joined_pdf:
+        if not shots and ("\t" in joined_pdf or "|" in joined_pdf):
             sep = "|" if joined_pdf.count("|") > joined_pdf.count("\t") else "\t"
             rows = [[c.strip() for c in line.split(sep)] for line in joined_pdf.splitlines() if sep in line]
             found = extract_shots_from_grid(rows)
@@ -508,7 +520,7 @@ def export_pdf(payload, out_path):
 
     elems = [
         Paragraph(escape(f"{title} · 结构化分镜表"), st_title),
-        Paragraph(escape(f"Qiyu Studio 导出  |  共 {len(shots)} 镜头  |  预计总时长 {total_sec} 秒"), st_meta),
+        Paragraph(escape(f"弃淤画布导出 · 附可回读分镜数据  |  共 {len(shots)} 镜头  |  预计总时长 {total_sec} 秒"), st_meta),
         Spacer(1, 8),
     ]
     if story:
@@ -530,7 +542,7 @@ def export_pdf(payload, out_path):
             Paragraph(escape(f"{int(s.get('duration') or 5)}s"), st_cell),
         ])
 
-    t = Table(table_data, colWidths=[38, 118, 320, 165, 100, 42], repeatRows=1)
+    t = Table(table_data, colWidths=[38, 118, 320, 165, 100, 42], repeatRows=1, splitInRow=1)
     t.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0F172A")),
         ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]),
@@ -543,6 +555,19 @@ def export_pdf(payload, out_path):
     ]))
     elems.append(t)
     doc.build(elems)
+    if shots:
+        from pypdf import PdfReader, PdfWriter
+        import io
+        with open(out_path, "rb") as f:
+            reader = PdfReader(io.BytesIO(f.read()))
+        writer = PdfWriter()
+        writer.clone_document_from_reader(reader)
+        fields = ("arc", "location", "character", "camera", "scale", "visual", "dialogueAudio", "transitionNote", "h3Prompt", "recommendedMode", "duration")
+        records = [{k: s.get(k) for k in fields} for s in shots]
+        payload = json.dumps(dict(version=1, story=story[:800], shots=records), ensure_ascii=False).encode("utf8")
+        writer.add_attachment("qiyu-storyboard.json", payload)
+        with open(out_path,"wb") as f:
+            writer.write(f)
 
 
 def main():

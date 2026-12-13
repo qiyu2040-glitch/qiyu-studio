@@ -25,6 +25,7 @@ export const BottomToolbar: React.FC<Props> = ({ onFitView }) => {
   const zoom = useStudioStore((s) => s.zoom);
   const setZoom = useStudioStore((s) => s.setZoom);
   const agentOpen = useStudioStore((s) => s.agentOpen);
+  const agentRunning = useStudioStore((s) => s.agentRunning);
   const setAgentOpen = useStudioStore((s) => s.setAgentOpen);
   const activeSidebarTab = useStudioStore((s) => s.activeSidebarTab);
   const sidebarExpanded = useStudioStore((s) => s.sidebarExpanded);
@@ -74,6 +75,7 @@ export const BottomToolbar: React.FC<Props> = ({ onFitView }) => {
             : 'bottom-5 left-[74px]'
         }`}
       >
+        <button title="创作台 · 全局搜索 Ctrl + K" className="rounded-lg px-2 py-2 text-xs text-zinc-300 hover:bg-white/10" onClick={()=>window.dispatchEvent(new CustomEvent('desk',{detail:'搜索'}))}>创作台 <span className="text-zinc-500">⌕</span></button>
         <button
           type="button"
           onClick={() => setToolMode('select')}
@@ -132,7 +134,7 @@ export const BottomToolbar: React.FC<Props> = ({ onFitView }) => {
           onClick={toggleMinimap}
           title="画布导航小地图 (M)"
           className={`flex h-8 w-8 items-center justify-center rounded-[10px] transition-colors ${
-            minimapOpen ? 'bg-sky-500/22 text-sky-300' : 'text-zinc-400 hover:bg-white/[0.07] hover:text-zinc-100'
+            minimapOpen ? 'bg-sky-500/[0.22] text-sky-300' : 'text-zinc-400 hover:bg-white/[0.07] hover:text-zinc-100'
           }`}
         >
           <MapIcon className="h-4 w-4 stroke-[1.7]" />
@@ -189,11 +191,19 @@ export const BottomToolbar: React.FC<Props> = ({ onFitView }) => {
         className={`fixed bottom-5 right-5 z-30 flex items-center gap-2.5 rounded-full border px-4 py-2.5 text-[13px] font-medium transition-all duration-200 ${
           agentOpen
             ? 'border-sky-400/50 bg-[#1D242E]/95 text-white shadow-[0_14px_40px_rgba(14,165,233,0.28)]'
-            : 'border-white/[0.11] bg-[#1E1E20]/95 text-zinc-100 shadow-[0_14px_38px_rgba(0,0,0,0.58)] hover:border-white/[0.2] hover:bg-[#242427]'
+            : agentRunning
+              ? 'border-emerald-400/45 bg-[#192329]/95 text-white shadow-[0_14px_40px_rgba(16,185,129,0.25)]'
+              : 'border-white/[0.11] bg-[#1E1E20]/95 text-zinc-100 shadow-[0_14px_38px_rgba(0,0,0,0.58)] hover:border-white/[0.2] hover:bg-[#242427]'
         }`}
       >
-        <span className="agent-orb h-5 w-5" />
+        <span className={`agent-orb h-5 w-5 ${agentRunning ? 'animate-pulse' : ''}`} />
         <span>创作Agent</span>
+        {agentRunning && (
+          <span className="flex items-center gap-1 rounded-full bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-ping" />
+            推演中
+          </span>
+        )}
       </button>
     </>
   );

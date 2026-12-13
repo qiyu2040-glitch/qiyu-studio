@@ -14,6 +14,7 @@ export const EmptyCanvasGuide: React.FC<Props> = ({ onQuickCreate }) => {
   const spawnStoryboardPipeline = useStudioStore((s) => s.spawnStoryboardPipeline);
   const addNode = useStudioStore((s) => s.addNode);
   const pushToast = useStudioStore((s) => s.pushToast);
+  const editorDockOpen = useStudioStore((s) => s.editorDockOpen);
 
   const cards = [
     {
@@ -55,8 +56,8 @@ export const EmptyCanvasGuide: React.FC<Props> = ({ onQuickCreate }) => {
       const res = await api.agentChat(text, { nodeCount: 0 });
       const firstAction = res.actions?.[0];
       if (firstAction?.type === 'spawn_pipeline') {
-        const bd = firstAction.payload.breakdown as { shots: ScriptShot[] };
-        spawnStoryboardPipeline(text, bd.shots || []);
+        const bd = firstAction.payload.breakdown as { shots: ScriptShot[]; bible?: import('../types/canvas').ScriptBible | null };
+        spawnStoryboardPipeline(text, bd.shots || [], undefined, bd.bible || null);
       } else if (firstAction?.type === 'spawn_node') {
         const nodeType = (firstAction.payload.nodeType as 'video' | 'image' | 'audio') || 'video';
         addNode(nodeType, 260, 180, { prompt: String(firstAction.payload.prompt || text) });
@@ -74,19 +75,21 @@ export const EmptyCanvasGuide: React.FC<Props> = ({ onQuickCreate }) => {
 
   return (
     <div
-      className="pointer-events-none fixed inset-0 z-10 flex flex-col items-center justify-center px-6"
+      className={`pointer-events-none fixed inset-0 z-10 flex flex-col items-center justify-center overflow-y-auto pl-16 pr-4 pt-16 sm:px-6 ${
+        editorDockOpen ? 'pb-44' : 'pb-16'
+      }`}
       onDoubleClick={(e) => e.stopPropagation()}
     >
       <div className="pointer-events-auto flex w-full max-w-[740px] flex-col items-center">
         {/* Whisper-clean centered hint */}
-        <div className="mb-7 flex items-center gap-2.5 text-[15px] font-normal tracking-wide text-zinc-400">
+        <div className="mb-6 flex items-center gap-2.5 text-[14px] sm:text-[15px] font-normal tracking-wide text-zinc-400">
           <span className="text-zinc-200 font-medium">双击画布</span>
           <span className="h-3.5 w-px bg-white/15" />
           <span>创建节点</span>
         </div>
 
-        {/* 4 Horizontal Rounded Dark Shortcut Cards */}
-        <div className="mb-8 grid w-full grid-cols-4 gap-3.5">
+        {/* 4 Responsive Rounded Dark Shortcut Cards */}
+        <div className="mb-7 grid w-full grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-4 sm:gap-3.5">
           {cards.map((card) => {
             const Icon = card.icon;
             return (

@@ -1,0 +1,215 @@
+.desk {
+  width: min(930px, 93vw);
+  height: min(780px, 86vh);
+  display: flex;
+  flex-direction: column;
+  color: #d4d4d8;
+  background: #18181a;
+  border: 1px solid #333338;
+  border-radius: 20px;
+  box-shadow: 0 24px 90px #0009;
+  font-size: 13px;
+  line-height: 1.65;
+  overflow: hidden;
+}
+.desk header,
+.desk nav {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 12px 20px;
+  border-bottom: 1px solid #ffffff10;
+}
+.desk header {
+  justify-content: space-between;
+  font-size: 15px;
+}
+.desk main {
+  padding: 10px 22px 30px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.desk main nav {
+  padding: 10px 0;
+}
+.desk button,
+.desk select,
+.desk a {
+  display: inline-block;
+  padding: 6px 12px;
+  border-radius: 9px;
+  background: #262629;
+  margin: 3px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.desk button:hover,
+.desk a:hover,
+.desk [aria-pressed='true'] {
+  background: #193441;
+  color: #76dcff;
+}
+.desk button:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.desk h3 {
+  color: #fafafa;
+  font-weight: 550;
+  margin: 18px 0 10px;
+}
+.desk p {
+  color: #aaaab5;
+  margin: 8px 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.desk input:not([type='checkbox']),
+.desk textarea {
+  display: block;
+  width: 100%;
+  background: #121214;
+  border: 1px solid #ffffff14;
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin: 8px 0;
+  outline-color: #37c9f2;
+}
+.desk textarea {
+  min-height: 130px;
+  resize: vertical;
+}
+.desk article {
+  background: #202023;
+  border-radius: 12px;
+  padding: 10px;
+  margin: 7px 0;
+  min-width: 0;
+}
+.desk .tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  gap: 10px;
+}
+.desk .pair {
+  display: grid;
+  grid-template-columns: 30% 1fr;
+  gap: 14px;
+  align-items: center;
+}
+.desk img,
+.desk video {
+  width: 100%;
+  height: 174px;
+  object-fit: contain;
+  background: #111;
+  border-radius: 9px;
+}
+.desk audio {
+  width: 100%;
+}
+.desk summary {
+  cursor: pointer;
+  color: #8ddafa;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  [data-motion='locked']:hover img {
+    transform: none;
+  }
+}
+[data-motion='rule3']::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background:
+    linear-gradient(
+      90deg,
+      transparent 33%,
+      #fff7 33%,
+      #fff7 33.6%,
+      transparent 33.6%,
+      transparent 66%,
+      #fff7 66%,
+      #fff7 66.6%,
+      transparent 66.6%
+    ),
+    linear-gradient(
+      transparent 33%,
+      #fff7 33%,
+      #fff7 33.6%,
+      transparent 33.6%,
+      transparent 66%,
+      #fff7 66%,
+      #fff7 66.6%,
+      transparent 66.6%
+    );
+}
+[data-motion='sym']::after {
+  content: '';
+  position: absolute;
+  inset: 0 50% 0 0;
+  border-right: 1px dashed #fffa;
+}
+@media (max-width: 650px) {
+  .desk .pair {
+    grid-template-columns: 1fr;
+  }
+  .desk nav {
+    gap: 0;
+    padding: 6px;
+  }
+  .desk main {
+    padding: 8px;
+  }
+}
+
+:root {
+  --qy-panel: #1b1b1e;
+  --qy-highlight: #69dcff;
+  --qy-stroke: #ffffff16;
+  --qy-radius: 10px;
+  --qy-muted: #a1a1aa;
+}
+:where(button, a, summary, input, textarea, select):focus-visible {
+  outline: 2px solid var(--qy-highlight);
+  outline-offset: 2px;
+}
+:where(button, select, summary) {
+  cursor: pointer;
+}
+:where(button:disabled, select:disabled) {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+.q-plan {
+  padding: 8px 14px;
+  background: var(--qy-panel);
+  font-size: 11px;
+  line-height: 1.75;
+  color: #d4d4d8;
+  border-block: 1px solid var(--qy-stroke);
+}
+.q-plan :is(button, select) {
+  background: #29292d;
+  border-radius: 8px;
+  padding: 3px 7px;
+  margin-left: 5px;
+}
+.q-plan button:hover:enabled,
+.desk button:hover:enabled {
+  color: var(--qy-highlight);
+}
+.desk :is(input, select, textarea) {
+  max-width: 100%;
+  min-width: 0;
+}
+.desk details,
+.desk article {
+  border-color: var(--qy-stroke);
+  border-radius: var(--qy-radius);
+}
+.desk article p {
+  overflow-wrap: anywhere;
+}

@@ -36,11 +36,14 @@ function loadDotEnv(envPath) {
 
 loadDotEnv(path.join(PROJECT_ROOT, '.env'));
 
+const configuredDir = process.env.COMFYUI_DIR || '';
+const comfyDir = configuredDir && !fs.existsSync(path.join(configuredDir,'main.py')) && fs.existsSync(path.join(configuredDir,'ComfyUI','main.py'))
+  ? path.join(configuredDir,'ComfyUI') : configuredDir;
+
 function resolvePythonExe() {
   if (process.env.COMFYUI_PYTHON && fs.existsSync(process.env.COMFYUI_PYTHON)) {
     return process.env.COMFYUI_PYTHON;
   }
-  const comfyDir = process.env.COMFYUI_DIR || '';
   if (comfyDir) {
     const candidates = [
       path.join(comfyDir, 'venv', 'Scripts', 'python.exe'),
@@ -61,8 +64,8 @@ function resolveModelsRoot() {
   if (process.env.COMFY_MODELS_ROOT && fs.existsSync(process.env.COMFY_MODELS_ROOT)) {
     return process.env.COMFY_MODELS_ROOT;
   }
-  if (process.env.COMFYUI_DIR) {
-    const nested = path.join(process.env.COMFYUI_DIR, 'models');
+  if (comfyDir) {
+    const nested = path.join(comfyDir, 'models');
     if (fs.existsSync(nested)) return nested;
   }
   return process.env.COMFY_MODELS_ROOT || '';
@@ -71,6 +74,14 @@ function resolveModelsRoot() {
 function resolveBinary(envKey, fallbackCmd) {
   const custom = process.env[envKey];
   if (custom && fs.existsSync(custom)) return custom;
+  const exe = process.platform === 'win32' ? fallbackCmd + '.exe' : fallbackCmd;
+  const dirs = [path.join(PROJECT_ROOT,'ffmpeg','bin'),path.join(PROJECT_ROOT,'ffmpeg'),
+    process.env.FFMPEG_PATH && path.dirname(process.env.FFMPEG_PATH),
+    comfyDir && path.join(comfyDir,'ffmpeg','bin'),comfyDir && path.join(comfyDir,'..','ffmpeg','bin'),comfyDir && path.dirname(comfyDir)];
+  for (const dir of dirs.filter(Boolean)) {
+    const file = path.join(dir,exe);
+    if (fs.existsSync(file) && fs.statSync(file).isFile()) return file;
+  }
   return fallbackCmd;
 }
 
@@ -78,7 +89,8 @@ export const STUDIO_CONFIG = {
   projectRoot: PROJECT_ROOT,
   port: Number(process.env.PORT || 3090),
   comfyUrl: process.env.COMFYUI_URL || '',
-  comfyDir: process.env.COMFYUI_DIR || '',
+  comfyDir,
+  comfyExtraArgs: process.env.COMFYUI_EXTRA_ARGS || '',
   pythonExe: resolvePythonExe(),
   modelsRoot: resolveModelsRoot(),
   ffmpegPath: resolveBinary('FFMPEG_PATH', 'ffmpeg'),

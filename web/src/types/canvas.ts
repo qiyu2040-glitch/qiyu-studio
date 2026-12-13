@@ -62,6 +62,9 @@ export interface LlmConfig {
   providerName: string;
   baseUrl: string;
   apiKey: string;
+  hasApiKey?: boolean;
+  apiKeyPreview?: string;
+  clearApiKey?: boolean;
   model: string;
   temperature: number;
   activeAgentSkillIds: string[];
@@ -71,18 +74,82 @@ export interface LlmConfig {
 export type VideoGenMode = 't2v' | 'i2v' | 'flf2v' | 'ref2va' | 'controlnet_union' | 'upscale_relayvsr' | 'upscale_seedvr2' | 'upscale_kandinsky';
 export type ImageGenMode = 't2i' | 'edit' | 'upscale_seedvr2' | 'upscale_kandinsky';
 
+export interface ScriptBibleCharacter {
+  slot: number;
+  name: string;
+  appearanceLock: string;
+  anchorPrompt: string;
+  voiceHint?: string;
+}
+
+export interface ScriptBibleLocation {
+  name: string;
+  lighting: string;
+  atmosphere: string;
+}
+
+export interface ScriptBible {
+  visualStyle: string;
+  colorPalette: string;
+  audioTone: string;
+  characters: ScriptBibleCharacter[];
+  locations: ScriptBibleLocation[];
+}
+
+export interface StoryboardAuditIssue {
+  id: string;
+  shotNumber: number | null;
+  shotNumbers: number[];
+  rule: string;
+  severity: 'error' | 'warn';
+  penalty: number;
+  title: string;
+  detail: string;
+  suggestion: string;
+}
+
+export interface StoryboardAuditReport {
+  score: number;
+  grade: string;
+  passedCount: number;
+  totalShots: number;
+  errorCount: number;
+  warnCount: number;
+  issues: StoryboardAuditIssue[];
+  fixPrompt: string;
+}
+
 export interface ScriptShot {
   id: string;
   shotNumber: number;
   arc: string;
+  location?: string;
   scale: string;
   camera: string;
   duration: number;
   character: string;
   recommendedMode: VideoGenMode;
+  transitionNote?: string;
   visual: string;
   dialogueAudio: string;
   h3Prompt: string;
+}
+
+export interface StoryboardAgentHistoryItem {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  thinking?: string;
+  provider?: string;
+  usedFallback?: boolean;
+  operation?: 'none' | 'replace_all' | 'patch_shots' | 'append_shots';
+  shots?: ScriptShot[];
+  patches?: Array<Partial<ScriptShot> & { shotNumber: number }>;
+  bible?: ScriptBible | null;
+  audit?: StoryboardAuditReport | null;
+  skillUsed?: { id: string; name: string } | null;
+  updatedStory?: string | null;
+  applied?: boolean;
 }
 
 export type BoneRotationMap = Record<string, [number, number, number]>; // degrees [x, y, z]
@@ -100,6 +167,20 @@ export interface DirectorActor {
   boneRotations?: BoneRotationMap;
 }
 
+export interface DirectorKeyframe {
+  id: string;
+  timeSec: number;
+  label?: string;
+  cameraAzimuth: number;
+  cameraElevation: number;
+  cameraDistance: number;
+  targetX: number;
+  targetY: number;
+  targetZ: number;
+  fov: number;
+  actors: DirectorActor[];
+}
+
 export interface DirectorState {
   cameraAzimuth: number;   // degrees
   cameraElevation: number; // degrees
@@ -112,6 +193,8 @@ export interface DirectorState {
   lightingPreset: 'noir_cyan' | 'golden_hour' | 'studio_soft' | 'neon_rain';
   renderStyle?: 'studio' | 'openpose' | 'depth' | 'wireframe';
   actors: DirectorActor[];
+  keyframes?: DirectorKeyframe[];
+  timelineDurationSec?: number;
   snapshotUrl?: string;
   depthMapUrl?: string;
   openposeUrl?: string;
@@ -163,6 +246,7 @@ export interface EditorState {
 }
 
 export interface QueueJobResult {
+  outputs?:{nodeId:string;url:string;mediaType:string}[];
   url?: string | null;
   lastFrameUrl?: string | null;
   sourceMediaUrl?: string | null;
@@ -180,6 +264,8 @@ export interface QueueJobResult {
 }
 
 export interface QueueJobItem {
+  workload?: string;
+  peakMB?:number;attempts?:number;retryable?:boolean;modelPreset?:string;renderMode?:string;
   id: string;
   chainId?: string;
   chainIndex?: number;
@@ -191,6 +277,11 @@ export interface QueueJobItem {
   progress: number;
   message: string;
   createdAt: string;
+  startedAt?: string | null;
+  finishedAt?: string | null;
+  elapsedSec?: number | null;
+  estimatedSec?: number | null;
+  etaErrorSec?: number | null;
   promptId?: string | null;
   error?: string | null;
   result?: QueueJobResult | null;
@@ -229,7 +320,10 @@ export interface PresetSelection {
   vfx?: string;
 }
 
+export type WorkflowValues = Record<string,string|number>;
 export interface AdvancedGenParams {
+  experiment?:{axis:string,preset?:string};
+  workflowValues?:Record<string,WorkflowValues>;
   steps: number;
   cfg: number;
   seed: number;
@@ -247,6 +341,16 @@ export interface AdvancedGenParams {
 }
 
 export interface CanvasNode {
+  shotLink?:{script:string;shot:string}
+  trial?:{id:string;axis:string;value:string;origin:string}
+  fixedInputs?:Record<string,{url:string;frame?:string}>
+  lockedPosition?:boolean;
+  lockedContent?:boolean;
+  lockedGeneration?:boolean;
+  versions?:{url:string;frame?:string|null;job?:string;at?:string;resolution?:string;duration?:number;star?:boolean}[];
+  linkSource?:string;
+  brief?:string;
+
   id: string;
   kind: NodeKind;
   title: string;
@@ -272,7 +376,7 @@ export interface CanvasNode {
   videoMode?: VideoGenMode;
   imageMode?: ImageGenMode;
   aspect?: 'Auto' | '16:9' | '9:16' | '1:1' | '21:9';
-  resolutionTier?: '384P' | '480P' | '544P' | '768P' | '1K' | '2K';
+  resolutionTier?: '384P' | '480P' | '544P' | '768P' | '1080P' | '1K' | '2K' | '4K';
   clipDuration?: number;
   batchCount?: number;
   nativeAudio?: boolean;
@@ -286,6 +390,8 @@ export interface CanvasNode {
   progress?: number;
   statusMessage?: string;
   activeJobId?: string | null;
+  renderStartedAt?: string | null;
+  lastElapsedSec?: number | null;
 
   // Decoupled domain data for Script / Director / Editor / Audio
   scriptData?: {
@@ -293,6 +399,14 @@ export interface CanvasNode {
     targetDurationSec: number;
     shotCount: number;
     shots: ScriptShot[];
+    activeView?: 'script' | 'cast' | 'table';
+    bible?: ScriptBible | null;
+    selectedSkillId?: string;
+    agentHistory?: StoryboardAgentHistoryItem[];
+    thinking?: string;
+    provider?: string;
+    usedFallback?: boolean;
+    fallbackReason?: string | null;
   };
   directorData?: DirectorState;
   editorData?: EditorState;
@@ -310,6 +424,7 @@ export interface CanvasEdge {
 }
 
 export interface NodeGroup {
+  collapsed?:boolean;
   id: string;
   title: string;
   nodeIds: string[];
@@ -317,6 +432,8 @@ export interface NodeGroup {
 }
 
 export interface AssetItem {
+  folder?:string;projectId?:string;
+  recipeId?:string; outputNode?:string;
   id: string;
   name: string;
   type: 'image' | 'video' | 'audio';
@@ -352,19 +469,68 @@ export interface CharacterItem {
   voiceHint?: string;
 }
 
+export interface CacheSettings {
+  autoClearAfterVideo: boolean;
+  unloadModelsOnClear: boolean;
+}
+
+export interface AutosaveSettings {
+  enabled: boolean;
+  intervalMinutes: 5 | 10 | 30;
+  maxFiles: number;
+  customDir?: string;
+  effectiveDir?: string;
+  defaultDir?: string;
+}
+
+export interface AutosaveSnapshotItem {
+  filename: string;
+  createdAt: string;
+  reason: 'auto' | 'manual';
+  projectName: string;
+  canvasCount: number;
+  nodeCount: number;
+  sizeKB: number;
+}
+
+export interface McpToolDef {
+  name: string;
+  description: string;
+  inputSchema?: Record<string, unknown>;
+}
+
+export interface McpServerItem {
+  id: string;
+  name: string;
+  transport: 'http' | 'stdio';
+  url?: string;
+  command?: string;
+  args?: string[];
+  enabled: boolean;
+  hasHeaders?: boolean;
+  headerPreview?: Record<string, string>;
+  connected: boolean;
+  tools: McpToolDef[];
+  serverInfo?: { name?: string; version?: string } | null;
+  error?: string | null;
+  lastConnectedAt?: string | null;
+}
+
 export interface HardwareInfo {
   gpu: {
+    detected?: boolean;
     name: string;
     vramTotalMB: number;
     vramUsedMB: number;
     vramFreeMB: number;
+    vramUsagePct?: number;
     utilizationPct: number;
     temperatureC: number;
     driver: string;
     computeCap: string;
   };
-  cpu: { model: string; threads: number };
-  ram: { totalGB: number; freeGB: number };
+  cpu: { model: string; threads: number; usagePct?: number };
+  ram: { totalGB: number; freeGB: number; usedGB?: number; usagePct?: number };
   tier: string;
   recommended: Record<string, string | number>;
   localVlm?: {
@@ -397,11 +563,28 @@ export interface ComfyEndpointProfile {
 
 export interface RemoteGpuInfo {
   name: string;
+  rawName?: string;
   vramTotalMB: number;
   vramFreeMB: number;
   vramUsedMB: number;
+  rawVramFreeMB?: number;
+  torchVramTotalMB?: number;
+  torchVramFreeMB?: number;
+  vramUsagePct?: number;
   torchVersion?: string;
   comfyVersion?: string;
+}
+
+export interface RemoteComfyWorkflowItem {
+  path: string;
+  name: string;
+  filename: string;
+  folder: string;
+  size: number;
+  modified: number;
+  importedWorkflowId?: string | null;
+  importedPresetId?: string | null;
+  importedLabel?: string | null;
 }
 
 export interface ComfyStatus {
@@ -415,7 +598,9 @@ export interface ComfyStatus {
   profiles?: ComfyEndpointProfile[];
   stats?: unknown;
   availableModels?: {
+    checkpoints?: string[];
     unets: string[];
+    ggufUnets?: string[];
     clips: string[];
     vaes: string[];
     loras: string[];
@@ -427,6 +612,10 @@ export interface ComfyStatus {
     supportsSeedVR2?: boolean;
     supportsKandinskyImageSR?: boolean;
     supportsKandinskyVideoSR?: boolean;
+    hasMiniMaxVideo?: boolean;
+    hasMossImage?: boolean;
+    hasH3Image?: boolean;
+    totalPrimaryModels?: number;
     supportedNodes: Record<string, boolean>;
   };
 }
@@ -478,6 +667,9 @@ export interface CustomWorkflowItem {
   nodeCount: number;
   mappings: CustomWorkflowMappings;
   nodes: CustomWorkflowNodeSummary[];
+  sourceRemotePath?: string;
+  sourceModelKey?: string;
+  hasUiLayout?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -501,7 +693,14 @@ export interface WorkflowDepsReport {
     rawRef: string;
     targetDir: string;
     url?: string | null;
+    sizeBytes?: number | null;
+    sizeLabel?: string | null;
+    sizeSource?: 'exact' | 'catalog' | 'estimated' | 'unknown';
     modelScopeSearchUrl: string;
     huggingFaceSearchUrl: string;
   }>;
+  totalMissingModelBytes?: number;
+  totalMissingModelSizeLabel?: string | null;
+  unknownModelSizeCount?: number;
+  hasEstimatedModelSizes?: boolean;
 }

@@ -11,93 +11,15 @@ param(
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 
-# Load optional root .env file into current process environment
-$envFile = Join-Path $root ".env"
-if (Test-Path $envFile) {
-    Get-Content $envFile -Encoding UTF8 | ForEach-Object {
-        $line = $_.Trim()
-        if ($line -and -not $line.StartsWith("#")) {
-            $eq = $line.IndexOf("=")
-            if ($eq -gt 0) {
-                $k = $line.Substring(0, $eq).Trim()
-                $v = $line.Substring($eq + 1).Trim().Trim('"').Trim("'")
-                if ($k -and [string]::IsNullOrEmpty([Environment]::GetEnvironmentVariable($k, "Process"))) {
-                    [Environment]::SetEnvironmentVariable($k, $v, "Process")
-                }
-            }
-        }
-    }
-}
-
-$studioPort = if ($env:PORT) { $env:PORT } else { "3090" }
-$studioUrl = "http://127.0.0.1:$studioPort"
-$healthUrl = "$studioUrl/api/health"
-
-Write-Host "=== Qiyu Studio · 本地 ComfyUI + MiniMax H3 无限画布长视频工作台 ===" -ForegroundColor Cyan
-
-# Install and validate the Studio setup before starting any services.
-& (Join-Path $root 'scripts\Initialize-Studio.ps1')
-
-# 1. Start local ComfyUI if COMFYUI_DIR is configured and not already listening (auto-reuses 8189/8000/8188/8190!)
-if (-not $SkipComfyUI) {
-    $comfyUp = $false
-    foreach ($p in @(8189, 8000, 8188, 8190)) {
-        try {
-            $r = Invoke-WebRequest -Uri "http://127.0.0.1:$p/system_stats" -TimeoutSec 2 -UseBasicParsing
-            if ($r.StatusCode -eq 200) {
-                Write-Host "[OK] 检测到本地 ComfyUI 已运行: http://127.0.0.1:$p（自动复用）" -ForegroundColor Green
-                $comfyUp = $true
-                break
-            }
-        } catch {}
-    }
-    if (-not $comfyUp) {
-        $comfyDir = $env:COMFYUI_DIR
-        $pyExe = $env:COMFYUI_PYTHON
-        if ($comfyDir -and (-not $pyExe)) {
-            foreach ($cand in @(
-                (Join-Path $comfyDir "venv\Scripts\python.exe"),
-                (Join-Path $comfyDir ".venv\Scripts\python.exe"),
-                (Join-Path $comfyDir "..\python_embeded\python.exe")
-            )) {
-                if (Test-Path $cand) { $pyExe = $cand; break }
-            }
-        }
-        $extraCfg = Join-Path $root "config\extra_model_paths.yaml"
-        $outDir = Join-Path $root "data\comfy_output"
-        $inDir = Join-Path $root "data\comfy_input"
-        New-Item -ItemType Directory -Force -Path $outDir, $inDir | Out-Null
-
-        if ($comfyDir -and $pyExe -and (Test-Path (Join-Path $comfyDir "main.py")) -and (Test-Path $pyExe)) {
-            Write-Host "[START] 正在启动本地 ComfyUI (端口 8189 · 动态显存防卡死调优)..." -ForegroundColor Yellow
-            $comfyArgs = @(
-                "-s", "main.py",
-                "--listen", "127.0.0.1",
-                "--port", "8189",
-                "--vram-headroom", "2.5",
-                "--disable-nvml-pressure",
-                "--reserve-vram", "1.5",
-                "--async-offload", "2",
-                "--preview-method", "none",
-                "--output-directory", $outDir,
-                "--input-directory", $inDir
-            )
-            if (Test-Path $extraCfg) {
-                $comfyArgs += @("--extra-model-paths-config", $extraCfg)
-            }
-            Start-Process -FilePath $pyExe -WorkingDirectory $comfyDir -ArgumentList $comfyArgs -WindowStyle Minimized
-        } else {
-            Write-Host "[INFO] 未检测到运行中的 ComfyUI 且未在 .env 中配置 COMFYUI_DIR；工作台界面将照常启动，手动启动你的 ComfyUI (8188/8189) 后会自动连接。" -ForegroundColor Yellow
-        }
-    }
-}
-
-# 2. Start Backend Server (or reuse if already running!)
-$studioUp = $false
 try {
-    $health = Invoke-RestMethod -Uri $healthUrl -TimeoutSec 2 -UseBasicParsing
-    $studioUp = $health.ok -and $health.service -eq 'LibTV H3 Studio Server'
-} catch {}
+    . (Join-Path $root 'scripts\Studio-Environment.ps1')
+    $appUrl = $studioUrl
+    $studioUp = & (Join-Path $root 'scripts\Test-StudioBackend.ps1') -Root $root -Port $studioPort
+    if (!$studioUp) { & (Join-Path $root 'scripts\Initialize-Studio.ps1') }
+    $env:QIYU_AUTO_COMFY = if ($SkipComfyUI) { '0' } else { '1' }
+} catch {
+    throw
+}
 
 if ($studioUp) {
     Write-Host "[OK] Qiyu Studio 已在运行: $studioUrl（直接打开浏览器）" -ForegroundColor Green
@@ -110,7 +32,7 @@ if ($studioUp) {
 Write-Host "[START] 启动 Qiyu Studio 服务: $studioUrl" -ForegroundColor Green
 if (-not $NoBrowser) {
     Start-Job -ScriptBlock {
-        param($url, $healthUrl)
+        param($url, $healthUrl, $root)
         for ($i = 0; $i -lt 24; $i++) {
             Start-Sleep -Milliseconds 500
             try {
@@ -118,14 +40,14 @@ if (-not $NoBrowser) {
             } catch {
                 continue
             }
-            if ($health.ok -and $health.service -eq 'LibTV H3 Studio Server') {
+            if ($health.ok -and $health.service -eq 'Qiyu Studio Server' -and $health.studioRoot -eq $root) {
                 Start-Process $url
                 break
             }
         }
-    } -ArgumentList $studioUrl, $healthUrl | Out-Null
+    } -ArgumentList $studioUrl, $healthUrl, $root | Out-Null
 }
 
-Set-Location (Join-Path $root "server")
-node src/index.js
+Set-Location -LiteralPath (Join-Path $root "server")
+& (Get-Command node.exe).Source src/index.js
 exit $LASTEXITCODE

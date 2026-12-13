@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { X, Cpu, CheckCircle2, AlertTriangle, Download, Play, Trash2, RefreshCw, Loader2, Power, Terminal } from 'lucide-react';
+import { X, Cpu, CheckCircle2, AlertTriangle, Download, Play, Trash2, RefreshCw, Loader2, Power, Terminal, ChevronDown } from 'lucide-react';
 import { useStudioStore } from '../store/studioStore';
 import { api } from '../services/api';
 
@@ -11,8 +11,8 @@ export const HardwareWorkflowModal: React.FC = () => {
   const refreshComfy = useStudioStore((s) => s.refreshComfy);
   const pushToast = useStudioStore((s) => s.pushToast);
 
-  const [workflows, setWorkflows] = useState<Array<{ filename: string; nodeCount: number; linkCount: number; groups: string[] }>>([]);
-  const [validation, setValidation] = useState<Record<string, { missingNodes: string[] }>>({});
+  const [workflows, setWorkflows] = useState<Array<{ filename: string; nodeCount: number; linkCount: number; groups: string[]; error?:string }>>([]);
+  const [validation, setValidation] = useState<Record<string, { missingNodes: string[];error?:string;connected?:boolean }>>({});
   const [starting, setStarting] = useState(false);
   const [validating, setValidating] = useState(false);
   const [dupAudit, setDupAudit] = useState<{
@@ -35,6 +35,7 @@ export const HardwareWorkflowModal: React.FC = () => {
   const [logsOpen, setLogsOpen] = useState(false);
   const [logsData, setLogsData] = useState<{ logsDir: string; comfyLog: string; studioLog: string } | null>(null);
   const [loadingLogs, setLoadingLogs] = useState(false);
+  const [showAllWorkflows, setShowAllWorkflows] = useState(false);
   const refreshHardware = useStudioStore((s) => s.refreshHardware);
 
   const handleLoadLogs = async () => {
@@ -58,8 +59,8 @@ export const HardwareWorkflowModal: React.FC = () => {
     }
     setShuttingDown(true);
     try {
-      await api.shutdownStudio();
-      pushToast('已安全关闭 ComfyUI 与工作台后台并释放全部显存，可直接关闭窗口', 'success');
+      const result = await api.shutdownStudio();
+      pushToast(result.message, 'success');
       setTimeout(() => {
         try { window.close(); } catch {}
       }, 900);
@@ -133,9 +134,9 @@ export const HardwareWorkflowModal: React.FC = () => {
     setValidating(true);
     try {
       const r = await api.validateWorkflows();
-      const map: Record<string, { missingNodes: string[] }> = {};
+      const map: Record<string, { missingNodes: string[];error?:string;connected?:boolean }> = {};
       r.reports.forEach((rep) => {
-        map[rep.filename] = { missingNodes: rep.missingNodes };
+        map[rep.filename] = rep;
       });
       setValidation(map);
       pushToast(r.connected ? `已完成 ${r.reports.length} 套 ComfyUI 工作流节点在线校验` : 'ComfyUI 未运行，仅完成本地结构检查', r.connected ? 'success' : 'info');
@@ -158,7 +159,7 @@ export const HardwareWorkflowModal: React.FC = () => {
         <div className="flex items-center justify-between border-b border-white/[0.08] px-5 py-3.5">
           <div className="flex items-center gap-2.5">
             <Cpu className="h-4 w-4 text-sky-400" />
-            <span className="text-[14px] font-medium text-white">本机硬件适配 & 原生 ComfyUI MiniMax H3 工作流套件</span>
+            <span className="text-[14px] font-medium text-white">本机硬件监控 & ComfyUI 运行环境</span>
           </div>
           <div className="flex items-center gap-2">
             <button
@@ -179,10 +180,10 @@ export const HardwareWorkflowModal: React.FC = () => {
                   ? 'border-rose-400/60 bg-rose-500/25 text-rose-100 hover:bg-rose-500/35'
                   : 'border-rose-500/30 bg-rose-500/10 text-rose-300 hover:bg-rose-500/20'
               }`}
-              title="安全停止 ComfyUI (8189)、本地 Qwen2.5-VL 及工作台后端 (3090)，彻底释放 GPU 显存"
+              title="关闭工作台及其启动的引擎，保留外部 ComfyUI"
             >
               {shuttingDown ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Power className="h-3.5 w-3.5" />}
-              <span>{shuttingDown ? '正在释放退出…' : confirmExit ? '再次点击确认彻底退出' : '安全退出并释放显存'}</span>
+              <span>{shuttingDown ? '正在释放退出…' : confirmExit ? '再次点击确认彻底退出' : '安全退出工作台'}</span>
             </button>
             <button type="button" onClick={() => setOpen(false)} className="rounded-lg p-1.5 text-zinc-400 hover:bg-white/[0.08] hover:text-white">
               <X className="h-4 w-4" />
@@ -228,24 +229,52 @@ export const HardwareWorkflowModal: React.FC = () => {
           <div className="grid grid-cols-3 gap-3">
             <div className="rounded-2xl border border-white/[0.07] bg-[#18181A] p-3.5">
               <div className="text-[11px] text-zinc-500">GPU & 显存</div>
-              <div className="mt-1 text-[13px] font-semibold text-white">{hardware?.gpu.name || '检测本机 GPU 中…'}</div>
-              <div className="mt-1 text-[11.5px] text-sky-300">
-                {hardware ? `${(hardware.gpu.vramTotalMB / 1024).toFixed(1)} GB VRAM · 可用 ${(hardware.gpu.vramFreeMB / 1024).toFixed(1)} GB` : '检测中…'}
-              </div>
-              <div className="mt-0.5 text-[10.5px] text-zinc-500">
-                CUDA sm_{hardware?.gpu.computeCap || '-'} · Driver {hardware?.gpu.driver || '-'}
-              </div>
+              {hardware && hardware.gpu.vramTotalMB > 0 && hardware.gpu.detected !== false ? (
+                <>
+                  <div className="mt-1 text-[13px] font-semibold text-white">{hardware.gpu.name}</div>
+                  <div className="mt-1 text-[11.5px] text-sky-300">
+                    {(hardware.gpu.vramTotalMB / 1024).toFixed(1)} GB VRAM · 可用 {(hardware.gpu.vramFreeMB / 1024).toFixed(1)} GB
+                  </div>
+                  <div className="mt-0.5 text-[10.5px] text-zinc-500">
+                    CUDA sm_{hardware.gpu.computeCap || '-'} · Driver {hardware.gpu.driver || '-'}
+                  </div>
+                </>
+              ) : comfy.connected && comfy.remoteGpu && comfy.remoteGpu.vramTotalMB > 0 ? (
+                <>
+                  <div className="mt-1 text-[13px] font-semibold text-white">{comfy.remoteGpu.name}</div>
+                  <div className="mt-1 text-[11.5px] text-sky-300">
+                    {(comfy.remoteGpu.vramTotalMB / 1024).toFixed(1)} GB VRAM · 可用 {(comfy.remoteGpu.vramFreeMB / 1024).toFixed(1)} GB
+                  </div>
+                  <div className="mt-0.5 text-[10.5px] text-zinc-500">
+                    来自当前已连接的 ComfyUI 节点
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="mt-1 text-[13px] font-semibold text-amber-300">
+                    {hardware ? '未检测到本地 NVIDIA GPU' : '检测本机 GPU 中…'}
+                  </div>
+                  <div className="mt-1 text-[11.5px] text-zinc-400">
+                    {hardware ? 'nvidia-smi 不可用或无独立 N 卡' : '检测中…'}
+                  </div>
+                  <div className="mt-0.5 text-[10.5px] text-zinc-500">
+                    建议在左侧「云端算力」接入仙宫云 / AutoDL
+                  </div>
+                </>
+              )}
             </div>
 
             <div className="rounded-2xl border border-white/[0.07] bg-[#18181A] p-3.5">
-              <div className="text-[11px] text-zinc-500">CPU & 内存 (Offload 缓冲)</div>
+              <div className="text-[11px] text-zinc-500">CPU & 内存实时负载</div>
               <div className="mt-1 truncate text-[13px] font-semibold text-white">
                 {hardware?.cpu.model
                   ? `${hardware.cpu.model.replace(/\s+\d+-Core Processor/i, '').trim()} (${hardware.cpu.threads}T)`
                   : '检测本机 CPU 中…'}
               </div>
               <div className="mt-1 text-[11.5px] text-emerald-300">
-                {hardware ? `${hardware.ram.totalGB} GB RAM · 可用 ${hardware.ram.freeGB} GB` : '检测中…'}
+                {hardware
+                  ? `CPU ${hardware.cpu.usagePct ?? 0}% · 内存 ${hardware.ram.usedGB ?? Number((hardware.ram.totalGB - hardware.ram.freeGB).toFixed(1))}/${hardware.ram.totalGB} GB (${hardware.ram.usagePct ?? 0}%)`
+                  : '检测中…'}
               </div>
               <div className="mt-0.5 text-[10.5px] text-zinc-400">{hardware?.tier || '正在识别硬件档位…'}</div>
             </div>
@@ -294,12 +323,12 @@ export const HardwareWorkflowModal: React.FC = () => {
             </div>
           </div>
 
-          {/* Native ComfyUI JSON Workflow Suite */}
+          {/* Native ComfyUI JSON Workflow Suite (Show 2 Core Defaults, fold the rest) */}
           <div>
-            <div className="mb-2.5 flex items-center justify-between">
+            <div className="mb-2.5 flex items-center justify-between gap-2">
               <div>
-                <div className="text-[13px] font-medium text-white">标准化原生 ComfyUI JSON 工作流套件（可直接拖入原生 ComfyUI）</div>
-                <div className="text-[11px] text-zinc-400">覆盖 H3 T2V / I2V / FLF2V / Ref2VA / 32kHz / 3D超分 / H3 Image / MOSS Image / SeedVR2 / Kandinsky SR 2.0 / Fun ControlNet</div>
+                <div className="text-[13px] font-medium text-white">内置参考 ComfyUI 工作流模板（默认展示 2 套通用基础模板）</div>
+                <div className="text-[11px] text-zinc-400">建议在左侧「自定义工作流」导入并管理你自己机器适用的 ComfyUI API JSON</div>
               </div>
               <button
                 type="button"
@@ -308,47 +337,65 @@ export const HardwareWorkflowModal: React.FC = () => {
                 className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-sky-400/35 bg-sky-500/15 px-3 py-1.5 text-[11.5px] text-sky-300 hover:bg-sky-500/25"
               >
                 {validating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
-                全量节点在线校验
+                节点在线校验
               </button>
             </div>
 
-            <div className="grid grid-cols-2 gap-2.5">
-              {workflows.map((wf) => {
-                const v = validation[wf.filename];
-                const ok = v && v.missingNodes.length === 0;
-                return (
-                  <div
-                    key={wf.filename}
-                    className="flex items-center justify-between rounded-xl border border-white/[0.07] bg-[#18181A] px-3.5 py-2.5"
-                  >
-                    <div className="min-w-0 pr-2">
-                      <div className="truncate text-[12px] font-medium text-zinc-100">{wf.filename}</div>
-                      <div className="mt-0.5 flex items-center gap-2 text-[10.5px] text-zinc-500">
-                        <span>{wf.nodeCount} 节点 · {wf.linkCount} 连线</span>
-                        {v && (
-                          ok ? (
-                            <span className="flex items-center gap-0.5 text-emerald-400">
-                              <CheckCircle2 className="h-3 w-3" /> 校验通过
-                            </span>
-                          ) : (
-                            <span className="flex items-center gap-0.5 text-amber-400">
-                              <AlertTriangle className="h-3 w-3" /> 缺: {v.missingNodes.join(', ')}
-                            </span>
-                          )
-                        )}
-                      </div>
-                    </div>
-                    <a
-                      href={`/api/workflows/${encodeURIComponent(wf.filename)}`}
-                      download={wf.filename}
-                      className="flex shrink-0 items-center gap-1 rounded-lg bg-white/[0.07] px-2.5 py-1.5 text-[11px] text-zinc-200 hover:bg-white/[0.15]"
-                    >
-                      <Download className="h-3 w-3" /> 导出
-                    </a>
+            {(() => {
+              const visibleWfs = showAllWorkflows ? workflows : workflows.slice(0, 2);
+              const hiddenCount = Math.max(0, workflows.length - 2);
+              return (
+                <>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    {visibleWfs.map((wf) => {
+                      const v = validation[wf.filename];
+                      const ok = v?.connected && !v.error && v.missingNodes.length === 0;
+                      return (
+                        <div
+                          key={wf.filename}
+                          className="flex items-center justify-between rounded-xl border border-white/[0.07] bg-[#18181A] px-3.5 py-2.5"
+                        >
+                          <div className="min-w-0 pr-2">
+                            <div className="truncate text-[12px] font-medium text-zinc-100">{wf.filename}</div>
+                            <div className="mt-0.5 flex items-center gap-2 text-[10.5px] text-zinc-500">
+                              <span>{wf.nodeCount} 节点 · {wf.linkCount} 连线</span>
+                              {(wf.error||v?.error)?<span className="text-rose-300" title={wf.error||v.error}>读取或校验失败</span>:v&&!v.connected?<span className="text-amber-300">离线，未验证依赖</span>:v && (
+                                ok ? (
+                                  <span className="flex items-center gap-0.5 text-emerald-400">
+                                    <CheckCircle2 className="h-3 w-3" /> 节点可用
+                                  </span>
+                                ) : (
+                                  <span className="flex items-center gap-0.5 text-amber-400">
+                                    <AlertTriangle className="h-3 w-3" /> 缺: {v.missingNodes.join(', ')}
+                                  </span>
+                                )
+                              )}
+                            </div>
+                          </div>
+                          <a
+                            href={`/api/workflows/${encodeURIComponent(wf.filename)}`}
+                            download={wf.filename}
+                            className="flex shrink-0 items-center gap-1 rounded-lg bg-white/[0.07] px-2.5 py-1.5 text-[11px] text-zinc-200 hover:bg-white/[0.15]"
+                          >
+                            <Download className="h-3 w-3" /> 导出
+                          </a>
+                        </div>
+                      );
+                    })}
                   </div>
-                );
-              })}
-            </div>
+                  {hiddenCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAllWorkflows((v) => !v)}
+                      className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-xl border border-white/[0.07] bg-white/[0.025] py-1.5 text-[11px] text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200 transition-colors"
+                    >
+                      <span>{showAllWorkflows ? '收起其余高级模板' : `展开其余 ${hiddenCount} 套内置参考模板`}</span>
+                      <ChevronDown className={`h-3.5 w-3.5 transition-transform ${showAllWorkflows ? 'rotate-180' : ''}`} />
+                    </button>
+                  )}
+                </>
+              );
+            })()}
           </div>
 
           {/* Detected Local Weights Summary + Local VLM + Safe Duplicate Model Auditor */}
@@ -381,7 +428,7 @@ export const HardwareWorkflowModal: React.FC = () => {
                           await refreshHardware();
                           pushToast('已卸载本地 Qwen2.5-VL 显存占用', 'success');
                         }}
-                        className="rounded-lg bg-white/8 px-2 py-0.5 text-[10.5px] text-zinc-200 hover:bg-white/15"
+                        className="rounded-lg bg-white/[0.08] px-2 py-0.5 text-[10.5px] text-zinc-200 hover:bg-white/15"
                       >
                         释放视觉大脑显存
                       </button>
@@ -390,7 +437,7 @@ export const HardwareWorkflowModal: React.FC = () => {
                       type="button"
                       disabled={scanningDups}
                       onClick={handleScanDuplicates}
-                      className="flex items-center gap-1 rounded-lg border border-amber-400/35 bg-amber-500/12 px-2.5 py-1 text-[11px] text-amber-200 hover:bg-amber-500/22"
+                      className="flex items-center gap-1 rounded-lg border border-amber-400/35 bg-amber-500/[0.12] px-2.5 py-1 text-[11px] text-amber-200 hover:bg-amber-500/[0.22]"
                     >
                       {scanningDups ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
                       扫描重复模型释放空间
