@@ -247,12 +247,19 @@ export class SkillManager {
     return this.listSkills().find((s) => s.id === id || s.filename === id) || null;
   }
 
-  saveSkillFile({ filename, name, content }) {
+  destination({ filename, name }) {
     const ext = filename && /\.(md|txt|json)$/i.test(filename) ? path.extname(filename).toLowerCase() : '.md';
     const safeStem = sanitizeId(filename || name || `skill_${Date.now()}`);
     const finalName = `${safeStem}${ext}`;
     const fullPath = path.join(this.skillsDir, finalName);
-    fs.writeFileSync(fullPath, String(content || ''), 'utf8');
+    return {fullPath, finalName};
+  }
+
+  saveSkillFile({ filename, name, content }) {
+    const {fullPath, finalName} = this.destination({filename,name});
+    const temp = fullPath + '.tmp';
+    fs.writeFileSync(temp, String(content || ''), 'utf8');
+    fs.renameSync(temp, fullPath);
     const stat = fs.statSync(fullPath);
     return { ...parseSkillDocument(String(content || ''), finalName, fullPath), updatedAt: stat.mtime.toISOString() };
   }

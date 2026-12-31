@@ -53,11 +53,18 @@ class LocalVlmService {
     }
   }
 
+  get busy() {
+    return this.pending.size > 0 || !!(this.starting && this.starting === this.proc);
+  }
+
   getStatus() {
+    const downloaded = this.isModelDownloaded();
+    const workerAlive = Boolean(this.proc && !this.proc.killed);
     return {
       model: this.modelName,
-      downloaded: this.isModelDownloaded(),
-      workerAlive: Boolean(this.proc && !this.proc.killed),
+      downloaded,
+      downloading: Boolean(!downloaded && workerAlive && !this.loaded),
+      workerAlive,
       loadedInVram: this.loaded,
     };
   }
@@ -89,6 +96,7 @@ class LocalVlmService {
         stdio: ['pipe', 'pipe', 'ignore'],
       });
       this.proc = proc;
+      this.starting = proc;
       let resolved = false;
 
       const rl = readline.createInterface({ input: proc.stdout });
@@ -100,6 +108,7 @@ class LocalVlmService {
           if (msg.event === 'ready') {
             if (!resolved) {
               resolved = true;
+              if (this.starting === proc) this.starting = null;
               clearTimeout(startup);
               resolve(true);
             }
@@ -118,6 +127,7 @@ class LocalVlmService {
       });
 
       const ended = () => {
+        if (this.starting === proc) this.starting = null;
         clearTimeout(startup);
         if (!resolved) reject(new Error('本地语言模型未能启动，请检查 Python 环境'));
         if(this.proc===proc){
@@ -210,9 +220,12 @@ class LocalVlmService {
       // Fully terminate the Python worker process so PyTorch releases 100% of CUDA context (~1-2GB) before ComfyUI renders!
       await new Promise((resolve) => {
         let done = false;
+        let timer;
         const finish = () => {
           if (done) return;
           done = true;
+          clearTimeout(timer);
+          proc.removeListener('exit',finish);
           resolve();
         };
         proc.once('exit', finish);
@@ -221,7 +234,7 @@ class LocalVlmService {
         } catch {
           finish();
         }
-        setTimeout(() => {
+        if (!done) timer = setTimeout(() => {
           try { proc.kill('SIGKILL'); } catch {}
           finish();
         }, 2000);

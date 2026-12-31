@@ -1,3 +1,7 @@
+import { AdvancedOptions, AdvancedToggle, useAdvancedOptions } from '../AdvancedOptions';
+import { allowH3, planStoryRefs, storyboardInput, shotInputMode, hardCutPrompt, displayLens } from '../../data/storyRefs';
+import { guideToStoryboard } from '../StoryGuide';
+import {modelDefault,modelItems} from '../../data/modelDefaults';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   X,
@@ -11,6 +15,8 @@ import {
   FileUp,
   FileSpreadsheet,
   FileText,
+  PenLine,
+  UsersRound,
   Download,
   Brain,
   ChevronDown,
@@ -44,8 +50,15 @@ import type {
   StoryboardAuditReport,
   VideoGenMode,
 } from '../../types/canvas';
+import { videoLimit } from '../../data/videoDuration';
 import { useStudioStore } from '../../store/studioStore';
 import { api } from '../../services/api';
+import { ShotComposer } from './ShotComposer';
+import './storyEntries.css';
+import {StoryTools,examples,type OpenTools,type ToolPage} from './StoryTools';
+import {localScope,readLocal,writeLocal,revisions,useFormDraft} from './storyLocal';
+import {resolveRender,type Board,type Plan} from '../../data/storyTools';
+import type { Draft } from '../../data/shotDraft';
 import { NewBadge } from '../NewBadge';
 
 interface Props {
@@ -53,7 +66,15 @@ interface Props {
   onClose: () => void;
 }
 
-type ScriptViewTab = 'script' | 'cast' | 'table';
+import {StoryPreview} from './StoryPreview';
+import {patchShot,shotPrompt,splitForModel} from '../../data/storyboard';
+type ScriptViewTab = 'script' | 'cast' | 'table' | 'preview';
+const entryPoints = [
+  {id:'script', label:'剧本生成', detail:'从创意或完整剧本拆解分镜', icon:FileText},
+  {id:'cast', label:'角色生成', detail:'选择人物和场景，生成分镜草稿', icon:UsersRound},
+  {id:'manual', label:'手写分镜', detail:'逐行编写，或粘贴分镜 JSON', icon:PenLine},
+] as const;
+type StoryEntry = (typeof entryPoints)[number]['id'];
 
 const SCRIPT_LLM_PRESETS = [
   { label: 'DeepSeek V4.1 Flash', providerName: 'DeepSeek V4.1', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-flash' },
@@ -110,8 +131,29 @@ function renumberShots(list: ScriptShot[]): ScriptShot[] {
  *   3) 分镜表 (table) — distraction-free full-height manual/fine-tune editor
  * Floating bottom-right `[🔵 分镜Agent]` capsule opens an overlay drawer only on demand.
  */
-export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
+export const ScriptPanel: React.FC<Props> = props=>{
+  const project=useStudioStore(s=>s.projectId),canvas=useStudioStore(s=>s.activeCanvasId);
+  return <ScriptEditor key={localScope(project,canvas,props.node.id)} {...props}/>;
+};
+const ScriptEditor: React.FC<Props> = ({ node, onClose }) => {
   const updateNode = useStudioStore((s) => s.updateNode);
+  const linkedNodes = useStudioStore((s) => s.nodes);
+  const channels = useStudioStore((s) => s.mediaApiConfig);
+  const project=useStudioStore(s=>s.projectId),canvas=useStudioStore(s=>s.activeCanvasId);
+  const jobs=useStudioStore(s=>s.queueJobs);
+  const scope=localScope(project,canvas,node.id);
+  const scriptParams = useAdvancedOptions('story-generation');
+  const [simple,simplify]=useState(()=>readLocal('qiyu.story.simple.v1',true));
+  const [picked,pick]=useState<string[]>([]);
+  const [previewSelection,selectPreview]=useState<string[]>([]);
+  const [tools,showTools]=useState<{page:ToolPage;ids?:string[];initial:typeof node.scriptData}|null>(null);
+  const [jumpKey,remount]=useState(0);
+  const shotLimits = new Map<string, number>();
+  for (const n of linkedNodes) {
+    if (n.kind !== 'video' || n.shotLink?.script !== node.id) continue;
+    const id = n.shotLink.shot;
+    shotLimits.set(id, Math.min(shotLimits.get(id) ?? 60, videoLimit(n.modelPreset, channels, n.resolutionTier)));
+  }
   const characters = useStudioStore((s) => s.characters);
   const promptSkills = useStudioStore((s) => s.promptSkills);
   const refreshPromptSkills = useStudioStore((s) => s.refreshPromptSkills);
@@ -123,19 +165,62 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
   const isLegacy = node.kind === 'script_legacy';
   const scriptData = node.scriptData || { story: '', targetDurationSec: 60, shotCount: 6, shots: [] };
 
+  const [mode,setMode]=useState(scriptData.inputMode||'script');
+  const workflows=useStudioStore(s=>s.customWorkflows);
+  const available=modelItems('video',workflows,channels);
+  const preferred=modelDefault('video',available).model;
+  const [follow,setFollow]=useState(!!scriptData.followVideoDefault);
+  const [selectedPreset,setPreset]=useState(scriptData.videoPreset||'');
+  const preset=follow?preferred.id:selectedPreset;
+  const h3Context=!!scriptData.h3Context;
+  const h3MultiShot=!!scriptData.h3MultiShot;
+  const [aspect,setAspect]=useState(scriptData.frameAspect||'16:9');
+  const [tier,setTier]=useState(scriptData.tier||'480P');
+  const assets=useStudioStore(s=>s.assets);
+  const limit=videoLimit(preset,channels,tier);
   const [activeView, setActiveView] = useState<ScriptViewTab>(scriptData.activeView || 'script');
   const [story, setStory] = useState(scriptData.story || '');
+  const [recovered,offer]=useState(()=>{
+    const saved=readLocal<string|null>(scope+'.script',null);
+    return saved&&typeof saved==='string'&&saved!==story?saved:null;
+  });
+  const storyCache=useFormDraft(isLegacy?undefined:scope+'.script',story);
   const [targetSec, setTargetSec] = useState(scriptData.targetDurationSec || 60);
   const [shotCount, setShotCount] = useState(scriptData.shotCount || 6);
   const [shots, setShots] = useState<ScriptShot[]>(scriptData.shots || []);
   useEffect(()=>{if(node.scriptData?.shots)setShots(node.scriptData.shots)},[node.scriptData?.shots])
   const [bible, setBible] = useState<ScriptBible | null>(scriptData.bible || null);
+  const references = useMemo(()=>planStoryRefs(shots,bible,characters),[shots,bible,characters]);
+  useEffect(()=>{
+    const current=useStudioStore.getState().nodes.find(n=>n.id===node.id)?.scriptData;
+    if(current&&!isLegacy&&(current.inputMode!==mode||current.videoPreset!==preset||Boolean(current.followVideoDefault)!==follow||current.frameAspect!==aspect||current.tier!==tier||current.shotCount!==shotCount||current.targetDurationSec!==targetSec))
+      updateNode(node.id,{scriptData:{...current,inputMode:mode,videoPreset:preset,followVideoDefault:follow,frameAspect:aspect,tier,shotCount,targetDurationSec:targetSec}});
+  },[mode,preset,follow,aspect,tier,targetSec,shotCount]);
   const [selectedSkillId, setSelectedSkillId] = useState<string>(
     scriptData.selectedSkillId || 'storyboard_cinema_h3'
   );
   const [uploadingSkill, setUploadingSkill] = useState(false);
 
-  const [prevBackup, setPrevBackup] = useState<{ shots: ScriptShot[]; bible: ScriptBible | null } | null>(null);
+  type Backup={shots:ScriptShot[];bible:ScriptBible|null};
+  const [prevBackup, storeBackup] = useState<(Backup&{story:string;targetSec:number;shotCount:number;mode:typeof mode})|null>(null);
+  const setPrevBackup=(snapshot:Backup|null)=>storeBackup(snapshot?{...snapshot,story,targetSec,shotCount,mode}:null);
+  const board:Board={story,bible,shots,targetSec,shotCount,mode};
+  const plan:Plan={preset,tier,aspect,channels,models:available,prior:new Map()};
+  const images=new Map<string,string>();
+  for(const n of linkedNodes){
+    if(n.kind==='video'&&n.shotLink?.script===node.id)plan.prior.set(n.shotLink.shot,n);
+    if(n.kind==='image'&&n.scriptOwner===node.id&&n.anchorName&&n.mediaUrl)
+      images.set((n.anchorKind||'character')+':'+n.anchorName,n.mediaUrl);
+  }
+  for(const s of shots)if(s.render||preset)shotLimits.set(s.id,resolveRender(s,plan).limit);
+  const ceilingFor=(s:ScriptShot)=>shotLimits.get(s.id)??limit;
+  const [previewStart,setPreviewStart]=useState(0);
+  const [composer,setComposer]=useState<{kind:'cast'|'manual'; initial:typeof node.scriptData}|null>(null);
+  // Entry selection and uncommitted drafts belong to this editor session only.
+  useEffect(()=>{pick(prev=>prev.some(id=>!shots.some(s=>s.id===id))?prev.filter(id=>shots.some(s=>s.id===id)):prev)},[shots]);
+  const [entry,setEntry]=useState<StoryEntry>('script');
+  const [visited,setVisited]=useState<Partial<Record<StoryEntry,boolean>>>({});
+  const entryId=React.useId();
   const [directorThinking, setDirectorThinking] = useState<string>(scriptData.thinking || '');
   const [breakdownProvider, setBreakdownProvider] = useState<string>(scriptData.provider || '');
   const [usedFallback, setUsedFallback] = useState<boolean>(Boolean(scriptData.usedFallback));
@@ -164,10 +249,25 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
   );
   const [agentInput, setAgentInput] = useState('');
   const [agentBusy, setAgentBusy] = useState(false);
+  const busyWithScript=breaking||agentBusy||importingDoc;
+  const selectEntry=(next:StoryEntry)=>{
+    if (next!=='script' && busyWithScript) return;
+    setEntry(next);
+    if(next!=='script' && !visited[next])setVisited(v=>({...v,[next]:true}));
+  };
+  const openTools:OpenTools=(page,ids)=>{
+    if(busyWithScript)return pushToast('请等待本次分镜操作完成','info');
+    showTools({page,ids:ids||(activeView==='preview'?previewSelection:picked).filter(id=>shots.some(s=>s.id===id)),initial:node.scriptData});
+  };
+  const savePoint=(title:string)=>{
+    if(isLegacy||(!shots.length&&!story.trim()&&!bible))return;
+    void revisions(scope,{board,title}).catch(()=>pushToast('未能保存本机版本，请检查磁盘空间','error'));
+  };
+  const inEditor=!isLegacy&&(activeView==='script'||(activeView==='preview'&&!shots.length));
   const [streamStatus, setStreamStatus] = useState<string>('');
   const [streamThinking, setStreamThinking] = useState<string>('');
   const [streamChars, setStreamChars] = useState<number>(0);
-  const [autoApplyAgent, setAutoApplyAgent] = useState(true);
+  const [autoApplyAgent, setAutoApplyAgent] = useState(false);
   const [collapsedAgentThink, setCollapsedAgentThink] = useState<Record<string, boolean>>({});
   const agentMsgEndRef = useRef<HTMLDivElement>(null);
   const streamAbortRef = useRef<AbortController | null>(null);
@@ -268,10 +368,10 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
     const timer = window.setTimeout(async () => {
       setAuditing(true);
       try {
-        const rep = await api.auditStoryboard({ shots, bible });
+        const rep = await api.auditStoryboard({ shots, bible, story });
         if (!cancelled) setAuditReport(rep);
       } catch {
-        // non-blocking
+        if(!cancelled)setAuditReport(null);
       } finally {
         if (!cancelled) setAuditing(false);
       }
@@ -280,7 +380,7 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [shots, bible, isLegacy]);
+  }, [shots, bible, isLegacy,story]);
 
   const syncData = (
     nextShots: ScriptShot[],
@@ -305,7 +405,7 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
     const nextHist = extra?.agentHistory !== undefined ? extra.agentHistory : agentMessages;
     updateNode(node.id, {
       scriptData: {
-        story: nextStory,
+        ...scriptData,inputMode:mode,videoPreset:preset,followVideoDefault:follow,frameAspect:aspect,tier,story: nextStory,
         targetDurationSec: nextTarget,
         shotCount: nextCount,
         shots: nextShots,
@@ -322,6 +422,7 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
   };
 
   const switchView = (nextView: ScriptViewTab) => {
+    setPreviewStart(0);
     setActiveView(nextView);
     setAuditPopoverOpen(false);
     setThinkingPopoverOpen(false);
@@ -429,9 +530,13 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
 
   const updateBible = (nextBible: ScriptBible | null) => {
     setBible(nextBible);
-    syncData(shots, story, targetSec, shotCount, { bible: nextBible });
+    syncData(shots.map(s=>s.manualPrompt?s:{...s,h3Prompt:shotPrompt(s,nextBible)}), story, targetSec, shotCount, { bible: nextBible });
   };
 
+  const imagePicker=(value:string|undefined,change:(v:string)=>void,title:string)=><select aria-label={title} value={value||''} onChange={e=>change(e.target.value)} className="w-full rounded-lg bg-zinc-800 p-2 text-xs">
+    <option value="">{title} · 从资产选择</option>
+    {assets.filter(a=>a.type==='image').map(a=><option key={a.id} value={a.url}>{a.name}</option>)}
+  </select>;
   const importFromCharacterLibrary = () => {
     if (!characters.length) {
       pushToast('画布角色库暂无角色，请先在角色库添加或手动新增', 'info');
@@ -530,13 +635,13 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
     let nextShots = shots;
     if (op === 'replace_all' && Array.isArray(payload.shots) && payload.shots.length > 0) {
       setPrevBackup({ shots: [...shots], bible });
-      nextShots = renumberShots(payload.shots);
+      nextShots = renumberShots(payload.shots).map((s,i)=>({...s,id:shots[i]?.id||crypto.randomUUID()}));
     } else if (op === 'append_shots' && Array.isArray(payload.shots) && payload.shots.length > 0) {
       setPrevBackup({ shots: [...shots], bible });
       const offset = shots.length;
       const appended = payload.shots.map((s, i) => ({
         ...s,
-        id: s.id || `shot-${Date.now()}-${i + 1}`,
+        id: crypto.randomUUID(),
         shotNumber: offset + i + 1,
       }));
       nextShots = renumberShots([...shots, ...appended]);
@@ -549,7 +654,10 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
       nextShots = shots.map((s, idx) => {
         const num = s.shotNumber || idx + 1;
         const patch = patchMap.get(num);
-        return patch ? { ...s, ...patch, shotNumber: num } : s;
+        if(!patch)return s;
+        if(s.manualPrompt&&!window.confirm('第 '+num+' 镜有手改提示词，用精修结果替换？取消将保留本镜。'))return s;
+        const updated=patchShot(s,{...patch,manualPrompt:false,shotNumber:num,repairNeeded:false},nextBible);
+        return {...updated,manualPrompt:false};
       });
     } else if (payload.bible) {
       setPrevBackup({ shots: [...shots], bible });
@@ -583,7 +691,8 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
     pushToast('已中止本次分镜推演', 'info');
   };
 
-  const handleSendAgentMsg = async (presetText?: string) => {
+  const handleSendAgentMsg = async (presetText?: string, focusShot?:ScriptShot, draftOnly=false) => {
+    const startingData=useStudioStore.getState().nodes.find(n=>n.id===node.id)?.scriptData;
     const text = (presetText ?? agentInput).trim();
     if (!text || agentBusy) return;
 
@@ -617,9 +726,10 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
           story,
           shots: shots as unknown as Array<Record<string, unknown>>,
           bible,
-          storyboardSkillId: selectedSkillId,
+          storyboardSkillId: selectedSkillId,h3Context:h3Context&&allowH3(preset),h3MultiShot:h3MultiShot&&allowH3(preset),
           targetDurationSec: targetSec,
           shotCount,
+          maxSeconds:focusShot?ceilingFor(focusShot):limit,
         },
         {
           signal: ac.signal,
@@ -629,6 +739,14 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
           onError: (errMsg) => pushToast(errMsg, 'error'),
           onDone: (res) => {
             receivedDone = true;
+            if(draftOnly){
+              res={...res,operation:'none',shots:[],patches:[],bible:null,updatedStory:null,audit:null};
+            }
+            if(focusShot){
+              const patch=res.patches?.find(p=>Number(p.shotNumber)===focusShot.shotNumber);
+              res={...res,operation:patch?'patch_shots':'none',shots:[],patches:patch?[patch]:[],bible:null,updatedStory:null,audit:null,
+                reply:patch?res.reply:'本次没有返回第 '+focusShot.shotNumber+' 镜的局部修改，原分镜已保留。'+(res.fallbackReason||'')};
+            }
             const parsedShots = (res.shots || []) as unknown as ScriptShot[];
             const parsedPatches = (res.patches || []) as unknown as Array<Partial<ScriptShot> & { shotNumber: number }>;
             const hasMutation =
@@ -657,7 +775,11 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
 
             let finalMessages = [...nextWithUser, assistantMsg];
 
-            if (hasMutation && autoApplyAgent) {
+            const latest=useStudioStore.getState().nodes.find(n=>n.id===node.id)?.scriptData;
+            if(latest!==startingData){
+              if(latest)updateNode(node.id,{scriptData:{...latest,agentHistory:finalMessages.slice(-30)}});
+              pushToast('等待期间分镜已变化，已保留最新编辑，请手动核对建议','info');
+            } else if (hasMutation && autoApplyAgent && selectedSkillId!=='storyboard_cinematic_screenwriter') {
               assistantMsg.applied = true;
               finalMessages = [...nextWithUser, assistantMsg];
               const didApply = applyAgentResultToTable(
@@ -684,7 +806,7 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
                       : res.operation === 'replace_all'
                         ? `已更新角色设定与全部 ${parsedShots.length} 个分镜`
                         : '已更新角色与画风设定';
-                const scoreSuffix = res.audit ? ` · 体检 ${res.audit.score}分` : '';
+                const scoreSuffix = res.audit ? ` · 规则检查 ${res.audit.issues.length} 项提醒` : '';
                 pushToast(`分镜Agent：${actionHint}${scoreSuffix}`, res.usedFallback ? 'info' : 'success');
               }
             } else {
@@ -717,19 +839,23 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
       ? `\n请同步修复该镜头的体检告警：${shotIssues.map((it) => `${it.title}（${it.suggestion}）`).join('；')}`
       : '';
     const prompt = `请单独精修第 ${shot.shotNumber} 镜（严格使用 patch_shots，只修改第 ${shot.shotNumber} 镜，保持其它镜头不动）：提升画面电影质感、动作物理合理性、32kHz 立体声拟音与前后镜衔接，确保纯正向无否定词并严格遵守 MiniMax H3 三段式格式。${issueHints}`;
-    handleSendAgentMsg(prompt);
+    handleSendAgentMsg(prompt,shot);
   };
 
   const handleImportDocFile = async (file: File) => {
     setImportingDoc(true);
     try {
+      if(shots.length&&!confirm('导入将替换当前分镜。原有画布素材会保留，继续？'))return;
+      if(shots.length)setPrevBackup({shots,bible});
       const res = await api.importScriptDoc(file);
       if (res.mode === 'storyboard_table' && res.shots.length > 0) {
-        const parsedShots = renumberShots(res.shots as unknown as ScriptShot[]);
+        const parsedShots = (res.shots as unknown as ScriptShot[]).map(s=>({...s,id:crypto.randomUUID()}));
+        setMode('table');
         const totalDur = res.totalDurationSec || parsedShots.reduce((a, b) => a + Number(b.duration || 5), 0);
         setStory(res.story);
         setTargetSec(totalDur);
         setShotCount(parsedShots.length);
+        savePoint('导入分镜前');
         setActiveView('table');
         syncData(parsedShots, res.story, totalDur, parsedShots.length, { activeView: 'table' });
         setImportedBadge(`${res.filename} · ${parsedShots.length} 镜`);
@@ -739,8 +865,9 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
         setStory(res.story);
         setShotCount(nextCount);
         setTargetSec(nextDur);
-        setActiveView('script');
-        syncData(shots, res.story, nextDur, nextCount, { activeView: 'script' });
+        setEntry('script');setActiveView('script');setMode('script');
+        if(shots.length)setPrevBackup({shots,bible});
+        syncData([], res.story, nextDur, nextCount, { activeView: 'script' });
         setImportedBadge(`${res.filename} · ${res.pageCount}页`);
       }
       pushToast(res.summary, 'success');
@@ -771,7 +898,15 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
     }
   };
 
-  const handleBreakdown = async (switchToTableAfter = false) => {
+  const handleBreakdown = async () => {
+    if(mode==='table'){if(shots.length)switchView('preview');else pushToast('请先导入已有分镜表','info');return}
+    if(!story.trim()&&!bible?.characters?.length)return pushToast('请先输入剧本或添加角色','info');
+    if(shots.length&&!window.confirm('重新拆镜会替换当前分镜，保留原节点成片。继续？'))return;
+    const count=Math.max(Math.ceil(targetSec/limit),shotCount);
+    const initial=useStudioStore.getState().nodes.find(n=>n.id===node.id)?.scriptData;
+    if(count>120)return pushToast('超过 120 镜，请按章节拆分','error');
+    if(count>shotCount&&!window.confirm('每镜最多 '+limit+' 秒，目标需至少 '+count+' 镜。按 '+count+' 镜拆分？'))return;
+    if(count>targetSec)return pushToast('目标时长过短，每个镜头至少需要 1 秒','error');
     setBreaking(true);
     try {
       const castStoryHint =
@@ -779,21 +914,31 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
           ? `围绕角色「${bible.characters.map((c) => c.name).join('、')}」展开的电影短片，风格：${bible.visualStyle || '电影实拍'}`
           : story;
       const res = await api.breakdownScript({
-        story:
-          castStoryHint ||
-          '雨夜霓虹的赛博都市，信使林夏携带胶片记忆核心穿过高架与旧巷，在黎明前将真相交到档案修复师陈默手中。',
+        story:castStoryHint,
         targetDurationSec: targetSec,
-        shotCount,
+        shotCount:count,inputMode:mode,maxSeconds:limit,
         bible,
-        storyboardSkillId: selectedSkillId,
+        storyboardSkillId: selectedSkillId,h3Context:h3Context&&allowH3(preset),h3MultiShot:h3MultiShot&&allowH3(preset),
       });
-      const parsed = renumberShots((res.shots || []) as unknown as ScriptShot[]);
+      const live=useStudioStore.getState().nodes.find(n=>n.id===node.id)?.scriptData;
+      if(live!==initial&&!window.confirm('拆镜期间原稿或设置已改动。仍要使用先前请求的结果吗？取消将保留当前编辑。'))return;
+      const parsed = renumberShots((res.shots || []) as unknown as ScriptShot[]).map((s,i)=>({...s,id:shots[i]?.id||crypto.randomUUID()}));
+      if(parsed.length!==count&&!window.confirm('为避免跨场混剪，实际拆出 '+parsed.length+' 镜，原计划 '+count+' 镜。使用这版分镜？'))return;
+      setShotCount(parsed.length);setTargetSec(res.totalDurationSec);
       const nextThinking = res.thinking || '';
       const nextProvider = res.provider || '';
       const nextFallback = Boolean(res.usedFallback);
       const nextReason = res.fallbackReason || '';
       const nextBible = res.bible || bible;
-      const nextView: ScriptViewTab = switchToTableAfter ? 'table' : activeView;
+      if(nextBible&&bible){
+        for(const c of nextBible.characters){
+          const match=bible.characters.find(a=>a.name===c.name);
+          if(match){c.referenceUrl=match.referenceUrl;c.variants=match.variants}
+        }
+        for(const l of nextBible.locations)l.referenceUrl=bible.locations.find(a=>a.name===l.name)?.referenceUrl;
+      }
+      const nextView: ScriptViewTab = 'preview';
+      savePoint('重新拆镜前');
       setPrevBackup(shots.length ? { shots: [...shots], bible } : null);
       setDirectorThinking(nextThinking);
       setBreakdownProvider(nextProvider);
@@ -801,7 +946,7 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
       setFallbackReason(nextReason);
       if (nextBible) setBible(nextBible);
       if (res.audit) setAuditReport(res.audit);
-      if (switchToTableAfter) setActiveView('table');
+      setActiveView(nextView);
       syncData(parsed, story || res.title, res.totalDurationSec, parsed.length, {
         activeView: nextView,
         bible: nextBible,
@@ -810,10 +955,10 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
         usedFallback: nextFallback,
         fallbackReason: nextReason,
       });
-      const auditTag = res.audit ? ` · 体检 ${res.audit.score}分` : '';
+      const auditTag = res.audit ? ` · 规则检查 ${res.audit.issues.length} 项提醒` : '';
       pushToast(
         nextFallback
-          ? `已按离线模板拆解 ${parsed.length} 镜${auditTag}（连接大模型 API 可开启真实导演拆镜）`
+          ? `${nextProvider||'离线拆镜'} · ${parsed.length} 镜${auditTag}`
           : `已拆解 ${parsed.length} 个分镜（${res.totalDurationSec}s${auditTag}）`,
         nextFallback ? 'info' : 'success'
       );
@@ -825,13 +970,62 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
   };
 
   const updateShot = (idx: number, patch: Partial<ScriptShot>) => {
-    const next = shots.map((s, i) => (i === idx ? { ...s, ...patch } : s));
+    const current=shots[idx];
+    const content=Object.keys(patch).some(k=>['visual','location','character','scale','camera','dialogueAudio','transitionNote'].includes(k));
+    if(content&&current.manualPrompt){
+      if(!window.confirm('本镜有手改提示词。用更新后的分镜重新生成提示词？取消将保留原内容。'))return;
+      patch={...patch,manualPrompt:false};
+    }
+    if(current.manualPrompt&&patch.manualPrompt===false)setPrevBackup({shots,bible});
+    const next=shots.map((s,i)=>i===idx?patchShot(s,patch,bible):s);
     syncData(next);
+  };
+
+  const openComposer=(kind:'cast'|'manual')=>{
+    if (breaking || agentBusy || importingDoc) return pushToast('请等待当前分镜操作完成','info');
+    setComposer({kind,initial:useStudioStore.getState().nodes.find(n=>n.id===node.id)?.scriptData});
+  };
+  const appendDraft=(draft:Draft,initial:typeof node.scriptData,submitted?:'manual'|'cast')=>{
+    const current=useStudioStore.getState().nodes.find(n=>n.id===node.id);
+    if(!current||current.scriptData!==initial)throw Error('原稿或设置已改动，请返回修改后重新预览，原有分镜已保留。');
+    const next=[...shots,...draft.shots.map((s,i)=>({...s,shotNumber:shots.length+i+1}))];
+    const total=next.reduce((sum,s)=>sum+s.duration,0);
+    const source=story||(!shots.length?draft.source:'');
+    savePoint('追加前');
+    setPrevBackup({shots,bible});
+    setPreviewStart(shots.length);
+    setStory(source);setBible(draft.bible);setTargetSec(total);setShotCount(next.length);
+    if(draft.provider!==undefined)setBreakdownProvider(draft.provider);
+    if(draft.usedFallback!==undefined)setUsedFallback(draft.usedFallback);
+    if(draft.fallbackReason!==undefined)setFallbackReason(draft.fallbackReason);
+    setActiveView('preview');
+    syncData(next,source,total,next.length,{
+      bible:draft.bible,activeView:'preview',
+      ...(draft.provider!==undefined?{provider:draft.provider}:{}),
+      ...(draft.usedFallback!==undefined?{usedFallback:draft.usedFallback}:{}),
+      ...(draft.fallbackReason!==undefined?{fallbackReason:draft.fallbackReason}:{}),
+    });
+    if(submitted){
+      setVisited(v=>({...v,[submitted]:false}));
+      setEntry('script');
+    }
+    setComposer(null);
+    pushToast('已'+(shots.length?'追加':'写入')+draft.shots.length+' 镜，可撤回','success');
+  };
+  const restoreBackup=()=>{
+    if(!prevBackup)return;
+    const saved=prevBackup;
+    setStory(saved.story);setMode(saved.mode);setTargetSec(saved.targetSec);setShotCount(saved.shotCount);
+    setBible(saved.bible);setPrevBackup(null);
+    const view=saved.shots.length?activeView:'script';
+    setActiveView(view);
+    syncData(saved.shots,saved.story,saved.targetSec,saved.shotCount,{bible:saved.bible,activeView:view});
   };
 
   const moveShot = (idx: number, delta: -1 | 1) => {
     const targetIdx = idx + delta;
     if (targetIdx < 0 || targetIdx >= shots.length) return;
+    setPrevBackup({shots,bible});
     const copy = [...shots];
     const [item] = copy.splice(idx, 1);
     copy.splice(targetIdx, 0, item);
@@ -839,6 +1033,12 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
   };
 
   const deleteShot = (idx: number) => {
+    const dependencies=linkedNodes.filter(n=>n.shotLink?.script===node.id&&n.shotLink.shot===shots[idx].id);
+    if(node.lockedContent||dependencies.some(n=>n.lockedContent||n.activeJobId))return pushToast('脚本或镜头已锁定，或正在生成，请稍后再试。','info');
+    if(!window.confirm('删除第 '+shots[idx].shotNumber+' 镜？关联 '+dependencies.length+' 个节点，'+dependencies.filter(n=>n.mediaUrl).length+' 份成片将保留并在同步后归档。'))return;
+    setPrevBackup({shots,bible});
+    savePoint('删除镜头前');
+    if(shots.length===1){setActiveView('table');syncData([],story,targetSec,shotCount,{activeView:'table'});return}
     syncData(renumberShots(shots.filter((_, i) => i !== idx)));
   };
 
@@ -866,18 +1066,146 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
         'non_diegetic_music: Subtle atmospheric cinematic score.',
       ].join('\n'),
     };
-    syncData([...shots, item]);
+    setPrevBackup({shots,bible});
+    syncData([...shots, {...item,h3Prompt:shotPrompt(item,bible)}]);
   };
 
-  const handleSpawnCanvas = () => {
-    if (!shots.length) {
-      pushToast('请先生成或添加至少 1 个分镜镜头', 'info');
+  const models=channels.providers.filter(p=>p.enabled).flatMap(p=>p.videoModels.map(m=>({value:'api:'+p.id+':'+m.id,label:p.name+' · '+m.label,model:m})));
+  const tiers=models.find(m=>m.value===preset)?.model.resolutions;
+  const conflicts=shots.filter(s=>s.duration>ceilingFor(s));
+  const seconds=shots.reduce((sum,s)=>sum+Number(s.duration||0),0);
+  const price=models.find(m=>m.value===preset)?.model.pricePerSecond;
+  const localShot=(shot:ScriptShot)=>allowH3(resolveRender(shot,plan).model);
+  const hasOverrides=shots.some(s=>s.render&&Object.keys(s.render).length>0);
+  const useContext=(i:number)=>!!(h3Context&&i>0&&localShot(shots[i])&&localShot(shots[i-1]));
+  if(tools)plan.modes=new Map(shots.map((s,i)=>[s.id,shotInputMode(s,shots[i-1],references.byShot[i],useContext(i)).mode]));
+  const settings=<div className="flex flex-wrap items-center gap-1 text-xs">
+    <select aria-label="目标视频渠道" className="min-w-0 flex-1 bg-zinc-800 rounded-lg p-1.5" value={follow?'$default':preset} onChange={e=>{
+      const useDefault=e.target.value==='$default',id=useDefault?preferred.id:e.target.value;
+      setFollow(useDefault);setPreset(id);
+      setTier(models.find(m=>m.value===id)?.model.resolutions?.[0]||'480P')
+    }}>
+      <option value="">本地 H3 / 保留已选模型</option>
+      <option value="$default">跟随默认 · {preferred.label}{preferred.isApi?'（API）':''}</option>{models.map(m=><option key={m.value} value={m.value}>{m.label}</option>)}
+    </select>
+    <select aria-label="分镜画幅" className="bg-zinc-800 rounded-lg p-1.5" value={aspect} onChange={e=>setAspect(e.target.value)}>{['16:9','9:16','1:1','21:9'].map(a=><option key={a}>{a}</option>)}</select>
+    <select aria-label="分镜分辨率" className="bg-zinc-800 rounded-lg p-1.5" value={tier} onChange={e=>setTier(e.target.value)}>{(tiers?.length?tiers:['384P','480P','544P','768P','1080P']).map(a=><option key={a}>{a}</option>)}</select>
+    {allowH3(preset)&&<div className="basis-full flex flex-wrap gap-x-3 gap-y-1 py-1 text-[11px] text-zinc-300">
+      <label className="flex items-center gap-1 cursor-pointer"><input type="checkbox" className="accent-sky-400" checked={h3Context}
+        onChange={e=>updateNode(node.id,{scriptData:{...scriptData,h3Context:e.target.checked}})}/>同场景 H3 续接</label>
+      <label className="flex items-center gap-1 cursor-pointer"><input type="checkbox" className="accent-sky-400" checked={h3MultiShot}
+        onChange={e=>updateNode(node.id,{scriptData:{...scriptData,h3MultiShot:e.target.checked}})}/>段内多 Shot 硬切</label>
+      {h3Context&&<div className="basis-full text-sky-300">本地 H3 · 同场景承接上段 22 帧。换场、指定首帧、超过 14 秒沿用常规方式。需 MiniMaxH3AddGuide。</div>}
+      {h3MultiShot&&<div className="basis-full text-zinc-400">5 秒起建议一次硬切，保留手写、多 Shot 和一镜到底提示词。实际切点由模型决定。</div>}
+      {(h3Context||h3MultiShot)&&shots.length>0&&<span className="text-zinc-300">建节点时生效 · {shots.filter((shot,i)=>shotInputMode(shot,shots[i-1],references.byShot[i],useContext(i)).context).length} 段续接 · {shots.filter(shot=>hardCutPrompt(shot,h3MultiShot&&localShot(shot))!==shot.h3Prompt).length} 段补切镜</span>}
+    </div>}
+    {!!shots.length&&<div className="basis-full text-[11px] text-zinc-400 leading-5">
+      开拍检查 · {shots.length} 镜 / {seconds} 秒 · {references.cast.length} 位角色 · {references.places.length} 个场景
+      {hasOverrides&&<button type="button" className="text-sky-300" onClick={()=>openTools('batch')}> · 含单镜设置</button>}
+      {!hasOverrides&&preset.startsWith('api:')&&(price!=null?' · 视频估算 ¥'+(seconds*price).toFixed(2):' · 单价未知，以渠道结算为准')}
+      {conflicts.length>0&&<button className="ml-2 text-amber-300" onClick={()=>{
+        const next=splitForModel(shots,ceilingFor,bible);
+        if(next.length>120)return pushToast('拆分后镜头过多，请分章节处理','info');
+        if(confirm('拆分为 '+next.length+' 镜并重建超长镜头的提示词？已生成的视频保留。'))syncData(next,story,targetSec,next.length,{activeView:'preview'});
+      }}>{conflicts.length} 镜超长 · 自动拆镜</button>}
+      {shots.some(s=>!s.h3Prompt?.trim())&&<span className="ml-2 text-amber-300">含空提示词</span>}
+      {shots.some(s=>s.recommendedMode==='ref2va'&&!s.still)&&!bible?.characters?.length&&!bible?.locations?.length&&<span className="ml-2 text-amber-300">请检查多图参考素材</span>}
+    </div>}
+  </div>;
+  const viewSettings=simple?<div className="story-view-info">
+    <span>{available.find(m=>m.id===preset)?.label||(preset?'原渠道不可用':'本地 H3 / 保留已选模型')} · {aspect} · {tier}</span>
+    <span>{shots.length} 镜 · {seconds} 秒{hasOverrides?' · 含单镜设置':''}</span>
+    <button type="button" onClick={()=>{simplify(false);writeLocal('qiyu.story.simple.v1',false)}}>{conflicts.length?conflicts.length+' 镜超长 · 处理':'进入专业模式'}</button>
+  </div>:settings;
+  const spawn=(fork=false,selected?:string[])=>{
+    if(!shots.length)return pushToast('请先生成分镜','info');
+    for(const s of shots){
+      if(!s.render)continue;
+      const info=resolveRender(s,plan,fork);
+      if(info.missing||info.badTier)return pushToast('请在批量编辑里检查第 '+s.shotNumber+' 镜的模型和分辨率','error');
+    }
+    if(shots.some(s=>!s.render?.tier&&!s.render?.model)&&tiers?.length&&!tiers.includes(tier))return pushToast('目标模型分辨率已更改，请重选分辨率','error');
+    if(shots.some(s=>!Number.isFinite(s.duration)||s.duration<1))return pushToast('镜头时长必须为正数','error');
+    if(preset&&shots.some(s=>!s.render?.model)&&!available.some(m=>m.id===preset))return pushToast('原渠道不可用，请重选','error');
+    const existing=linkedNodes.filter(n=>n.shotLink?.script===node.id&&n.kind==='video');
+    const ceiling=(s:ScriptShot)=>fork?resolveRender(s,plan,true).limit:ceilingFor(s);
+    const over=shots.filter(s=>s.duration>ceiling(s));
+    if(over.length){
+      const total=shots.reduce((a,s)=>a+Math.ceil(s.duration/ceiling(s)),0);
+      if(total>120)return pushToast('拆分后超过 120 镜，请分章节处理','error');
+      if(window.confirm('超出模型上限。'+over.map(s=>'第'+s.shotNumber+'镜 '+s.duration+'s → '+Math.ceil(s.duration/ceiling(s))+'镜（每镜最多 '+ceiling(s)+' 秒）').join('，')+'。只拆分超长镜头，重新生成其提示词。先预览，再同步？')){
+        const next=splitForModel(shots,ceiling,bible);
+        setPrevBackup({shots,bible});setActiveView('preview');setShotCount(next.length);
+        syncData(next,story,targetSec,next.length,{activeView:'preview'});
+      }
       return;
     }
-    spawnStoryboardPipeline(story, shots, node.id, bible);
+    const data={...scriptData,inputMode:mode,videoPreset:preset,followVideoDefault:follow,frameAspect:aspect,tier,story,shots,bible,shotCount:shots.length,targetDurationSec:targetSec};
+    if(!fork&&existing.length){
+      const reused=existing.filter(n=>shots.some(s=>s.id===n.shotLink?.shot)).length;
+      if(!window.confirm('同步 '+reused+' 镜，新增 '+Math.max(0,shots.length-reused)+' 镜，归档 '+(existing.length-reused)+' 镜。将关联 '+references.cast.length+' 位角色、'+references.places.length+' 个场景。已生成素材保留，锁定和生成中的镜头跳过。继续？'))return;
+    }
+    if(!fork)updateNode(node.id,{scriptData:data});
+    const spawnedId = spawnStoryboardPipeline(story,shots,fork?undefined:node.id,bible,data) || node.id;
+    const state=useStudioStore.getState();
+    if(selected?.length){
+      const requested=state.nodes.filter(n=>n.kind==='video'&&n.shotLink?.script===spawnedId&&selected.includes(n.shotLink.shot));
+      if(requested.some(n=>n.lockedContent||n.lockedGeneration||n.activeJobId))return pushToast('勾选的镜头已锁定或正在生成，请先取消勾选这些镜头','info');
+      const ids=new Set(requested.map(n=>n.id));
+      const extra:string[]=[];
+      for(const id of ids){
+        const target=state.nodes.find(n=>n.id===id);
+        for(const edge of state.edges){
+          if(edge.targetId!==id||!storyboardInput(edge,target)||(!['first_frame','ref_image'].includes(edge.role||'')&&edge.storyLink!=='guide'&&edge.storyLink!=='h3_context')||target?.fixedInputs?.[edge.sourceId]||ids.has(edge.sourceId))continue;
+          const src=state.nodes.find(n=>n.id===edge.sourceId);
+          if(!src||!['image','video'].includes(src.kind))continue;
+          if(src.kind==='image'||edge.storyLink==='h3_context'?src.mediaUrl:src.lastFrameUrl)continue;
+          if(src.activeJobId||src.lockedGeneration||src.mediaUrl)return pushToast('请先检查上游素材或尾帧：'+src.title,'info');
+          ids.add(src.id);extra.push(src.title);
+        }
+      }
+      if(extra.length&&!window.confirm('已同步到画布。试渲还需先生成 '+extra.length+' 个上游素材：\n'+extra.join('\n')+'\n一起加入提交预览？取消将保留节点，不提交任务。')){
+        onClose();
+        requestAnimationFrame(()=>guideToStoryboard(spawnedId));
+        return;
+      }
+      void state.runSelectedChain([...ids]);
+      onClose();
+      return;
+    }
     onClose();
+    requestAnimationFrame(()=>guideToStoryboard(spawnedId));
   };
-
+  const handleSpawnCanvas=()=>spawn();
+  const applyBoard=async(next:Board,title:string)=>{
+    const stale=()=>useStudioStore.getState().nodes.find(n=>n.id===node.id)?.scriptData!==tools?.initial;
+    if(stale())throw Error('原稿已变化，请重新打开分镜工具。');
+    const changedIds=new Set([...shots,...next.shots].filter(s=>!shots.includes(s)||!next.shots.includes(s)).map(s=>s.id));
+    const checkLocks=()=>{
+      const current=useStudioStore.getState().nodes;
+      if(current.some(n=>n.id===node.id?n.lockedContent:n.shotLink?.script===node.id&&changedIds.has(n.shotLink.shot)&&(n.activeJobId||n.lockedContent)))
+        throw Error('脚本或所选镜头已锁定，或正在生成，请稍后再试。');
+    };
+    checkLocks();
+    try{await revisions(scope,{board,title:title+'前'})}catch{throw Error('本机备份失败，未改动原稿。请检查磁盘空间。')}
+    if(stale())throw Error('操作期间原稿发生变化，请重新打开分镜工具。');
+    checkLocks();
+    setPrevBackup({shots,bible});setStory(next.story);setBible(next.bible);setMode(next.mode);
+    setTargetSec(next.targetSec);setShotCount(next.shotCount);
+    const view=next.shots.length?activeView:'script';
+    setActiveView(view);
+    syncData(next.shots,next.story,next.targetSec,next.shotCount,{bible:next.bible,activeView:view});
+    pick([]);showTools(null);
+    pushToast(title+'完成，原稿已备份','success');
+  };
+  const setSample=(index:number)=>{
+    if(!examples[index])return;
+    if(story.trim()&&!confirm('用示例替换输入区文字？已有分镜、角色和成片会保留。'))return;
+    savePoint('载入示例前');
+    const sample=examples[index][1];
+    setMode(index===2?'ad':'script');setStory(sample);
+    syncData(shots,sample);
+  };
   const characterOptions = useMemo(() => {
     const seen = new Set<string>();
     const opts: Array<{ value: string; label: string }> = [];
@@ -944,7 +1272,7 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
                   <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
                 )}
                 <span>
-                  出片体检 {auditReport.score}分
+                  规则检查
                   {auditReport.issues.length > 0 ? ` · ${auditReport.issues.length}项待修` : ''}
                 </span>
                 {auditing && <Loader2 className="h-2.5 w-2.5 animate-spin opacity-70" />}
@@ -975,7 +1303,7 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
                         <ShieldCheck className="h-4 w-4 text-emerald-300" />
                       )}
                       <span>
-                        出片体检 {auditReport.score}/100（通过 {auditReport.passedCount}/{auditReport.totalShots} 镜）
+                        文本和参数规则检查（通过 {auditReport.passedCount}/{auditReport.totalShots} 镜）
                       </span>
                     </div>
                     <button
@@ -989,7 +1317,7 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
                   <div className="max-h-[260px] divide-y divide-white/[0.06] overflow-y-auto px-3.5 py-2 text-[11px]">
                     {auditReport.issues.length === 0 ? (
                       <div className="py-4 text-center text-emerald-300">
-                        全部镜头已通过出片前检查：无否定词、三段式完整、景别与首尾帧衔接合理。
+                        规则检查未发现问题。画面、音色与表演效果需试渲确认。
                       </div>
                     ) : (
                       auditReport.issues.map((it) => (
@@ -1095,11 +1423,8 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
             <button
               type="button"
               onClick={() => {
-                const restored = prevBackup;
-                setPrevBackup(null);
-                setBible(restored.bible);
-                syncData(restored.shots, story, targetSec, restored.shots.length, { bible: restored.bible });
-                pushToast('已撤销上次 AI 修改', 'info');
+                restoreBackup();
+                pushToast('已恢复上一版分镜', 'info');
               }}
               className="flex items-center gap-1 rounded-lg border border-amber-400/35 bg-amber-500/[0.12] px-2 py-1 text-[10.5px] text-amber-200 hover:bg-amber-500/[0.22]"
             >
@@ -1134,6 +1459,7 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
             {exportingFmt === 'pdf' ? <Loader2 className="h-3 w-3 animate-spin" /> : <Download className="h-3 w-3" />}
             PDF
           </button>
+          {showSpawnInHeader&&<button type="button" className="rounded-lg bg-white/[0.07] px-2 py-1 text-[11px] hover:bg-white/[0.14]" onClick={()=>openComposer('manual')}>手写分镜</button>}
           <button
             type="button"
             onClick={addManualShot}
@@ -1141,7 +1467,7 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
           >
             <Plus className="h-3 w-3" /> 新增镜头
           </button>
-          {showSpawnInHeader && (
+          {(showSpawnInHeader || (entry!=='script' && shots.length>0)) && (
             <button
               type="button"
               onClick={handleSpawnCanvas}
@@ -1158,21 +1484,21 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
         {shots.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center px-6 text-center text-[12.5px] text-zinc-500">
             <Film className="mb-2.5 h-8 w-8 text-zinc-700" />
-            <div>输入故事大纲并点「AI 自动拆解分镜」，或点击右下角「分镜Agent」边聊边写分镜</div>
-            {activeSkillObj && (
+            <div>{showSpawnInHeader?'点击「新增镜头」逐镜编辑，或用「手写分镜」批量录入':entry==='manual'?'预览并确认写入后，镜头会显示在这里':entry==='cast'?'选定出场角色，生成草稿后预览并写入分镜表':'输入故事后点击「AI 自动拆解分镜」，也可以用分镜 Agent 一起写'}</div>
+            {entry==='script' && activeSkillObj && (
               <div className="mt-2 max-w-xl rounded-xl border border-white/[0.06] bg-white/[0.02] px-3.5 py-1.5 text-[11px] text-zinc-400">
                 当前题材模板：{activeSkillObj.name}
               </div>
             )}
           </div>
         ) : (
-          <table className="w-full border-collapse text-left text-[11.5px]">
+          <table className="story-shot-table w-full border-collapse text-left text-[11.5px]">
             <thead className="sticky top-0 z-10 bg-[#1B1B1D] text-[10.5px] text-zinc-400">
               <tr className="border-b border-white/[0.07]">
                 <th className="w-12 px-2.5 py-2">#</th>
                 <th className="w-44 px-2 py-2">场景 / 景别 / 运镜</th>
-                <th className="px-2 py-2">画面与 MiniMax H3 提示词（含首尾帧衔接）</th>
-                <th className="w-52 px-2 py-2">对白 / 32kHz 音效</th>
+                <th className="px-2 py-2">{simple?'画面与动作':'画面与 MiniMax H3 提示词（含首尾帧衔接）'}</th>
+                <th className="w-52 px-2 py-2">{simple?'对白与声音':'对白 / 32kHz 音效'}</th>
                 <th className="w-44 px-2 py-2">角色 / 模式</th>
                 <th className="w-16 px-1.5 py-2">时长</th>
                 <th className="w-16 px-2 py-2 text-right">操作</th>
@@ -1180,6 +1506,8 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
             </thead>
             <tbody className="divide-y divide-white/[0.05]">
               {shots.map((s, idx) => {
+                const maxSeconds = ceilingFor(s);
+                const duration = Number(s.duration || 5);
                 const rowIssues = issuesByShot.get(s.shotNumber) || [];
                 const hasErr = rowIssues.some((it) => it.severity === 'error');
                 const hasWarn = rowIssues.length > 0 && !hasErr;
@@ -1189,6 +1517,8 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
                     <td className="px-2.5 py-2.5 align-top">
                       <div className="flex flex-col items-center gap-1">
                         <div className="flex items-center gap-1">
+                          <input type="checkbox" aria-label={'勾选第'+s.shotNumber+'镜'} className="accent-sky-400" checked={picked.includes(s.id)}
+                            onChange={e=>pick(e.target.checked?[...picked,s.id]:picked.filter(id=>id!==s.id))}/>
                           <span className="font-semibold text-sky-400">#{s.shotNumber}</span>
                           {rowIssues.length > 0 && (
                             <span
@@ -1227,13 +1557,13 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
                         className="w-full rounded-md border border-indigo-400/20 bg-indigo-500/[0.07] px-2 py-1 text-[10.5px] text-indigo-100 placeholder-indigo-300/40 outline-none select-text"
                       />
                       <input
-                        value={s.scale}
+                        value={simple ? displayLens(s.scale) : s.scale}
                         onChange={(e) => updateShot(idx, { scale: e.target.value })}
                         placeholder="景别"
                         className="w-full rounded-md bg-white/[0.05] px-2 py-1 text-[10.5px] text-zinc-200 outline-none select-text"
                       />
                       <input
-                        value={s.camera}
+                        value={simple ? displayLens(s.camera) : s.camera}
                         onChange={(e) => updateShot(idx, { camera: e.target.value })}
                         placeholder="运镜"
                         className="w-full rounded-md bg-white/[0.05] px-2 py-1 text-[10.5px] text-zinc-400 outline-none select-text"
@@ -1242,8 +1572,9 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
                     <td className="px-2 py-2.5 align-top space-y-1">
                       <textarea
                         rows={4}
-                        value={s.h3Prompt}
-                        onChange={(e) => updateShot(idx, { h3Prompt: e.target.value })}
+                        aria-label={'第 '+s.shotNumber+' 镜'+(simple&&!s.manualPrompt?'画面与动作':'生成提示词')}
+                        value={simple&&!s.manualPrompt?s.visual:s.h3Prompt}
+                        onChange={(e) => updateShot(idx,simple&&!s.manualPrompt?{visual:e.target.value}:{h3Prompt:e.target.value})}
                         className={`w-full resize-none rounded-lg border p-2 text-[11px] leading-snug text-zinc-200 outline-none select-text ${
                           hasErr
                             ? 'border-rose-400/35 bg-rose-500/[0.05]'
@@ -1252,6 +1583,9 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
                               : 'border-transparent bg-white/[0.04]'
                         }`}
                       />
+                      {s.manualPrompt&&<small className="block text-amber-200">已手改提示词</small>}
+                      {s.render&&Object.keys(s.render).length>0&&<button type="button" className="block text-sky-300" onClick={()=>openTools('batch',[s.id])}>
+                        {[resolveRender(s,plan).label,s.render.aspect,s.render.tier].filter(Boolean).join(' · ')}</button>}
                       <input
                         value={s.transitionNote || ''}
                         onChange={(e) => updateShot(idx, { transitionNote: e.target.value })}
@@ -1270,6 +1604,7 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
                     <td className="px-2 py-2.5 align-top">
                       <textarea
                         rows={5}
+                        aria-label={'第 '+s.shotNumber+' 镜对白与声音'}
                         value={s.dialogueAudio}
                         onChange={(e) => updateShot(idx, { dialogueAudio: e.target.value })}
                         className="w-full resize-none rounded-lg bg-white/[0.04] p-2 text-[11px] leading-snug text-zinc-300 outline-none select-text"
@@ -1279,6 +1614,7 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
                       <div className="flex items-center gap-1 rounded-md bg-white/[0.05] px-2 py-1 text-[10.5px] text-zinc-200">
                         <Users className="h-3 w-3 text-sky-400 shrink-0" />
                         <select
+                          aria-label={'分镜表角色 · 第 '+s.shotNumber+' 镜'}
                           value={s.character}
                           onChange={(e) => updateShot(idx, { character: e.target.value })}
                           className="w-full truncate bg-transparent outline-none"
@@ -1296,14 +1632,15 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
                         </select>
                       </div>
                       <select
+                        aria-label={'第 '+s.shotNumber+' 镜生成模式'}
                         value={s.recommendedMode}
                         onChange={(e) => updateShot(idx, { recommendedMode: e.target.value as VideoGenMode })}
                         className="w-full rounded-md bg-sky-500/15 px-2 py-1 text-[10.5px] text-sky-300 outline-none"
                       >
-                        <option value="ref2va" className="bg-[#1e1e1f]">Ref2VA 多图锚点</option>
-                        <option value="flf2v" className="bg-[#1e1e1f]">FLF2V 首尾帧续接</option>
-                        <option value="i2v" className="bg-[#1e1e1f]">I2V 首帧驱动</option>
-                        <option value="t2v" className="bg-[#1e1e1f]">T2V 文生视频</option>
+                        <option value="ref2va" className="bg-[#1e1e1f]">{simple?'多图锚点':'Ref2VA 多图锚点'}</option>
+                        <option value="flf2v" className="bg-[#1e1e1f]">{simple?'首尾帧续接':'FLF2V 首尾帧续接'}</option>
+                        <option value="i2v" className="bg-[#1e1e1f]">{simple?'首帧驱动':'I2V 首帧驱动'}</option>
+                        <option value="t2v" className="bg-[#1e1e1f]">{simple?'文生视频':'T2V 文生视频'}</option>
                       </select>
                       <input
                         value={s.arc}
@@ -1314,15 +1651,16 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
                     </td>
                     <td className="px-1.5 py-2.5 align-top">
                       <select
-                        value={s.duration}
+                        aria-label={'第 '+s.shotNumber+' 镜时长'}
+                        value={duration}
                         onChange={(e) => updateShot(idx, { duration: Number(e.target.value) })}
                         className="w-full rounded-md bg-white/[0.06] px-1 py-1 text-[11px] text-zinc-100 outline-none"
                       >
-                        {Array.from(new Set([3, 4, 5, 6, 8, 10, 12, 15, Number(s.duration || 5)]))
+                        {Array.from(new Set([...Array.from({length:maxSeconds},(_,i)=>i+1),duration]))
                           .sort((a, b) => a - b)
                           .map((d) => (
                             <option key={d} value={d} className="bg-[#1e1e1f]">
-                              {d}s
+                              {d}s{d>maxSeconds?" · 超限":""}
                             </option>
                           ))}
                       </select>
@@ -1416,8 +1754,7 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
           }}
         />
 
-        {/* Clean Uncluttered Top Header */}
-        <div className="flex items-center justify-between gap-3 border-b border-white/[0.08] px-5 py-3">
+        <div className="story-panel-header flex items-center justify-between gap-3 border-b border-white/[0.08] px-5 py-3">
           <div className="flex items-center gap-3 min-w-0">
             <div className="flex items-center gap-2 shrink-0">
               <span className="text-[14px] font-medium text-white">{node.title}</span>
@@ -1428,7 +1765,6 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
               )}
             </div>
 
-            {/* 3-Tab Switcher mapped 1:1 to the Script node card's 3 modes */}
             {!isLegacy && (
               <div className="flex items-center gap-1 rounded-xl border border-white/[0.07] bg-black/35 p-0.5 text-[11.5px]">
                 <button
@@ -1443,6 +1779,8 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
                   <AlignLeft className="h-3.5 w-3.5" />
                   <span>剧本拆镜</span>
                 </button>
+                {activeView==='preview'&&<button className="rounded-lg px-2 py-1 text-sky-300" onClick={()=>setAgentPaneOpen(v=>!v)}>{agentBusy?'思考中…':'分镜Agent'}</button>}
+                <button className={'rounded-lg px-3 py-1 '+(activeView==='preview'?'bg-sky-500/20 text-sky-200':'text-zinc-400')} disabled={!shots.length} onClick={()=>switchView('preview')}>分镜预演</button>
                 <button
                   type="button"
                   onClick={() => switchView('cast')}
@@ -1490,6 +1828,11 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
           <div className="flex items-center gap-2 shrink-0">
             {!isLegacy && (
               <>
+                {inEditor&&<button type="button" className="story-agent-toggle" aria-expanded={agentPaneOpen}
+                  onMouseDown={e=>e.stopPropagation()} onClick={()=>setAgentPaneOpen(v=>!v)}>
+                  <span className={`agent-orb h-3.5 w-3.5 ${agentBusy?'animate-pulse':''}`} />
+                  {agentBusy?'分镜Agent 思考中…':'分镜Agent'}
+                </button>}
                 <button
                   type="button"
                   onMouseDown={(e) => e.stopPropagation()}
@@ -1518,12 +1861,29 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
                 </button>
               </>
             )}
-            <button type="button" onClick={onClose} className="rounded-lg p-1.5 text-zinc-400 hover:bg-white/[0.08] hover:text-white">
+            <button type="button" aria-label="关闭脚本生成器" onClick={onClose} className="rounded-lg p-1.5 text-zinc-400 hover:bg-white/[0.08] hover:text-white">
               <X className="h-4 w-4" />
             </button>
           </div>
         </div>
 
+        {!isLegacy&&<div className="story-bar">
+          {activeView!=='cast'&&<div className="story-switch">{[true,false].map(v=><button key={String(v)} type="button" aria-pressed={simple===v}
+            onClick={()=>{simplify(v);writeLocal('qiyu.story.simple.v1',v)}}>{v?'简易':'专业'}</button>)}</div>}
+          <span className="story-next">{activeView==='preview'&&shots.length?'核对镜头后同步到画布，勾选镜头可局部调整':
+            activeView==='cast'?'确认人物和场景，已有参考图会优先复用':activeView==='table'?'勾选左侧镜号，可统一修改参数或局部重写':
+            entry==='cast'?'选择出场人物和场景，再生成草稿':entry==='manual'?'填写镜头，预览后再追加':
+            shots.length?'核对分镜后批量建节点，不会自动渲染':story.trim()?'设置时长和镜数，再拆解分镜':'写下故事，或选择示例开始'}</span>
+          {inEditor&&entry==='script'&&<select aria-label="载入示例" value="" onChange={e=>setSample(Number(e.target.value))}>
+            <option value="" disabled>示例剧本</option>{examples.map(([name],i)=><option key={name} value={i}>{name}</option>)}</select>}
+          {shots.length>0&&activeView!=='preview'&&activeView!=='cast'&&<>
+            <button onClick={()=>openTools('batch')}>批量编辑{picked.length?' ('+picked.length+')':''}</button>
+            <button onClick={()=>openTools('rewrite')}>局部重写</button>
+          </>}
+          {!!shots.length&&<><button onClick={()=>openTools('check')}>连续性检查</button>
+          <button onClick={()=>openTools('cost')}>开拍预估</button></>}
+          <button onClick={()=>openTools('history')}>版本记录</button>
+        </div>}
         {/* Main Content Area — 100% Full Width! */}
         {isLegacy ? (
           <div className="flex flex-1 flex-col gap-3 p-5">
@@ -1559,7 +1919,7 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
                   <span>角色与画风锁定</span>
                 </div>
                 <div className="text-[11.5px] text-zinc-400">
-                  先固定全片画风、主角外观（&lt;Picture 1..N&gt;）和场景光线，确保所有镜头不串脸、不跳戏；点「一键批量建节点」时会自动生成对应角色定妆图节点。
+                  「一键批量建节点」会为角色和场景分别建图，按分镜关联。同名场景共用一张图，已有参考图直接复用。建节点不会自动开始渲染。
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -1586,7 +1946,7 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
                 <button
                   type="button"
                   disabled={breaking}
-                  onClick={() => handleBreakdown(true)}
+                  onClick={() => openComposer('cast')}
                   className="flex items-center gap-1.5 rounded-xl bg-sky-500 px-3.5 py-1.5 text-[11.5px] font-semibold text-zinc-950 hover:bg-sky-400 disabled:opacity-50"
                 >
                   {breaking ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Wand2 className="h-3.5 w-3.5" />}
@@ -1595,6 +1955,7 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
               </div>
             </div>
 
+<AdvancedOptions area="story-style" label="全片风格" summary={`画风、色调与声音 · 已设置 ${[effectiveBible.visualStyle,effectiveBible.colorPalette,effectiveBible.audioTone].filter(x=>x?.trim()).length} / 3`}>
             {/* Global Style Row */}
             <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
               <label className="rounded-2xl border border-white/[0.07] bg-[#171719] p-3.5">
@@ -1625,6 +1986,7 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
                 />
               </label>
             </div>
+</AdvancedOptions>
 
             {/* Characters + Locations 2-Column Layout */}
             <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
@@ -1634,7 +1996,7 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
                   <div className="flex items-center gap-2 text-[12.5px] font-medium text-zinc-100">
                     <Users className="h-4 w-4 text-sky-400" />
                     <span>出场角色锁定 ({effectiveBible.characters.length})</span>
-                    <span className="text-[11px] font-normal text-zinc-500">建节点时自动生成前 4 位角色的定妆图节点</span>
+                    <span className="text-[11px] font-normal text-zinc-500">按出场角色关联定妆图，同名角色共用</span>
                   </div>
                   <button
                     type="button"
@@ -1648,6 +2010,12 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
                 <div className="space-y-2.5">
                   {effectiveBible.characters.map((ch, idx) => (
                     <div key={idx} className="rounded-xl border border-white/[0.07] bg-black/25 p-3 space-y-2">
+                      {imagePicker(ch.referenceUrl,v=>updateBibleCharacter(idx,{referenceUrl:v}),'角色定妆图')}
+                      <div className="flex flex-wrap gap-1">
+                        {ch.referenceUrl&&<img className="h-12 w-12 rounded object-cover" src={ch.referenceUrl} alt={ch.name}/>}
+                        {ch.variants?.map((v,j)=><button className="rounded bg-sky-900/40 p-2 text-xs" key={j} onClick={()=>updateBibleCharacter(idx,{referenceUrl:v.url})}>{v.label}</button>)}
+                        {ch.referenceUrl&&<button className="p-2 text-xs text-sky-200" onClick={()=>{const label=window.prompt('造型名称，例如 少年 · 冬装 · 侧面')?.trim();if(label)updateBibleCharacter(idx,{variants:[...(ch.variants||[]),{label,url:ch.referenceUrl!}]})}}>保存造型</button>}
+                      </div>
                       <div className="flex items-center gap-2">
                         <span className="rounded-md bg-sky-500/20 px-2 py-0.5 font-mono text-[11px] font-semibold text-sky-300">
                           &lt;Picture {ch.slot}&gt;
@@ -1710,6 +2078,7 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
                 <div className="space-y-2.5">
                   {effectiveBible.locations.map((loc, idx) => (
                     <div key={idx} className="rounded-xl border border-white/[0.07] bg-black/25 p-3 space-y-2">
+                      {imagePicker(loc.referenceUrl,v=>updateBibleLocation(idx,{referenceUrl:v}),'场景参考图')}
                       <div className="flex items-center gap-2">
                         <input
                           value={loc.name}
@@ -1744,38 +2113,79 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
               </div>
             </div>
           </div>
+        ) : activeView === 'preview'&&shots.length ? (
+          <StoryPreview key={jumpKey} simple={simple} openTools={openTools} onPick={selectPreview} plan={plan} initialIndex={previewStart} useContext={useContext} useCuts={shot=>h3MultiShot&&localShot(shot)} shots={shots} story={story} scriptId={node.id} bible={bible} report={auditReport} limit={limit} limits={shotLimits} aspect={aspect} settings={viewSettings}
+            guide={breakdownProvider||(usedFallback?'离线拆解':'手动分镜')}
+            update={updateShot} refine={handleRefineSingleShot} remove={deleteShot} sync={spawn}
+            undo={prevBackup?restoreBackup:undefined}
+            reorder={(a,b)=>{const list=[...shots];if(!list[a]||a===b)return;setPrevBackup({shots,bible});list.splice(b,0,list.splice(a,1)[0]);syncData(renumberShots(list))}}/>
         ) : activeView === 'table' ? (
           /* TAB 3: Distraction-Free Full-Height Storyboard Editor */
           <div className="flex flex-1 flex-col overflow-hidden p-4">
-            {renderStoryboardTable(true)}
+            {viewSettings}{renderStoryboardTable(true)}
           </div>
-        ) : (
-          /* TAB 1: Clean Story Input + Full-Width Storyboard Table */
-          <div className="flex flex-1 flex-col overflow-hidden p-4 gap-3">
-            <div className="grid grid-cols-12 gap-3.5 rounded-2xl border border-white/[0.07] bg-[#171719] p-3.5">
-              <div className="col-span-7 flex flex-col">
-                <div className="mb-1.5 flex items-center justify-between text-[11.5px] text-zinc-400">
-                  <span>故事大纲 / 剧本输入</span>
-                  <span className="text-[10.5px] text-zinc-500">支持拖拽 .xlsx / .docx / .pdf / .md 进窗口</span>
+        ) : null}
+        {/* Keep unfinished inputs while checking the cast, table or preview. Only mount one shot table. */}
+        {(inEditor||visited.cast||visited.manual)&&(
+          <div className="story-workspace" hidden={!inEditor}>
+            <div className="story-entries" role="tablist" aria-label="分镜创作方式">
+              {entryPoints.map(({id,label,detail,icon:Icon},index)=>(
+                <button type="button" key={id} id={entryId+'-'+id} role="tab" aria-selected={entry===id}
+                  aria-controls={entryId+'-panel-'+id} tabIndex={entry===id?0:-1} aria-label={label}
+                  disabled={id!=='script'&&busyWithScript}
+                  onKeyDown={e=>{
+                    const step=e.key==='ArrowRight'?1:e.key==='ArrowLeft'?-1:0;
+                    if(!step&&e.key!=='Home'&&e.key!=='End')return;
+                    e.preventDefault();e.stopPropagation();
+                    const options=entryPoints.length;
+                    const idx=e.key==='Home'?0:e.key==='End'?options-1:(index+step+options)%options;
+                    const next=entryPoints[idx].id;
+                    const target=document.getElementById(entryId+'-'+next);
+                    if(!target?.matches(':disabled')){selectEntry(next);target?.focus()}
+                  }}
+                  onClick={()=>selectEntry(id)}>
+                  <Icon className="story-entry-icon" aria-hidden="true" strokeWidth={1.65}/>
+                  <span><strong>{label}</strong><small>{detail}</small></span>
+                  {entry===id&&<CheckCircle2 className="story-entry-check" size={16} aria-hidden="true"/>}
+                </button>
+              ))}
+            </div>
+            <div id={entryId+'-panel-script'} role="tabpanel" aria-labelledby={entryId+'-script'} hidden={entry!=='script'} className="story-entry-panel">
+              <div className="story-entry-editor">
+                <div className="story-script-modes">
+                  <div className="flex flex-wrap gap-1">{Object.entries({idea:'一句话创意',script:'完整剧本',table:'已有分镜表',ad:'产品广告'}).map(([k,v])=><button type="button" key={k} aria-pressed={k===mode} onClick={()=>{setMode(k);if(k==='table'&&!shots.length)pushToast('点击上方导入文档，保留原镜号和时长','info')}}>{v}</button>)}</div>
+                  <span title="支持拖拽 .xlsx / .docx / .pdf / .md 进窗口">支持拖入剧本或分镜表</span>
                 </div>
+                {recovered&&<div className="story-recover"><span>本机另有一份剧本草稿 · {recovered.slice(0,28)}</span>
+                  <button type="button" onClick={()=>{savePoint('恢复草稿前');setStory(recovered);syncData(shots,recovered);offer(null)}}>恢复草稿</button>
+                  <button type="button" onClick={()=>{writeLocal(scope+'.script',story);offer(null)}}>保留当前</button></div>}
+                {storyCache.failed&&<small role="alert">本机草稿保存失败，请保存工程。</small>}
                 <textarea
+                  aria-label="故事大纲 / 剧本输入"
                   rows={3}
                   value={story}
                   onChange={(e) => {
                     const val = e.target.value;
+                    if(recovered)offer(null);
                     setStory(val);
                     syncData(shots, val, targetSec, shotCount);
                   }}
-                  placeholder="输入你的故事梗概或完整台本，选好右侧题材模板后点击「AI 自动拆解分镜」..."
-                  className="w-full flex-1 resize-none rounded-xl border border-white/[0.07] bg-black/35 p-2.5 text-[12.5px] leading-relaxed text-zinc-100 placeholder-zinc-500 outline-none select-text focus:border-sky-400/50"
+                  placeholder={mode==='table'?'将分镜表拖入窗口，或点击右上角「导入文档」':mode==='idea'?'用一句话写下故事的起点…':mode==='ad'?'描述产品、受众和想要展示的卖点…':'在这里输入剧本，或将文档直接拖入窗口…'}
+                  className="story-entry-text"
                 />
               </div>
 
-              <div className="col-span-5 flex flex-col justify-between gap-2">
+              <div className="story-entry-settings">
+                {simple&&<div className="story-basic">
+                  <div><strong>生成设置</strong><AdvancedToggle {...scriptParams} label="剧本生成" /></div>
+                  <p>{available.find(m=>m.id===preset)?.label||(preset?'原渠道不可用':'本地 H3 / 保留已选模型')} · {aspect} · {tier} · 单镜 ≤ {limit} 秒</p>
+                  <p>{isApiConnected?'当前编剧模型 · '+llmConfig?.model+'，调用可能计费':'优先使用本地编剧模型，不可用时使用离线规则'}</p>
+                </div>}
+                <div className="story-advanced" hidden={simple && !scriptParams.open}>
                 {/* Director Skill Picker */}
                 <div className="space-y-1">
                   <div className="flex items-center justify-between text-[11px]">
-                    <span className="text-zinc-400">题材导演模板 (Skill)</span>
+                    <span className="text-zinc-400">题材与导演模板</span>
                     <button
                       type="button"
                       disabled={uploadingSkill}
@@ -1819,6 +2229,24 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
                   </select>
                 </div>
 
+                {selectedSkillId==='storyboard_cinematic_screenwriter'&&<div className="space-y-2 text-[11px] text-zinc-400">
+                  <div>编剧共创 · 分阶段讨论，草稿只发到对话。也可以直接拆镜。</div>
+                  <div className="flex flex-wrap gap-1">
+                    {[
+                      ['破题','先问我至多三个影响剧情走向的关键问题。'],
+                      ['剧情梗概','结合已确认的内容，写出主角目标、阻力、转折和结尾，按时长分配情节。'],
+                      ['纯台词','根据上文梗概，按人物分别写出纯台词稿，口语自然，保留原文指定台词。'],
+                      ['导演稿','根据上文写完整导演稿，保留台词，注明场景、走位、视线、声音和所需的角色与场景参考图。']
+                    ].map(([name,task])=><button type="button" key={name} disabled={agentBusy}
+                      className="rounded-lg bg-sky-400/10 text-sky-200 px-2 py-1 hover:bg-sky-400/20"
+                      onClick={()=>handleSendAgentMsg('【编剧草稿】'+task+' 只在 reply 中给出本阶段内容，operation 选 none。',undefined,true)}>{name}</button>)}
+                    <button type="button" className="rounded-lg bg-white/10 px-2 py-1 text-zinc-100" disabled={agentBusy}
+                      onClick={()=>handleSendAgentMsg('按已确认的导演稿和台词生成完整分镜及角色场景设定，保留原稿，使用 replace_all。',undefined,false)}>导演稿转分镜</button>
+                  </div>
+                </div>}
+                {inEditor&&entry==='script'&&settings}
+                <div className="text-xs text-zinc-400">{isApiConnected?'文字模型 · '+llmConfig?.model:'未配置文字 API · 优先本地模型，失败后使用离线规则'} · 每镜 ≤ {limit}s</div>
+                </div>
                 {/* Duration + Count */}
                 <div className="grid grid-cols-2 gap-2 text-[11px]">
                   <label className="block">
@@ -1838,18 +2266,18 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
                       <option value={20}>20 秒 (4 镜样片)</option>
                       <option value={30}>30 秒 (6 镜短片)</option>
                       <option value={60}>1 分钟 (12 镜完整)</option>
-                      <option value={120}>2 分钟 (16 镜长剧)</option>
-                      <option value={180}>3 分钟 (24 镜微电影)</option>
+                      <option value={120}>2 分钟 (24 镜长剧)</option>
+                      <option value={180}>3 分钟 (36 镜微电影)</option>
                     </select>
                   </label>
                   <label className="block">
                     <span className="text-zinc-400">拆解镜头数</span>
                     <input
                       type="number"
-                      min={2}
+                      min={1}
                       max={120}
                       value={shotCount}
-                      onChange={(e) => setShotCount(Math.max(2, Math.min(120, Number(e.target.value) || 6)))}
+                      onChange={(e) => setShotCount(Math.max(1, Math.min(120, Math.round(Number(e.target.value)) || 1)))}
                       className="mt-0.5 w-full rounded-xl border border-white/[0.08] bg-[#222225] px-2.5 py-1.5 text-zinc-100 outline-none select-text"
                     />
                   </label>
@@ -1860,16 +2288,25 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
                   <button
                     type="button"
                     disabled={breaking}
-                    onClick={() => handleBreakdown(false)}
-                    className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-sky-500/20 border border-sky-400/40 py-1.5 text-[12px] font-medium text-sky-200 hover:bg-sky-500/30 hover:text-white disabled:opacity-50"
+                    onClick={handleBreakdown}
+                    className={`flex flex-1 items-center justify-center gap-1.5 rounded-xl py-1.5 text-[12px] disabled:opacity-50 ${
+                      shots.length === 0
+                        ? 'bg-sky-300 font-semibold text-zinc-950 hover:bg-sky-200'
+                        : 'bg-sky-500/20 border border-sky-400/40 font-medium text-sky-200 hover:bg-sky-500/30 hover:text-white'
+                    }`}
                   >
                     {breaking ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
-                    <span>{breaking ? 'AI 拆镜中…' : 'AI 自动拆解分镜'}</span>
+                    <span>{breaking ? 'AI 拆镜中…' : mode==='table'?'打开预演':'AI 自动拆解分镜'}</span>
                   </button>
                   <button
                     type="button"
+                    disabled={!shots.length}
                     onClick={handleSpawnCanvas}
-                    className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-zinc-100 py-1.5 text-[12px] font-semibold text-zinc-950 hover:bg-white"
+                    className={`flex flex-1 items-center justify-center gap-1.5 rounded-xl py-1.5 text-[12px] font-semibold disabled:opacity-40 ${
+                      shots.length > 0
+                        ? 'bg-zinc-100 text-zinc-950 hover:bg-white'
+                        : 'border border-white/10 bg-white/[0.05] text-zinc-400'
+                    }`}
                   >
                     <Wand2 className="h-3.5 w-3.5" />
                     <span>一键批量建节点 ({shots.length})</span>
@@ -1878,7 +2315,17 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
               </div>
             </div>
 
-            {usedFallback && (
+            {(['cast','manual'] as const).map(kind=>(
+              <div id={entryId+'-panel-'+kind} key={kind} role="tabpanel" aria-labelledby={entryId+'-'+kind}
+                hidden={entry!==kind} className="story-entry-panel">
+                {visited[kind]&&<ShotComposer kind={kind} bible={bible} library={characters} shots={shots}
+                  seconds={targetSec} count={shotCount} limit={limit} h3Context={h3Context&&allowH3(preset)}
+                  connected={isApiConnected} localKey={scope+'.'+kind} images={images}
+                  h3MultiShot={h3MultiShot&&allowH3(preset)} embedded={{settings:inEditor&&entry===kind&&!simple&&settings,busy:busyWithScript,simple}}
+                  onApply={draft=>appendDraft(draft,node.scriptData,kind)}/>}
+              </div>
+            ))}
+            {entry==='script'&&usedFallback && (
               <div className="flex items-center justify-between gap-2 rounded-xl border border-amber-400/30 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-200">
                 <div className="flex items-center gap-2 min-w-0">
                   <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
@@ -1896,10 +2343,16 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
               </div>
             )}
 
-            {renderStoryboardTable(false)}
+            {inEditor&&renderStoryboardTable(false)}
           </div>
         )}
 
+        {tools&&<StoryTools start={tools.page} ids={tools.ids} board={board} scope={scope} plan={plan} jobs={jobs}
+          library={characters} skill={selectedSkillId} close={()=>showTools(null)} apply={applyBoard}
+          jump={i=>{showTools(null);switchView('preview');setPreviewStart(i);remount(x=>x+1)}}/>}
+        {composer&&<ShotComposer connected={isApiConnected} localKey={scope+'.dialog.'+composer.kind} images={images} kind={composer.kind} bible={bible} library={characters} shots={shots}
+          seconds={targetSec} count={shotCount} limit={limit} h3Context={h3Context&&allowH3(preset)}
+          h3MultiShot={h3MultiShot&&allowH3(preset)} onApply={draft=>appendDraft(draft,composer.initial)} onClose={()=>setComposer(null)}/>}
         {/* Floating Overlay Storyboard Agent Drawer (only shown when user opens it — zero layout squeeze!) */}
         {!isLegacy && agentPaneOpen && (
           <aside
@@ -2158,10 +2611,11 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
                     ))}
                   </div>
                   <label className="flex cursor-pointer items-center justify-between text-[10.5px] text-zinc-400">
-                    <span>AI 生成后自动同步到分镜表</span>
+                    <span>{selectedSkillId==='storyboard_cinematic_screenwriter'?'编剧共创须手动应用分镜':'AI 生成后自动同步到分镜表'}</span>
                     <input
                       type="checkbox"
-                      checked={autoApplyAgent}
+                      disabled={selectedSkillId==='storyboard_cinematic_screenwriter'}
+                      checked={selectedSkillId!=='storyboard_cinematic_screenwriter'&&autoApplyAgent}
                       onChange={(e) => setAutoApplyAgent(e.target.checked)}
                       className="accent-violet-400"
                     />
@@ -2234,7 +2688,7 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
                                         : 'bg-amber-500/15 text-amber-200'
                                   }`}
                                 >
-                                  体检 {m.audit.score}分
+                                  规则检查 {m.audit.issues?.length || 0} 项提醒
                                 </span>
                               )}
                               {m.usedFallback && (
@@ -2374,7 +2828,7 @@ export const ScriptPanel: React.FC<Props> = ({ node, onClose }) => {
         )}
 
         {/* Bottom-Right Floating `分镜Agent` Glowing Orb Capsule (matches Canvas `创作Agent`!) */}
-        {!isLegacy && (
+        {!isLegacy && !inEditor && activeView!=='preview' && (
           <button
             type="button"
             onMouseDown={(e) => e.stopPropagation()}

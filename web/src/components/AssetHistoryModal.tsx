@@ -88,8 +88,8 @@ export const AssetHistoryModal: React.FC = () => {
           url: asset.url,
           name: asset.name,
           duration: asset.duration || 0,
-          sampleRate: 32000,
-          channels: 2,
+          sampleRate: asset.sampleRate || asset.audioSampleRate || 0,
+          channels: asset.channels || asset.audioChannels || 0,
           peaks: asset.peaks || [],
           trimStart: 0,
           trimEnd: asset.duration || 0,
@@ -104,20 +104,22 @@ export const AssetHistoryModal: React.FC = () => {
   const handleCharImgUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const res = await api.uploadFile(file);
-    setCharImg(res.asset.url);
-    await refreshAssets();
+    try {
+      const res = await api.uploadFile(file);
+      setCharImg(res.asset.url);
+      await refreshAssets();
+    } catch(error){pushToast((error as Error).message,'error')}
   };
 
   const handleSaveChar = async () => {
     if (!charName.trim()) return;
-    await api.saveCharacter({
+    try {await api.saveCharacter({
       name: charName.trim(),
       tag: charTag,
       description: charDesc.trim(),
       prompt: charPrompt.trim() || charDesc.trim(),
       imageUrl: charImg,
-    });
+    })}catch(error){pushToast((error as Error).message,'error');return}
     setCharName('');
     setCharDesc('');
     setCharPrompt('');
@@ -128,7 +130,7 @@ export const AssetHistoryModal: React.FC = () => {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-6 backdrop-blur-sm"
+      className="fixed inset-0 z-[86] flex items-center justify-center bg-black/70 p-6 backdrop-blur-sm"
       onMouseDown={() => closeAssetModal()}
     >
       <div

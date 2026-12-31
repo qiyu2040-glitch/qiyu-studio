@@ -1,10 +1,8 @@
 import {PackButton} from './Maintenance';
-import {recordDownload} from './DownloadHistory';
 import { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { Smile } from 'lucide-react';
 import { FolderPickerModal } from './FolderPickerModal';
-import { useStudioStore } from '../store/studioStore';
 
 const panel = 'rounded-2xl border border-white/10 bg-black/25 p-4 space-y-3 text-xs text-zinc-300';
 const field = 'min-w-0 rounded-lg border border-white/10 bg-[#19191d] p-2 text-zinc-200';
@@ -37,12 +35,12 @@ export function Locations() {
       <h3 className="text-sm font-medium text-white">资产与下载目录</h3>
       {(['library', 'downloads'] as const).map((k) => (
         <label key={k} className="block">
-          {k === 'library' ? '资产库根目录' : '素材下载目录'}
+          {k === 'library' ? '资产库根目录' : '下载目录'}
           <span className="mt-2 flex gap-2">
             <input
               className={field + ' flex-1'}
               value={paths[k]}
-              placeholder={k === 'library' ? paths.original : '留空使用浏览器默认目录'}
+              placeholder={k === 'library' ? paths.original : '留空使用系统「下载」文件夹'}
               onChange={(e) => set({ ...paths, [k]: e.target.value.trim() })}
             />
             <button className={button} onClick={() => pick(k)}>
@@ -86,37 +84,6 @@ export function Locations() {
   );
 }
 
-export function installDownloads() {
-  document.addEventListener(
-    'click',
-    async (e) => {
-      const a = e.target instanceof Element ? e.target.closest<HTMLAnchorElement>('a[download]') : null;
-      if (!a || a.dataset.native || a.origin !== location.origin || !/^\/(media|exports)\//.test(a.pathname))
-        return;
-      e.preventDefault();
-      const toast = useStudioStore.getState().pushToast;
-      try {
-        const result = await request('/api/local-download', {
-          url: decodeURIComponent(a.pathname),
-          name: a.download,
-        });
-        if (result.browser) {
-          const link = document.createElement('a');
-          link.href = a.href;
-          link.download = a.download;
-          link.dataset.native = '1';
-          document.body.append(link);
-          link.click();
-          link.remove();
-        } else toast('已保存至 ' + result.dest, 'success');
-        recordDownload(a,result.dest);
-      } catch (err) {
-        toast((err as Error).message, 'error');
-      }
-    },
-    true,
-  );
-}
 
 type Group = {
   id: string;
@@ -182,7 +149,6 @@ function Library({ insert }: { insert?: (v: string) => void }) {
         </div>
         <div className="h-[55vh] overflow-auto">
           {msg}
-          {!msg && !groups.length && <p className="my-4 text-sm text-zinc-400">可在系统设置中导入表情包，或新建分组并添加自己的词条。</p>}
           {(group ? [group] : groups).map((g) => {
             const items = g.items.filter((i) => (g.name + i.word).includes(q));
             return items.length ? (

@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { showInExplorer } from './explorer.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -140,14 +140,13 @@ export function expressions(app, data, root, assets) {
       res.json({ count: await merge(pack) });
     }),
   );
-  app.post('/api/expressions/open', (_, res) => {
-    if (process.platform !== 'win32') return res.json({ path: assets.exportsDir });
-    execFile('explorer.exe', [assets.exportsDir], { windowsHide: true }, () => {});
+  app.post('/api/expressions/open', route(async (_, res) => {
+    if (process.platform === 'win32') await showInExplorer(assets.exportsDir, false);
     res.json({ path: assets.exportsDir });
-  });
+  }));
   app.get(
     '/api/expressions/export',
-    route((req, res) => {
+    route(async (req, res) => {
       const zip = new Zip(),
         rows = ['组id,组名,类目,序号,文件名,词条'];
       const clean = (s) =>
@@ -179,6 +178,7 @@ export function expressions(app, data, root, assets) {
       zip.addFile('说明.txt', Buffer.from('按组id和序号合并。可按清单路径添加自定义配图。'));
       const out = path.join(assets.exportsDir, 'Qiyu-Expr-Pack.zip');
       zip.writeZip(out);
+      if (req.get('X-Qiyu-Download') === 'save') return res.json(await app.locals.downloads.save(path.basename(out), out));
       res.download(out);
     }),
   );

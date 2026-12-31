@@ -1,6 +1,8 @@
 import {useEffect,useState} from 'react';
-import {useStudioStore} from '../store/studioStore';
-import type {AssetItem,CanvasNode,QueueJobItem,WorkflowValues} from '../types/canvas';
+import {openHub} from '../services/workflowHub'
+import { saveJSON } from '../services/downloads';
+import {useStudioStore, findOpenCanvasSpot} from '../store/studioStore';
+import type {AssetItem,CanvasNode,WorkflowValues} from '../types/canvas';
 
 async function local<T>(route:string,body?:object):Promise<T>{
  const res=await fetch('/api/local/'+route,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{});
@@ -12,24 +14,35 @@ async function local<T>(route:string,body?:object):Promise<T>{
 const warn=(e:Error)=>useStudioStore.getState().pushToast(e.message,'error');
 const btn='rounded-lg bg-white/[.06] px-2 py-1.5 text-[11px] text-zinc-300 hover:bg-white/10';
 type Status={manualEngine?:boolean;resumeAt?:number;enginePreview:boolean;paused:boolean;externalRunning?:number;externalPending?:number};
-export async function queueAction(action:string,id?:string,before?:string){
+const pendingActions=new Set<string>();
+export async function queueAction(action:string,id?:string,before?:string,qutuImageHost?:string,confirmNewOrder=false){
+ const key=JSON.stringify([action,id,before]);
+ if(pendingActions.has(key))return;
+ pendingActions.add(key);
  try{
-   const r=await local<{jobs:QueueJobItem[]}>('queue',{action,id,before});
-   useStudioStore.setState({queueJobs:r.jobs});
+   await local('queue',{action,id,before,qutuImageHost,...(confirmNewOrder?{confirmNewOrder:true}:{})});
+   await useStudioStore.getState().refreshQueue();
    window.dispatchEvent(new Event('local-queue'));
- }catch(e){warn(e as Error)}
+ }catch(e){warn(e as Error)}finally{pendingActions.delete(key)}
 }
-export function QueueTools(){
+export function QueueTools({ advanced = true }: { advanced?: boolean }){
  const [at,time]=useState("");
  const [status,set]=useState<Status>();
  const [preview,toggle]=useState(localStorage.getItem('studio.live')!=='off');
  useEffect(()=>{
-   const load=()=>local<Status>('queue').then(set).catch(()=>set(undefined));
+   let sequence=0;
+   const load=async()=>{
+     const ticket=++sequence;
+     try{const result=await local<Status>('queue');if(ticket===sequence)set(result)}
+     catch{if(ticket===sequence)set(undefined)}
+   };
    load();const timer=setInterval(load,5000);window.addEventListener('local-queue',load);
-   return ()=>{clearInterval(timer);window.removeEventListener('local-queue',load)};
+   return ()=>{sequence++;clearInterval(timer);window.removeEventListener('local-queue',load)};
  },[]);
  return <div className="flex flex-wrap items-center gap-2 border-b border-white/10 px-4 py-2 text-[11px] text-zinc-400">
   <button className={btn} title="只影响画布后续任务，正在运行的任务不会停止" onClick={()=>queueAction(status?.paused?'resume':'pause')}>{status?.paused?'继续派发':'暂停派发'}</button>
+{status?.resumeAt && !advanced && <span className="text-amber-300">定时继续 · {new Date(status.resumeAt).toLocaleString()}</span>}
+{advanced && <>
   <button className={btn} onClick={()=>{if(confirm('按工作流合并排序独立等待任务？保留串行链的位置及内部顺序。'))queueAction('group')}}>同工作流优先</button>
   <details className="w-full"><summary className="cursor-pointer">{status?.resumeAt?'定时派发 · '+new Date(status.resumeAt).toLocaleString():'定时派发'}</summary>
   <input className="bg-zinc-800 p-1" type="datetime-local" value={at} onChange={e=>time(e.target.value)}/>
@@ -38,28 +51,38 @@ export function QueueTools(){
   <label><input type="checkbox" checked={preview} onChange={()=>{localStorage.setItem('studio.live',preview?'off':'on');toggle(!preview);window.dispatchEvent(new Event('live-view'))}}/> 采样预览</label>
   {status?.manualEngine!==undefined&&<label title="下次使用启动器仅打开画布，需要生成时点顶部启动 ComfyUI。不会停止已运行的引擎"><input type="checkbox" checked={status.manualEngine} onChange={async e=>{try{await local('manual-engine',{enabled:e.target.checked});window.dispatchEvent(new Event('local-queue'))}catch(err){warn(err as Error)}}}/> 启动时仅开画布</label>}
   <label title="由画布启动的本地 ComfyUI 下次启动时生效，外部启动需自行开启预览"><input type="checkbox" checked={!!status?.enginePreview} onChange={async e=>{try{await local('preview-setting',{enabled:e.target.checked});window.dispatchEvent(new Event('local-queue'))}catch(err){warn(err as Error)}}}/> 下次启动引擎启用预览</label>
+</>}
   <span>{status?.externalRunning===undefined?'引擎队列不可用':'其他任务 · 运行 '+status.externalRunning+' / 等待 '+status.externalPending}</span>
  </div>
 }
-export function PreviewFrame({id}:{id:string}){
+export function PreviewFrame({id,jobId}:{id:string;jobId:string}){
  const [src,set]=useState('');
  useEffect(()=>{
-   let current='',alive=true,loading=false;
+   let current='',alive=true,request:AbortController|undefined;
+   const clear=()=>{
+     request?.abort();request=undefined;
+     if(current){URL.revokeObjectURL(current);current='';if(alive)set('')}
+   };
    const poll=async()=>{
-     if(!alive||loading||document.hidden)return;
-     if(localStorage.getItem('studio.live')==='off'){set('');return}
-     loading=true;
+     if(!alive)return;
+     if(localStorage.getItem('studio.live')==='off'){clear();return}
+     if(request||document.hidden)return;
+     const controller=new AbortController();
+     request=controller;
+     const timeout=setTimeout(()=>controller.abort(),7000);
      try{
-       const res=await fetch('/api/local/preview/'+encodeURIComponent(id));
+       const res=await fetch('/api/local/preview/'+encodeURIComponent(id)+'?jobId='+encodeURIComponent(jobId),{signal:controller.signal,cache:'no-store'});
+       if(!res.ok||request!==controller)return;
+       if(res.status===204){clear();return}
        if(!res.headers.get('content-type')?.startsWith('image/'))return;
-       const blob=await res.blob();if(!alive)return;
+       const blob=await res.blob();if(!alive||request!==controller||controller.signal.aborted)return;
        if(current)URL.revokeObjectURL(current);
        current=URL.createObjectURL(blob);set(current);
-     }catch{}finally{loading=false}
+     }catch{}finally{clearTimeout(timeout);if(request===controller)request=undefined}
    };
    const timer=setInterval(poll,1400);window.addEventListener('live-view',poll);
-   return ()=>{alive=false;clearInterval(timer);window.removeEventListener('live-view',poll);if(current)URL.revokeObjectURL(current)};
- },[id]);
+   return ()=>{alive=false;clearInterval(timer);window.removeEventListener('live-view',poll);clear()};
+ },[id,jobId]);
  return src?<img alt="采样预览" className="pointer-events-none absolute inset-0 -z-10 h-full w-full object-contain opacity-50" src={src}/>:null;
 }
 type Report={bindings?:{id:string;type:string;key:string;port:string}[];errors:string[];notes:string[];models:{id:string;type:string;key:string;value:string;options:string[]}[];inputs:{id:string;type:string;key:string;file:string}[];outputs:{id:string;type:string}[]};
@@ -136,16 +159,21 @@ export function ModelIndex(){
      <div className="min-w-0 break-all">{m.name}<div className="text-[10px] text-zinc-400">{m.category} · {m.size? (m.size/1048576).toFixed(1)+' MB':'路径未定位'} · {m.users.join('、')||'未发现默认引用'}</div></div>
    </div>)}</div></details>
 }
-export function RecipeActions({asset,close}:{asset:AssetItem;close:()=>void}){
- async function restore(download:boolean){
+export function RecipeActions({asset,close,onRestored}:{asset:AssetItem;close:()=>void;onRestored?:()=>void}){
+ async function restore(download:boolean,inspect=false){
    try{
      const {spec,compiled}=await local<{spec:Record<string,any>;compiled:{prompt:object}}>('recipe/'+asset.recipeId);
+     if(inspect){
+       if(!compiled?.prompt)throw Error('这条记录不含本地工作流');
+       close();openHub({raw:compiled.prompt,label:asset.name});return;
+     }
      if(download){
-       const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(compiled.prompt,null,2)],{type:'application/json'}));a.download='ComfyUI-'+asset.recipeId+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000);
+       await saveJSON('ComfyUI-'+asset.recipeId+'.json',new Blob([JSON.stringify(compiled.prompt,null,2)],{type:'application/json'}));
      }else{
        const s=useStudioStore.getState(),kind=spec.kind==='video'?'video':'image';
        const modelPreset=spec.modelPreset;
-       const added=s.addNode(kind,(innerWidth/2-s.panX)/s.zoom-140,(innerHeight/2-s.panY)/s.zoom-100,{
+       const [spotX,spotY]=findOpenCanvasSpot(s.nodes,(innerWidth/2-s.panX)/s.zoom-140,(innerHeight/2-s.panY)/s.zoom-100);
+       const added=s.addNode(kind,spotX,spotY,{
          pinnedRefUrls:[...new Set<string>([...(spec.refImageUrls||[]),spec.firstFrameUrl,spec.lastFrameUrl].filter(Boolean))].map((url,i)=>({url,label:'参考图 '+(i+1),role:url===spec.firstFrameUrl?'first':url===spec.lastFrameUrl?'last':'ref'})),
          title:'复现 · '+asset.name,modelPreset,prompt:spec.prompt,aspect:spec.aspect,resolutionTier:spec.resolution,clipDuration:spec.duration,nativeAudio:spec.nativeAudio,
          ...(kind==='video'?{videoMode:spec.mode}:{imageMode:spec.mode}),sourceMediaUrl:spec.sourceMediaUrl,
@@ -165,13 +193,13 @@ export function RecipeActions({asset,close}:{asset:AssetItem;close:()=>void}){
        }
        if(spec.refVideoUrl)attach('video',{mediaUrl:spec.refVideoUrl,title:'参考视频'});
        for(const l of spec.extraLoras||[])attach('lora',{loraData:{loraName:l.name,strength:l.strength,triggerWord:l.triggerWord||'',enabled:l.enabled!==false}});
-       s.focusNode(added.id);
+       s.focusNode(added.id);onRestored?.();
      }
      close();
    }catch(e){warn(e as Error)}
  }
  return <>
- {asset.recipeId&&<><button className="block w-full p-2 text-left text-sky-300" onClick={()=>restore(false)}>还原为新节点</button><button className="block w-full p-2 text-left" onClick={()=>restore(true)}>导出实际工作流 JSON</button></>}
+ {asset.recipeId&&!asset.source?.startsWith('api:')&&<><button className="block w-full p-2 text-left" onClick={()=>restore(false,true)}>查看并复用实际工作流</button><button className="block w-full p-2 text-left text-sky-300" onClick={()=>restore(false)}>还原为新节点</button><button className="block w-full p-2 text-left" onClick={()=>restore(true)}>导出实际工作流 JSON</button></>}
  <button className="block w-full p-2 text-left" onClick={()=>local('reveal',{id:asset.id}).then(close).catch(warn)}>定位本地文件</button>
  </>
 }

@@ -1,9 +1,18 @@
+import { outputPhase } from './renderProgress.js';
+import {launchOverlay} from './studioAccelerators.js'
+import {activeRuntime} from './studioSnapshots.js'
+import {sharedConfig,detectLibrary} from './localProfiles.js';
 import fs from 'node:fs';
+import { monitorPrompt, retryComfyRead } from './comfyMonitor.js';
+import { validateOutput } from './validateOutput.js';
+import { pipeline } from 'node:stream/promises';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import WebSocket from 'ws';
 import { v4 as uuidv4 } from 'uuid';
 import { STUDIO_CONFIG } from './config.js';
+import { getBuiltInImagePresetReadiness } from './workflowDepsService.js';
+import { clearSchemaCache } from './localStudio.js';
 
 const CANDIDATE_URLS = [
   STUDIO_CONFIG.comfyUrl,
@@ -125,6 +134,28 @@ function buildAuthHeaders(profile) {
   return {};
 }
 
+function publicProfile({authToken, ...profile}) {
+  return {...profile, hasAuth: Boolean(profile.authType && profile.authType !== 'none' && authToken)};
+}
+
+// The browser only receives hasAuth. A blank edit can reuse the stored value on the same endpoint.
+function endpointAuth(input, existing, url) {
+  let target;
+  try { target = new URL(url); } catch { throw Error('请填写完整的 ComfyUI 地址'); }
+  if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password)
+    throw Error('请使用 HTTP 或 HTTPS 地址，登录信息请在验证方式中填写');
+  const authType = input.authType || existing?.authType || 'none';
+  const customHeaderName = String(input.customHeaderName ?? existing?.customHeaderName ?? '');
+  let authToken = input.clearAuth || authType === 'none' ? '' : String(input.authToken ?? '').trim();
+  if (!authToken && existing?.authToken && authType !== 'none' && !input.clearAuth) {
+    if (normalizeComfyUrl(existing.url) !== url || authType !== existing.authType ||
+        (authType === 'header' && customHeaderName !== existing.customHeaderName))
+      throw Error('算力地址或验证方式已更改，请重新填写验证信息');
+    authToken = existing.authToken;
+  }
+  return {authType, authToken, customHeaderName};
+}
+
 function extractRemoteGpu(stats) {
   const dev = Array.isArray(stats?.devices) ? stats.devices[0] : null;
   if (!dev) return null;
@@ -188,14 +219,19 @@ export class ComfyBridge {
       },
     ];
     this.loadEndpoints();
+    if(STUDIO_CONFIG.profileId && this.activeProfileId==='local-default')this.baseUrl=STUDIO_CONFIG.comfyUrl;
     this.clientId = `qiyu-studio-${uuidv4().slice(0, 8)}`;
     this.connected = false;
     this.systemStats = null;
     this.remoteGpu = null;
     this.availableModels = this.createEmptyAvailableModels();
     this.ws = null;
+    this.lastWsActivityAt = 0;
     this.activeChild = null;
     this.promptListeners = new Map();
+    this.engineUsers = new Set();
+    this.probeRevision = 0;
+    this.modelRevision = 0;
     this.onStageUpdate = null; // optional hook set by QueueManager
   }
 
@@ -233,7 +269,9 @@ export class ComfyBridge {
   loadEndpoints() {
     try {
       if (!fs.existsSync(this.endpointsPath)) return;
-      const raw = JSON.parse(fs.readFileSync(this.endpointsPath, 'utf8'));
+      const raw = JSON.parse(fs.readFileSync(this.endpointsPath, 'utf8').replace(/^\uFEFF/, ''));
+      if (!Array.isArray(raw?.profiles) || !raw.profiles.every(p => p && typeof p.id === 'string'))
+        throw Error('无效的算力配置');
       if (Array.isArray(raw.profiles) && raw.profiles.length > 0) {
         const hasLocal = raw.profiles.some((p) => p.id === 'local-default');
         this.profiles = hasLocal ? raw.profiles : [this.profiles[0], ...raw.profiles];
@@ -245,22 +283,25 @@ export class ComfyBridge {
       this.mode = active?.mode === 'cloud' ? 'cloud' : 'local';
       if (active?.url) this.baseUrl = normalizeComfyUrl(active.url);
     } catch {
-      // ignore corrupted endpoint file
+      // Keep the workspace accessible, but never overwrite unreadable profile data.
+      this.endpointReadError = true;
     }
   }
 
-  saveEndpoints() {
+  saveEndpoints(profiles = this.profiles, activeProfileId = this.activeProfileId) {
+    if (this.endpointReadError) throw Error('算力配置读取失败，已保留原文件。请检查 comfy_endpoints.json');
+    const active = profiles.find(p => p.id === activeProfileId);
+    if (!active) throw Error('未找到对应的算力配置');
+    const mode = active.mode === 'cloud' ? 'cloud' : 'local';
+    const tmp = this.endpointsPath + '.' + uuidv4() + '.tmp';
     try {
       fs.mkdirSync(this.dataDir, { recursive: true });
-      const tmp = `${this.endpointsPath}.tmp`;
       fs.writeFileSync(
         tmp,
         JSON.stringify(
           {
             savedAt: new Date().toISOString(),
-            mode: this.mode,
-            activeProfileId: this.activeProfileId,
-            profiles: this.profiles,
+            mode, activeProfileId, profiles,
           },
           null,
           2
@@ -268,17 +309,29 @@ export class ComfyBridge {
         'utf8'
       );
       fs.renameSync(tmp, this.endpointsPath);
-    } catch {
-      // non-fatal
+    } catch (error) {
+      try { fs.unlinkSync(tmp); } catch {}
+      throw new Error('算力配置写入失败，已保留原设置。请检查剩余空间和写入权限', {cause: error});
     }
+    if (active !== this.getActiveProfile()) {
+      this.resetConnection();
+      this.baseUrl = normalizeComfyUrl(active.id === 'local-default' && STUDIO_CONFIG.profileId
+        ? STUDIO_CONFIG.comfyUrl : active.url);
+    }
+    this.activeProfileId = activeProfileId;
+    this.mode = mode;
+    this.profiles = profiles;
   }
 
   getActiveProfile() {
     return this.profiles.find((p) => p.id === this.activeProfileId) || this.profiles[0];
   }
 
-  getRequestHeaders(extra = {}) {
-    return { ...buildAuthHeaders(this.getActiveProfile()), ...extra };
+  getRequestHeaders(extra = {}, target = this.baseUrl) {
+    const active = this.getActiveProfile();
+    // Neither fallback ports nor unrelated preferred URLs inherit saved authentication.
+    if (normalizeComfyUrl(active?.url) !== normalizeComfyUrl(target)) return { ...extra };
+    return { ...buildAuthHeaders(active), ...extra };
   }
 
   getEndpointState() {
@@ -291,11 +344,12 @@ export class ComfyBridge {
       activeProfileName: active?.name || (this.mode === 'cloud' ? '云端 ComfyUI' : '本地 ComfyUI'),
       activeProvider: active?.provider || 'local',
       remoteGpu: this.remoteGpu,
-      profiles: this.profiles.map((p) => ({
-        ...p,
-        hasAuth: Boolean(p.authType && p.authType !== 'none' && p.authToken),
-      })),
+      profiles: this.profiles.map(publicProfile),
       availableModels: this.availableModels,
+      presetReadiness:
+        this.connected && this.mode !== 'cloud'
+          ? getBuiltInImagePresetReadiness(this.availableModels)
+          : {},
     };
   }
 
@@ -308,12 +362,26 @@ export class ComfyBridge {
       }
       this.ws = null;
     }
+    this.lastWsActivityAt = 0;
+    this.preview = this.previewId = null;
   }
 
-  async testProfile({ url, authType = 'none', authToken = '', customHeaderName = '' } = {}) {
-    const cleanUrl = normalizeComfyUrl(url);
+  resetConnection() {
+    this.probeRevision++;
+    this.modelRevision++;
+    this.probeFlight = null;
+    this.connected = false;
+    this.remoteGpu = this.systemStats = null;
+    this.availableModels = this.createEmptyAvailableModels();
+    this.closeWebSocket();
+    clearSchemaCache();
+  }
+
+  async testProfile(input = {}) {
+    const cleanUrl = normalizeComfyUrl(input.url);
     if (!cleanUrl) throw new Error('请输入有效的 ComfyUI 地址（如 https://xxxx.container.x-gpu.com）');
-    const headers = buildAuthHeaders({ authType, authToken, customHeaderName });
+    const existing = input.id && this.profiles.find(p => p.id === input.id);
+    const headers = buildAuthHeaders(endpointAuth(input, existing, cleanUrl));
     const t0 = Date.now();
     try {
       const res = await fetch(`${cleanUrl}/system_stats`, {
@@ -375,7 +443,19 @@ export class ComfyBridge {
     }
   }
 
+  get engineBusy() {
+    return !!this.segmentEndpoint || this.promptListeners.size>0 || this.engineUsers.size>0;
+  }
+
+  // The prompt listener only covers execution, not POST, uploads, history or file transfer.
+  beginEngineUse() {
+    const use = Symbol();
+    this.engineUsers.add(use);
+    return () => this.engineUsers.delete(use);
+  }
+
   saveProfile(input = {}) {
+    if(this.engineBusy && input.id===this.activeProfileId)throw Error('请等当前任务结束后修改引擎');
     const cleanUrl = normalizeComfyUrl(input.url);
     if (!cleanUrl) throw new Error('请输入有效的 ComfyUI 服务地址');
     const isLocal = input.id === 'local-default' || input.mode === 'local';
@@ -386,56 +466,55 @@ export class ComfyBridge {
       mode: isLocal ? 'local' : 'cloud',
       provider: String(input.provider || existing?.provider || (isLocal ? 'local' : 'xiangongyun')).trim(),
       url: cleanUrl,
-      authType: input.authType || existing?.authType || 'none',
-      authToken: input.authToken !== undefined ? String(input.authToken) : existing?.authToken || '',
-      customHeaderName: input.customHeaderName !== undefined ? String(input.customHeaderName) : existing?.customHeaderName || '',
+      ...endpointAuth(input, existing, cleanUrl),
     };
 
-    if (existing) {
-      this.profiles = this.profiles.map((p) => (p.id === existing.id ? record : p));
-    } else {
-      this.profiles.push(record);
-    }
-    this.saveEndpoints();
-    return record;
+    const next = existing ? this.profiles.map(p => p.id === existing.id ? record : p) : [...this.profiles, record];
+    this.saveEndpoints(next);
+    return publicProfile(record);
   }
 
-  async activateProfile(id) {
-    const target = this.profiles.find((p) => p.id === id);
-    if (!target) throw new Error('未找到对应的算力配置');
-    const prevUrl = this.baseUrl;
-    this.activeProfileId = target.id;
-    this.mode = target.mode === 'cloud' ? 'cloud' : 'local';
-    this.baseUrl = normalizeComfyUrl(target.url);
-    if (prevUrl !== this.baseUrl) {
-      this.closeWebSocket();
-    }
-    this.saveEndpoints();
+  async activateProfile(id, profiles = this.profiles) {
+    if(this.engineBusy)throw Error('请等当前任务结束后切换引擎');
+    this.saveEndpoints(profiles, id);
     const probeRes = await this.probe();
     this.broadcast?.({ type: 'comfy_status', status: this.getEndpointState() });
     return { ...this.getEndpointState(), stats: probeRes.stats };
   }
 
   async deleteProfile(id) {
+    if(this.engineBusy && id===this.activeProfileId)throw Error('请等当前任务结束后删除当前引擎');
     if (id === 'local-default') throw new Error('不能删除默认本地配置');
-    const before = this.profiles.length;
-    this.profiles = this.profiles.filter((p) => p.id !== id);
-    if (this.profiles.length === before) return this.getEndpointState();
+    const next = this.profiles.filter(p => p.id !== id);
+    if (next.length === this.profiles.length) return this.getEndpointState();
     if (this.activeProfileId === id) {
-      await this.activateProfile('local-default');
+      await this.activateProfile('local-default', next);
     } else {
-      this.saveEndpoints();
+      this.saveEndpoints(next);
     }
     return this.getEndpointState();
   }
 
-  async probe(preferredUrl) {
+  probe(preferredUrl) {
+    const key = normalizeComfyUrl(preferredUrl);
+    if (this.engineBusy && key && key !== this.baseUrl)
+      return Promise.resolve({ ...this.getEndpointState(), stats: this.systemStats });
+    if (this.probeFlight?.key === key) return this.probeFlight.promise;
+    const revision = ++this.probeRevision;
+    const promise = this.probeCandidates(preferredUrl, revision).finally(() => {
+      if (this.probeFlight?.promise === promise) this.probeFlight = null;
+    });
+    this.probeFlight = { key, promise };
+    return promise;
+  }
+
+  async probeCandidates(preferredUrl, revision) {
     const active = this.getActiveProfile();
     const isCloud = !preferredUrl && this.mode === 'cloud';
     const explicit = normalizeComfyUrl(STUDIO_CONFIG.comfyUrl);
     const urls = preferredUrl
       ? [normalizeComfyUrl(preferredUrl)]
-      : !isCloud && explicit && explicit !== 'http://127.0.0.1:8189' && active?.id === 'local-default'
+      : !isCloud && explicit && (STUDIO_CONFIG.profileId || explicit !== 'http://127.0.0.1:8189') && active?.id === 'local-default'
         ? [explicit]
         : isCloud
         ? [normalizeComfyUrl(active?.url || this.baseUrl)].filter(Boolean)
@@ -445,21 +524,30 @@ export class ComfyBridge {
             )
           );
 
-    const headers = this.getRequestHeaders();
     const timeoutMs = isCloud ? 7000 : 2500;
 
+    const snapshot = () => ({ ...this.getEndpointState(), stats: this.systemStats });
     for (const url of urls) {
+      if (this.probeRevision !== revision) return snapshot();
+      const headers = this.getRequestHeaders({}, url);
+      if(this.engineBusy && url!==this.baseUrl)continue;
       try {
         const res = await fetch(`${url}/system_stats`, { headers, signal: AbortSignal.timeout(timeoutMs) });
         if (res.ok) {
           const stats = await res.json();
           if (!stats?.system && !Array.isArray(stats?.devices)) continue;
-          if (this.baseUrl !== url) this.closeWebSocket();
+          if (this.probeRevision !== revision || (this.engineBusy && url !== this.baseUrl)) return snapshot();
+          if (this.baseUrl !== url) {
+            this.closeWebSocket();
+            this.availableModels = this.createEmptyAvailableModels();
+            clearSchemaCache();
+          }
           this.baseUrl = url;
           this.connected = true;
           this.systemStats = stats;
           this.remoteGpu = extractRemoteGpu(stats);
           await this.refreshObjectInfo();
+          if (this.probeRevision !== revision || this.baseUrl !== url) return snapshot();
           this.ensureWebSocket();
           return { ...this.getEndpointState(), stats };
         }
@@ -467,15 +555,16 @@ export class ComfyBridge {
         // try next candidate
       }
     }
-    this.connected = false;
-    this.remoteGpu = null;
-    this.systemStats = null;
-    this.availableModels = this.createEmptyAvailableModels();
-    return { ...this.getEndpointState(), stats: null };
+    if (revision !== this.probeRevision || (this.engineBusy && !urls.includes(this.baseUrl))) return snapshot();
+    this.resetConnection();
+    return snapshot();
   }
 
   async refreshObjectInfo() {
     if (!this.connected) return;
+    const endpoint = this.baseUrl;
+    const revision = ++this.modelRevision;
+    const current = () => this.connected && this.baseUrl === endpoint && revision === this.modelRevision;
     try {
       const queries = Array.from(
         new Set([
@@ -499,11 +588,12 @@ export class ComfyBridge {
 
       // Batch in parallel for fast cloud probing
       for (let i = 0; i < queries.length; i += 6) {
+        if (!current()) return;
         const batch = queries.slice(i, i + 6);
         await Promise.all(
           batch.map(async (cls) => {
             try {
-              const r = await fetch(`${this.baseUrl}/object_info/${encodeURIComponent(cls)}`, {
+              const r = await fetch(`${endpoint}/object_info/${encodeURIComponent(cls)}`, {
                 headers,
                 signal: AbortSignal.timeout(timeoutMs),
               });
@@ -571,7 +661,9 @@ export class ComfyBridge {
       nextModels.totalPrimaryModels =
         nextModels.checkpoints.length + nextModels.unets.length + nextModels.ggufUnets.length;
 
+      if (!current()) return;
       this.availableModels = nextModels;
+      clearSchemaCache();
     } catch {
       // ignore
     }
@@ -583,6 +675,8 @@ export class ComfyBridge {
     }
     if (!this.connected) return [];
 
+    const endpoint = this.baseUrl;
+    const endpointProfile = this.activeProfileId;
     const headers = this.getRequestHeaders();
     const timeoutMs = this.mode === 'cloud' ? 8000 : 4000;
     const candidateEndpoints = [
@@ -643,6 +737,8 @@ export class ComfyBridge {
       throw new Error('无效的 ComfyUI 工作流路径');
     }
 
+    const endpoint = this.baseUrl;
+    const endpointProfile = this.activeProfileId;
     const headers = this.getRequestHeaders();
     const timeoutMs = this.mode === 'cloud' ? 10000 : 5000;
     const encoded = encodeURIComponent(`workflows/${cleanPath}`);
@@ -653,11 +749,15 @@ export class ComfyBridge {
 
     let lastStatus = 0;
     for (const url of urls) {
+      if (this.baseUrl !== endpoint || this.activeProfileId !== endpointProfile)
+        throw new Error('引擎已切换，请重新读取工作流');
       try {
         const res = await fetch(url, { headers, signal: AbortSignal.timeout(timeoutMs) });
         lastStatus = res.status;
         if (!res.ok) continue;
         const text = await res.text();
+        if (this.baseUrl !== endpoint || this.activeProfileId !== endpointProfile)
+          throw new Error('引擎已切换，请重新读取工作流');
         return JSON.parse(text);
       } catch (err) {
         if (err instanceof SyntaxError) {
@@ -676,6 +776,8 @@ export class ComfyBridge {
       const ws = Object.keys(headers).length > 0 ? new WebSocket(wsUrl, { headers }) : new WebSocket(wsUrl);
       this.ws = ws;
       ws.on('message', (raw,binary) => {
+        if (this.ws !== ws) return;
+        this.lastWsActivityAt = Date.now();
         if(binary){
           if(Buffer.isBuffer(raw)&&raw.length>12&&raw.length<5e6&&raw.readUInt32BE(0)===1&&this.promptListeners.has(this.previewId)){
             const data=raw.subarray(8);
@@ -704,61 +806,34 @@ export class ComfyBridge {
     const { type, data } = msg;
     const promptId = data?.prompt_id;
     if(type==='executing'||type==='progress'||type==='execution_start')this.previewId=promptId;
-    const stageMap = {
-      '1': { pct: 18, label: '加载主扩散模型 / 读取源素材…' },
-      '2': { pct: 22, label: '加载文本编码器 / 预处理画面…' },
-      '3': { pct: 26, label: '加载 VAE / 超分引擎初始化…' },
-      '4': { pct: 30, label: '条件编码 / 音频 VAE 准备中…' },
-      '5': { pct: 34, label: '条件编码 / 权重挂载中…' },
-      '6': { pct: 38, label: '潜空间编码 / Sigma 调度…' },
-      '7': { pct: 39, label: '超分/注意力条件构建中…' },
-      '8': { pct: 40, label: '启用 Kitchen INT8 注意力加速…' },
-      '9': { pct: 41, label: '启用 BlockSparse 稀疏注意力加速…' },
-      '10': { pct: 36, label: '文本/参考图条件编码中…' },
-      '15': { pct: 46, label: 'MiniMax H3 扩散采样中…' },
-      '41': { pct: 76, label: '3D Latent 潜空间超分放大…' },
-      '43': { pct: 80, label: 'Stage-2 高清细节精修中…' },
-      '16': { pct: 84, label: '解码视频帧 / 图像…' },
-      '17': { pct: 87, label: '解码原生 32kHz 立体声…' },
-      '70': { pct: 89, label: '加载 RelayVSR 2× 1080P 超分模型…' },
-      '72': { pct: 91, label: '构建 RelayVSR 2× 高清条件…' },
-      '76': { pct: 93, label: 'RelayVSR 2× 1080P 超分精修中…' },
-      '77': { pct: 95, label: '解码 1080P 高清画面…' },
-      '18': { pct: 96, label: '封装 CRF 18 高码率 H.264 MP4…' },
-      '19': { pct: 98, label: '保存成片中…' },
-    };
-    if (type === 'progress' && promptId) {
-      const ratio = data.max ? data.value / data.max : 0;
-      const mappedPct = Math.round(42 + ratio * 46);
-      const label = `采样/超分进度 ${data.value}/${data.max} 步…`;
-      if (this.onStageUpdate) this.onStageUpdate(promptId, { progress: mappedPct, message: label });
-      this.broadcast({
-        type: 'comfy_progress',
-        promptId,
-        node: data.node,
-        value: data.value,
-        max: data.max,
-        percent: mappedPct,
-      });
-    } else if (type === 'executing' && promptId) {
-      const stage = stageMap[String(data.node)] || null;
-      if (stage && this.onStageUpdate) {
-        this.onStageUpdate(promptId, { progress: stage.pct, message: stage.label });
-      }
-      this.broadcast({
-        type: 'comfy_executing',
-        promptId,
-        node: data.node,
-        percent: stage?.pct,
-        label: stage?.label,
-      });
-      if (data.node === null) {
-        const listener = this.promptListeners.get(promptId);
+    const listener=this.promptListeners.get(promptId);
+    if(listener && (type==='progress'||type==='executing'))listener.lastStep=Date.now();
+    if(listener?.segment && type==='progress'){
+      const fraction=data.max?Math.min(1,Math.max(0,data.value/data.max)):0;
+      this.onStageUpdate?.(promptId,{progress:95*fraction,message:'片段进度 '+data.value+'/'+data.max+' 步'});
+      return;
+    }
+    if(listener?.segment && type==='executing' && data.node!=null){
+      const cls=listener.segment[String(data.node)]?.class_type;
+      const label=cls==='LoadVideo'?'读取片段':cls==='SaveVideo'?'保存片段':
+        cls==='KandinskyVideoSRUpscale'?'分块超分中，等待步数':'处理片段';
+      this.onStageUpdate?.(promptId,{progress:cls==='SaveVideo'?98:0,message:label});
+      return;
+    }
+    if ((type === 'progress' || type === 'executing') && promptId) {
+      if (type === 'executing' && data.node === null) {
         if (listener) {
           this.promptListeners.delete(promptId);
           listener.resolve();
         }
+        return;
       }
+      const patch = listener?.track?.(type, data);
+      if (!patch) return;
+      listener.hasStage = true;
+      this.onStageUpdate?.(promptId, patch);
+      this.broadcast({type:'comfy_' + type, promptId, node:data.node, value:data.value,
+        max:data.max, percent:patch.progress, label:patch.message, live:patch.live});
     } else if (type === 'execution_interrupted' && promptId) {
       this.broadcast({ type: 'comfy_interrupted', promptId, message: '已手动停止渲染' });
       const listener = this.promptListeners.get(promptId);
@@ -777,6 +852,7 @@ export class ComfyBridge {
   }
 
   async isReachableQuick() {
+    const revision = this.probeRevision;
     const active = this.getActiveProfile();
     const targetUrl = normalizeComfyUrl(this.baseUrl || active?.url || '');
     if (!targetUrl) {
@@ -789,6 +865,7 @@ export class ComfyBridge {
         headers: this.getRequestHeaders(),
         signal: AbortSignal.timeout(timeoutMs),
       });
+      if (revision !== this.probeRevision || this.baseUrl !== targetUrl) return this.connected;
       if (r.ok) {
         if (!this.connected) {
           await this.probe();
@@ -798,47 +875,58 @@ export class ComfyBridge {
     } catch {
       // fall through
     }
+    if (revision !== this.probeRevision || this.baseUrl !== targetUrl) return this.connected;
     // If previously thought connected, verify once via probe() in local mode (different port) or mark offline
     if (this.mode !== 'cloud') {
       const res = await this.probe();
       if (res.connected) return true;
     }
-    this.connected = false;
-    this.remoteGpu = null;
-    this.closeWebSocket();
+    this.resetConnection();
     this.broadcast?.({ type: 'comfy_status', status: this.getEndpointState() });
     return false;
   }
 
-  async engineQueue(){
-    const r=await fetch(this.baseUrl+'/queue',{headers:this.getRequestHeaders(),signal:AbortSignal.timeout(4500)});
+  async engineQueue(signal){
+    const timeout = AbortSignal.timeout(4500);
+    const r=await fetch(this.baseUrl+'/queue',{headers:this.getRequestHeaders(),signal:signal ? AbortSignal.any([timeout, signal]) : timeout});
     if(!r.ok)throw Error('无法读取 ComfyUI 队列');
     const q=await r.json();
-    return {running:(q.queue_running||[]).map(x=>x[1]),pending:(q.queue_pending||[]).map(x=>x[1])};
+    if(!Array.isArray(q?.queue_running)||!Array.isArray(q?.queue_pending))throw Error('ComfyUI 队列数据不完整');
+    return {running:q.queue_running.map(x=>x[1]),pending:q.queue_pending.map(x=>x[1])};
   }
 
   async locate(id){
+    const endpoint = this.baseUrl;
     const q=await this.engineQueue();
+    if (this.baseUrl !== endpoint) throw Error('引擎已切换，请重新核对任务');
     if(q.pending.includes(id)||q.running.includes(id))return 'running';
-    const r=await fetch(this.baseUrl+'/history/'+encodeURIComponent(id),{headers:this.getRequestHeaders(),signal:AbortSignal.timeout(6000)});
+    const r=await fetch(endpoint+'/history/'+encodeURIComponent(id),{headers:this.getRequestHeaders(),signal:AbortSignal.timeout(6000)});
     if(!r.ok)throw Error('无法核对 ComfyUI 历史');
     const entry=(await r.json())[id];
+    if (this.baseUrl !== endpoint) throw Error('引擎已切换，请重新核对任务');
     return entry?.status?.completed?'done':entry?.status?.status_str==='error'?'error':'missing';
   }
 
   async interrupt(id,endpoint){
     if(!id)return false;
+    endpoint ||= this.baseUrl;
+    if(endpoint!==this.baseUrl)return false;
     const listener=this.promptListeners.get(id);
-    this.promptListeners.delete(id);
-    listener?.reject(Error('已取消渲染'));
-    if(endpoint && endpoint!==this.baseUrl)return false;
+    if(!listener?.segment){
+      this.promptListeners.delete(id);
+      listener?.reject(Error('已取消渲染'));
+    }
     const send=async(route,body)=>{
-      const r=await fetch(this.baseUrl+route,{method:'POST',headers:this.getRequestHeaders({'Content-Type':'application/json'}),body:JSON.stringify(body),signal:AbortSignal.timeout(4500)});
+      if(endpoint!==this.baseUrl)throw Error('引擎已切换，请核对原任务状态');
+      const r=await fetch(endpoint+route,{method:'POST',headers:this.getRequestHeaders({'Content-Type':'application/json'}),body:JSON.stringify(body),signal:AbortSignal.timeout(4500)});
       if(!r.ok)throw Error('ComfyUI 取消失败');
     };
     await send('/queue',{delete:[id]});
+    if(endpoint!==this.baseUrl)return false;
     const q=await this.engineQueue();
+    if(endpoint!==this.baseUrl)return false;
     if(q.running.includes(id))await send('/interrupt',{prompt_id:id});
+    else if(listener?.segment && !q.pending.includes(id))listener.reject(Error('已停止超分'));
     return true;
   }
 
@@ -882,7 +970,8 @@ export class ComfyBridge {
     return this.uploadBufferToComfy(buf, ext);
   }
 
-  async queueAndWait(promptGraph, { timeoutMs = 0, onPromptId, resumeId } = {}) {
+  async queueAndWait(promptGraph, options = {}) {
+    options.signal?.throwIfAborted();
     if (!this.connected) await this.probe();
     if (!this.connected) {
       throw new Error(
@@ -891,8 +980,23 @@ export class ComfyBridge {
           : `本地 ComfyUI (${this.baseUrl}) 未运行，请先点击「启动 ComfyUI」或运行一键启动脚本`
       );
     }
+    options.signal?.throwIfAborted();
+    const release = this.beginEngineUse();
+    try {
+      return await this.renderAndDownload(promptGraph, options);
+    } finally {
+      release();
+      if (!this.promptListeners.has(this.previewId)) {
+        this.preview = null;
+        this.previewId = null;
+      }
+    }
+  }
+
+  async renderAndDownload(promptGraph, { timeoutMs = 0, onPromptId, resumeId, downloadDir = this.mediaDir, pollIntervalMs = 2500, segment = false, signal }) {
     this.ensureWebSocket();
 
+    const endpoint=this.baseUrl;
     let promptId=resumeId;
     if(!resumeId){
     const res = await fetch(`${this.baseUrl}/prompt`, {
@@ -927,97 +1031,15 @@ export class ComfyBridge {
     promptId = payload.prompt_id;
     if(!promptId)throw Error('ComfyUI 未返回任务编号');
     }
+    // Submission may already have been accepted. Always publish its ID before honoring a late cancel.
     if (onPromptId) onPromptId(promptId);
+    signal?.throwIfAborted();
 
-    await new Promise((resolve, reject) => {
-      let consecutivePollFailures = 0;
-      const poll = setInterval(async () => {
-        if (!this.promptListeners.has(promptId)) {
-          clearInterval(poll);
-          return;
-        }
-        try {
-          const hr = await fetch(`${this.baseUrl}/history/${promptId}`, {
-            headers: this.getRequestHeaders(),
-            signal: AbortSignal.timeout(this.mode === 'cloud' ? 8000 : 4000),
-          });
-          if (hr.ok) {
-            consecutivePollFailures = 0;
-            const hdata = await hr.json();
-            const statusObj = hdata[promptId]?.status;
-            const statusStr = statusObj?.status_str;
-            if (statusStr === 'error') {
-              clearInterval(poll);
-              const errMsgEntry = (statusObj?.messages || []).find((m) => Array.isArray(m) && m[0] === 'execution_error');
-              const detail = errMsgEntry?.[1]?.exception_message || 'ComfyUI 执行出错，请查看本地控制台日志';
-              const l = this.promptListeners.get(promptId);
-              if (l) {
-                this.promptListeners.delete(promptId);
-                l.reject(new Error(detail));
-              }
-              return;
-            }
-            if (statusObj?.completed === true) {
-              clearInterval(poll);
-              const l = this.promptListeners.get(promptId);
-              if (l) {
-                this.promptListeners.delete(promptId);
-                l.resolve();
-              }
-            }
-          }
-        } catch {
-          consecutivePollFailures += 1;
-          // Auto-abort zombie render if ComfyUI has crashed or disconnected for ~10s
-          if (consecutivePollFailures >= 4) {
-            clearInterval(poll);
-            this.connected = false;
-            this.remoteGpu = null;
-            this.closeWebSocket();
-            this.broadcast?.({ type: 'comfy_status', status: this.getEndpointState() });
-            const l = this.promptListeners.get(promptId);
-            if (l) {
-              this.promptListeners.delete(promptId);
-              l.reject(
-                new Error(
-                  this.mode === 'cloud'
-                    ? '云端 ComfyUI 连接已断开（实例可能已关机或异常退出），任务已自动中止'
-                    : '本地 ComfyUI 连接已断开（服务可能已关闭或崩退），任务已自动中止'
-                )
-              );
-            }
-          }
-        }
-      }, 2500);
-
-      const timer =
-        timeoutMs > 0
-          ? setTimeout(() => {
-              clearInterval(poll);
-              this.promptListeners.delete(promptId);
-              this.interrupt(promptId).catch(() => {});
-              reject(new Error(`ComfyUI 渲染超过设定的 ${Math.round(timeoutMs / 60000)} 分钟上限，已中止任务`));
-            }, timeoutMs)
-          : null;
-
-      this.promptListeners.set(promptId, {
-        resolve: () => { if (timer) clearTimeout(timer); clearInterval(poll); resolve(); },
-        reject: (err) => { if (timer) clearTimeout(timer); clearInterval(poll); reject(err); },
-      });
-    });
-
-    // Fetch history & download generated media locally (prioritize Save* output nodes, skip LoadVideo/LoadImage input previews)
-    let histJson;
-    try {
-      const histRes = await fetch(`${this.baseUrl}/history/${promptId}`, {
-        headers: this.getRequestHeaders(),
-        signal: AbortSignal.timeout(this.mode === 'cloud' ? 25000 : 15000),
-      });
-      histJson = await histRes.json();
-    } catch (err) {
-      throw new Error(`无法读取 ComfyUI 渲染产物 (${err.message || err})，请检查 ComfyUI 服务是否正常运行`);
-    }
-    const record = histJson[promptId];
+    const readHeaders=this.getRequestHeaders();
+    const record=await monitorPrompt(this,promptId,{endpoint,timeoutMs,pollIntervalMs,graph:promptGraph,segment:segment?promptGraph:null,signal});
+    signal?.throwIfAborted();
+    if (!segment) this.onStageUpdate?.(promptId,outputPhase("receive","接收引擎输出…"));
+    if(endpoint===this.baseUrl)this.connected=true;
     const candidates = [];
 
     for (const [nodeId, nodeOut] of Object.entries(record?.outputs || {})) {
@@ -1029,7 +1051,7 @@ export class ComfyBridge {
           const itemType = item.type || 'output';
           if (itemType === 'input' || isLoadNode) continue;
           candidates.push({
-            nodeId,
+            nodeId, key,
             isSaveNode,
             itemType,
             item,
@@ -1041,36 +1063,78 @@ export class ComfyBridge {
 
     candidates.sort((a, b) => b.priority - a.priority);
     const downloaded = [];
-    for (const { nodeId, item, itemType, isSaveNode, priority } of candidates) {
-      const qs = new URLSearchParams({
-        filename: item.filename,
-        subfolder: item.subfolder || '',
-        type: itemType,
-      });
-      const fileRes = await fetch(`${this.baseUrl}/view?${qs.toString()}`, {
-        headers: this.getRequestHeaders(),
-        signal: AbortSignal.timeout(this.mode === 'cloud' ? 90000 : 30000),
-      });
-      if (fileRes.ok) {
-        const arr = Buffer.from(await fileRes.arrayBuffer());
-        const ext = path.extname(item.filename) || '.mp4';
-        const localName = `comfy_${uuidv4().slice(0, 8)}${ext}`;
-        const dest = path.join(this.mediaDir, localName);
-        fs.writeFileSync(dest, arr);
-        const mediaType = /\.(mp4|webm|mov|mkv)$/i.test(ext) ? 'video' : /\.(wav|mp3|flac|ogg)$/i.test(ext) ? 'audio' : 'image';
-        const dims = mediaType === 'image' ? readImageDimensionsFromBuffer(arr) : null;
-        downloaded.push({
-          localName,
-          url: `/media/${localName}`,
-          fullPath: dest,
-          nodeId, itemType, originalFilename: item.filename,
-          mediaType,
-          width: dims?.width || 0,
-          height: dims?.height || 0,
-          _tier: (isSaveNode ? 100 : 0) + (itemType === 'output' ? 50 : 0),
-          _priority: priority,
+    const published = [];
+    const hasOutput = candidates.some(c => c.itemType === 'output');
+    const staged = new Map();
+    try {
+      for (const {nodeId, key, item, itemType, isSaveNode, priority} of candidates) {
+        signal?.throwIfAborted();
+        const qs = new URLSearchParams({
+          filename: item.filename,
+          subfolder: item.subfolder || '',
+          type: itemType,
         });
+        const rawExt = path.extname(String(item.filename || ''));
+        if (rawExt && !/^\.[a-z0-9]{1,16}$/i.test(rawExt)) throw Error('无效的渲染文件格式');
+        const ext = rawExt || (key === 'images' ? '.png' : key === 'audio' ? '.wav' : '.mp4');
+        const mediaType = /\.(mp4|webm|mov|mkv|m4v|avi|mpg|mpeg)$/i.test(ext) ? 'video' :
+          /\.(wav|mp3|flac|ogg|m4a|aac|opus)$/i.test(ext) ? 'audio' : 'image';
+        const localName = 'comfy_' + uuidv4() + ext;
+        const dest = path.join(downloadDir, localName);
+        const part = dest + '.part';
+        try {
+          await retryComfyRead(async () => {
+            const timeout = AbortSignal.timeout(this.mode === 'cloud' ? 90000 : 30000);
+            const transfer = signal ? AbortSignal.any([timeout, signal]) : timeout;
+            const res = await fetch(endpoint + '/view?' + qs, { headers: readHeaders, signal: transfer });
+            if (!res.ok || !res.body) {
+              await res.body?.cancel().catch(() => {});
+              throw Error('读取渲染文件失败 HTTP ' + res.status);
+            }
+            transfer.throwIfAborted();
+            // Stream large video files to disk. Only images require a decode buffer on Windows.
+            const stream = fs.createWriteStream(part, {flags: 'wx'});
+            stream.once('open', () => staged.set(part, dest));
+            try {
+              await pipeline(res.body, stream, {signal: transfer});
+              if (!stream.bytesWritten) throw Error('渲染文件为空');
+            } catch (error) {
+              if (staged.has(part)) {
+                await fs.promises.unlink(part);
+                staged.delete(part);
+              }
+              if (['ENOSPC','EPERM','EACCES','EEXIST','EROFS'].includes(error.code)) error.noRetry = true;
+              throw error;
+            }
+          }, 4, signal);
+          const meta = await validateOutput(part, mediaType, signal);
+          downloaded.push({
+            localName, url: '/media/' + localName, fullPath: dest, nodeId, itemType,
+            originalFilename: item.filename, mediaType, width: meta.width || 0, height: meta.height || 0,
+            mediaMeta: mediaType === 'video' ? meta : undefined,
+            _tier: (isSaveNode ? 100 : 0) + (itemType === 'output' ? 50 : 0),
+            _priority: priority,
+          });
+        } catch (error) {
+          signal?.throwIfAborted();
+          if (isSaveNode || itemType === 'output' || !hasOutput) throw error;
+          // A missing temporary preview must not invalidate a complete set of saved outputs.
+          if (staged.has(part)) {
+            await fs.promises.unlink(part);
+            staged.delete(part);
+          }
+        }
       }
+      // A failed validation must not leave earlier batch members visible in the media library.
+      for (const [part, dest] of staged) {
+        signal?.throwIfAborted();
+        await fs.promises.rename(part, dest);
+        published.push(dest);
+      }
+      signal?.throwIfAborted();
+    } catch (error) {
+      await Promise.allSettled([...staged.keys(), ...published].map(file => fs.promises.unlink(file)));
+      throw error;
     }
 
     // Within the same output tier (e.g. multiple SaveImage nodes in an upscaling workflow),
@@ -1101,13 +1165,19 @@ export class ComfyBridge {
     };
     if (!this.connected) return report;
     const headers = this.getRequestHeaders();
+    const endpoint = this.baseUrl;
+    const profile = this.getActiveProfile();
+    const current = () => this.baseUrl === endpoint && this.getActiveProfile() === profile;
     const timeoutMs = this.mode === 'cloud' ? 6000 : 3000;
     for (const t of nodeTypes) {
+      if (!current()) throw Error('引擎已切换，请重新检查工作流');
       if (t === 'MarkdownNote') continue;
       if(!checks.has(t)){
-        const r=await fetch(this.baseUrl+'/object_info/'+encodeURIComponent(t),{headers,signal:AbortSignal.timeout(timeoutMs)})
+        const r=await fetch(endpoint+'/object_info/'+encodeURIComponent(t),{headers,signal:AbortSignal.timeout(timeoutMs)})
         if(!r.ok&&r.status!==404)throw Error('节点查询失败 '+r.status)
-        checks.set(t,r.ok&&Boolean((await r.json())[t]))
+        const available=r.ok&&Boolean((await r.json())[t]);
+        if (!current()) throw Error('引擎已切换，请重新检查工作流');
+        checks.set(t,available);
       }
       const ok=checks.get(t)
       report.checkedNodes.push({ type: t, available: ok });
@@ -1126,15 +1196,19 @@ export class ComfyBridge {
     const existing = await this.probe();
     if (existing.connected) return { started: false, alreadyRunning: true, baseUrl: this.baseUrl };
 
+    if(STUDIO_CONFIG.externalOnly)throw Error('当前实例仅连接，请用原启动器启动后重新检测');
+    if(this.maintenance)throw Error('环境维护中，请稍后启动');
     const comfyDir = STUDIO_CONFIG.comfyDir;
     const pyExe = STUDIO_CONFIG.pythonExe;
-    if (!comfyDir || !fs.existsSync(path.join(comfyDir, 'main.py'))) {
+    const copy=activeRuntime(this.dataDir,STUDIO_CONFIG);
+    if (!comfyDir || (!copy && !fs.existsSync(path.join(comfyDir, 'main.py')))) {
       throw new Error('未配置本地 ComfyUI 目录：请在根目录 .env 中设置 COMFYUI_DIR，或先手动启动你的 ComfyUI（支持自动连接 8188/8189/8000 端口）');
     }
     const target = new URL(normalizeComfyUrl(STUDIO_CONFIG.comfyUrl || 'http://127.0.0.1:8189'));
     if (!['localhost','127.0.0.1'].includes(target.hostname) || target.protocol !== 'http:' || !target.port) throw Error('请手动启动所配置的 ComfyUI 服务。');
     if (this.activeChild?.pid && this.activeChild.exitCode === null) return {started:true,pending:true,baseUrl:target.origin};
-    const chosen = { dir: comfyDir, py: pyExe };
+    if(copy&&!copy.valid)throw Error('当前核心副本不完整，请在本地工作台中切回原环境');
+    const chosen = copy || { dir: comfyDir, py: pyExe };
 
     const extraPathsCfg = path.join(this.projectRoot, 'config', 'extra_model_paths.yaml');
     const outDir = path.join(this.projectRoot, 'data', 'comfy_output');
@@ -1156,16 +1230,28 @@ export class ComfyBridge {
     if (fs.existsSync(extraPathsCfg)) {
       args.push('--extra-model-paths-config', extraPathsCfg);
     }
+    const libraries=[...(STUDIO_CONFIG.sharedLibraries||[])];
+    if(copy)for(const d of new Set([STUDIO_CONFIG.modelsRoot,path.join(comfyDir,'models')])){
+      if(d)try{libraries.push(detectLibrary(d))}catch{}
+    }
+    const shared=sharedConfig({...STUDIO_CONFIG,sharedLibraries:libraries},this.dataDir);
+    this.loadedSharedRoots = libraries.map((l) => l.root);
+    if(shared)args.push('--extra-model-paths-config',shared);
     if (STUDIO_CONFIG.comfyExtraArgs) {
       const extraTokens = Array.from(STUDIO_CONFIG.comfyExtraArgs.matchAll(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g), m => m[0].replace(/["']/g,''));
       args.push(...extraTokens);
     }
 
+    const finalArgs=copy?args:await launchOverlay(STUDIO_CONFIG,this.dataDir,args);
+    if(this.maintenance)throw Error('环境维护中，请稍后启动');
     const outFd = fs.openSync(path.join(logDir, 'comfyui_out.log'), 'a');
     const errFd = fs.openSync(path.join(logDir, 'comfyui_err.log'), 'a');
-    this.activeChild = spawn(chosen.py, args, {
+    this.activeChild = spawn(chosen.py, finalArgs, {
       cwd: chosen.dir,
-      detached: true,
+      // Windows 下 detached 会给控制台版 Python 创建独立的终端窗口。
+      // 保留子进程句柄以便工作台退出时清理，日志仍写入下面两个文件。
+      detached: process.platform !== 'win32',
+      windowsHide: true,
       stdio: ['ignore', outFd, errFd],
       env: {
         ...process.env,

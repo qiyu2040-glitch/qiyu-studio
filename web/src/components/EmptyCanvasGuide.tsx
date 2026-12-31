@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { ArrowUp, FileText, Image as ImageIcon, Film, AudioLines, Loader2 } from 'lucide-react';
 import { useStudioStore } from '../store/studioStore';
 import { api } from '../services/api';
+import { guideToStoryboard } from './StoryGuide';
 import type { ScriptShot } from '../types/canvas';
 
 interface Props {
@@ -19,29 +20,29 @@ export const EmptyCanvasGuide: React.FC<Props> = ({ onQuickCreate }) => {
   const cards = [
     {
       kind: 'script' as const,
-      title: '撰写原创剧本',
-      sub: '多镜头拆解 · 一键铺画布',
+      title: '写剧本与分镜',
+      sub: '把故事拆成镜头',
       icon: FileText,
       accent: 'group-hover:text-sky-400',
     },
     {
       kind: 'image' as const,
       title: '生成图片',
-      sub: 'MOSS / H3 Image 文生&图生',
+      sub: '写描述或上传参考图',
       icon: ImageIcon,
       accent: 'group-hover:text-emerald-400',
     },
     {
       kind: 'video' as const,
       title: '生成视频',
-      sub: 'H3 全模态 · 32kHz 立体声',
+      sub: '用文字或图片做视频',
       icon: Film,
       accent: 'group-hover:text-cyan-400',
     },
     {
       kind: 'audio' as const,
       title: '生成音频',
-      sub: 'AI 神经配音 · 32kHz 提取裁剪',
+      sub: '配音、提取或剪音频',
       icon: AudioLines,
       accent: 'group-hover:text-violet-400',
     },
@@ -57,7 +58,8 @@ export const EmptyCanvasGuide: React.FC<Props> = ({ onQuickCreate }) => {
       const firstAction = res.actions?.[0];
       if (firstAction?.type === 'spawn_pipeline') {
         const bd = firstAction.payload.breakdown as { shots: ScriptShot[]; bible?: import('../types/canvas').ScriptBible | null };
-        spawnStoryboardPipeline(text, bd.shots || [], undefined, bd.bible || null);
+        const sid = spawnStoryboardPipeline(text, bd.shots || [], undefined, bd.bible || null);
+        if (sid) requestAnimationFrame(() => guideToStoryboard(sid));
       } else if (firstAction?.type === 'spawn_node') {
         const nodeType = (firstAction.payload.nodeType as 'video' | 'image' | 'audio') || 'video';
         addNode(nodeType, 260, 180, { prompt: String(firstAction.payload.prompt || text) });
@@ -83,9 +85,9 @@ export const EmptyCanvasGuide: React.FC<Props> = ({ onQuickCreate }) => {
       <div className="pointer-events-auto flex w-full max-w-[740px] flex-col items-center">
         {/* Whisper-clean centered hint */}
         <div className="mb-6 flex items-center gap-2.5 text-[14px] sm:text-[15px] font-normal tracking-wide text-zinc-400">
-          <span className="text-zinc-200 font-medium">双击画布</span>
+          <span className="text-zinc-200 font-medium">选择一种创作方式</span>
           <span className="h-3.5 w-px bg-white/15" />
-          <span>创建节点</span>
+          <span>也可双击空白处添加节点</span>
         </div>
 
         {/* 4 Responsive Rounded Dark Shortcut Cards */}

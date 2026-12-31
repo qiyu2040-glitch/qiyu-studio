@@ -1,3 +1,7 @@
+import { AdvancedOptions } from './AdvancedOptions';
+import { openHub } from '../services/workflowHub';
+import {PreviewTile} from './PreviewTile';
+import {CanvasControlSettings} from './CanvasControlSettings'
 import {Maintenance} from './Maintenance';
 import {Gallery} from './Gallery'
 import {Locations,ExpressionSettings} from './StudioExtras';
@@ -29,7 +33,7 @@ import { useStudioStore } from '../store/studioStore';
 import { api } from '../services/api';
 import type { CacheSettings } from '../types/canvas';
 
-export type SettingsModalTab = 'expressions' | 'autosave' | 'vram' | 'canvas' | 'engine' | 'maintenance';
+export type SettingsModalTab = 'expressions' | 'autosave' | 'vram' | 'canvas' | 'engine' | 'control' | 'maintenance';
 
 interface SettingsModalProps {
   open: boolean;
@@ -61,6 +65,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const restoreAutosaveSnapshot = useStudioStore((s) => s.restoreAutosaveSnapshot);
   const deleteAutosaveSnapshot = useStudioStore((s) => s.deleteAutosaveSnapshot);
   const saveToServer = useStudioStore((s) => s.saveToServer);
+  React.useEffect(() => {
+    const sync = () => {
+      setCompact(localStorage.getItem('qiyu.lowMemory') === '1');
+      setLowSpecVideo(localStorage.getItem('qiyu.lowSpecVideo') === '1');
+    };
+    window.addEventListener('desk-display', sync);
+    return () => window.removeEventListener('desk-display', sync);
+  }, []);
+  const [compact, setCompact] = React.useState(() => localStorage.getItem('qiyu.lowMemory') === '1');
+  const [lowSpecVideo, setLowSpecVideo] = React.useState(() => localStorage.getItem('qiyu.lowSpecVideo') === '1');
   const hardware = useStudioStore((s) => s.hardware);
   const refreshHardware = useStudioStore((s) => s.refreshHardware);
   const comfy = useStudioStore((s) => s.comfy);
@@ -225,6 +239,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     { id: 'vram', label: '显存与缓存', Icon: Eraser },
     { id: 'canvas', label: '画布与快捷键', Icon: SlidersHorizontal },
     { id: 'engine', label: '大模型与服务', Icon: Cpu },
+    { id: 'control', label: 'MCP 与 CLI', Icon: Terminal },
   ];
 
   return (
@@ -233,6 +248,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         e.stopPropagation();
         if (e.target === e.currentTarget) onClose();
       }}
+      data-studio-settings
       className="fixed inset-0 z-[85] flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm"
     >
       <div className="flex h-[580px] max-h-[88vh] w-[780px] max-w-[94vw] flex-col overflow-hidden rounded-2xl border border-white/[0.12] bg-[#16171b]/[0.95] shadow-[0_28px_80px_rgba(0,0,0,0.85)] backdrop-blur-2xl">
@@ -244,6 +260,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
           <button
             type="button"
+            autoFocus
             onClick={onClose}
             className="rounded-lg p-1 text-zinc-400 hover:bg-white/10 hover:text-white"
           >
@@ -276,7 +293,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
 
           {/* Right Content Panel */}
-          <div className="flex-1 overflow-y-auto p-5 text-[12px] space-y-4">
+          <div className="min-w-0 flex-1 overflow-y-auto p-5 text-[12px] space-y-4" key={tab}>
+            {tab==='control' && <CanvasControlSettings/>}
             {/* TAB 1: AUTOSAVE & PATHS */}
             {tab==='maintenance'&&<Maintenance/>}
             {tab==='expressions'&&<><Gallery/><ExpressionSettings/></>}
@@ -332,6 +350,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
                   </div>
 
+<AdvancedOptions area="backups" label="备份" summary={`保留 ${autosaveSettings.maxFiles} 份 · ${autosavesDir ? '查看或更改保存目录' : '默认目录'}`}>
                   {/* Rolling Retention Count */}
                   <div className="space-y-1.5 border-t border-white/[0.06] pt-3">
                     <div className="flex items-center justify-between text-[11px] text-zinc-400">
@@ -414,6 +433,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       当前生效目录：<span className="font-mono text-zinc-300 break-all">{autosavesDir || '默认目录'}</span>
                     </div>
                   </div>
+</AdvancedOptions>
                 </div>
 
                 {/* Quick Actions + Snapshots History */}
@@ -479,9 +499,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                 <span className="text-[10.5px] text-zinc-400 truncate">{snap.projectName}</span>
                               </div>
                               <div className="text-[10px] text-zinc-500">
-                                {snap.nodeCount} 节点 · {snap.sizeKB} KB · {snap.reason === 'manual' ? '手动快照' : '定时自动'}
+                                {snap.canvasCount} 画布 · {snap.nodeCount} 节点 · {snap.sizeKB} KB · {snap.reason === 'manual' ? '手动快照' : '定时自动'}
                               </div>
                             </div>
+                            {!!snap.pages?.length&&<details className="shrink-0 text-xs text-zinc-400 relative">
+                              <summary className="cursor-pointer text-sky-300">预览</summary>
+                              <div className="max-h-32 overflow-y-auto">{snap.pages.map((page,i)=><div key={i} className="flex items-center gap-2 my-1">
+                                {page.cover&&<div className="w-14 h-9 overflow-hidden rounded"><PreviewTile url={page.cover} video={page.video}/></div>}
+                                <span className="max-w-32 truncate">{page.name} · {page.count} 节点</span>
+                              </div>)}</div>
+                            </details>}
                             <div className="flex shrink-0 items-center gap-1.5">
                               <button
                                 type="button"
@@ -513,13 +540,56 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             {/* TAB 2: VRAM & CACHE */}
             {tab === 'vram' && (
               <>
+                <button onClick={()=>{onClose();openHub({page:'engine'});}} className="flex w-full justify-between rounded-xl border border-sky-400/20 bg-sky-400/[.06] p-4 text-[13px] text-sky-200 hover:bg-sky-400/10"><span>打开本地工作台 · 环境设置</span><span>整合包接入 · 共享模型 · 环境快照 · 镜像测速 →</span></button>
                 <div className="rounded-2xl border border-white/[0.08] bg-black/30 p-4 space-y-3">
+                  <div className="text-[13px] font-medium text-white">画布显示与新建节点起始规格（独立开关）</div>
+                  <label className="flex cursor-pointer items-start justify-between gap-3 rounded-xl border border-white/[0.07] bg-white/[0.03] p-3">
+                    <div>
+                      <div className="font-medium text-zinc-100">画布轻量显示模式</div>
+                      <div className="mt-0.5 text-[11px] text-zinc-400">
+                        减少超大分镜画布的屏外预加载边距与连线动态光效，仅优化浏览器界面流畅度，绝不改变任何节点的分辨率与秒数
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={compact}
+                      onChange={(e) => {
+                        localStorage.setItem('qiyu.lowMemory', e.target.checked ? '1' : '0');
+                        setCompact(e.target.checked);
+                        window.dispatchEvent(new Event('desk-display'));
+                      }}
+                      className="mt-1 h-4 w-4 accent-sky-400"
+                    />
+                  </label>
+                  <label className="flex cursor-pointer items-start justify-between gap-3 rounded-xl border border-white/[0.07] bg-white/[0.03] p-3">
+                    <div>
+                      <div className="font-medium text-zinc-100">新建本地视频采用低显存保守规格</div>
+                      <div className="mt-0.5 text-[11px] text-zinc-400">
+                        开启后新建本地视频默认设为 {hardware?.gpu?.vramTotalMB && hardware.gpu.vramTotalMB <= 8192 ? '384P / 3 秒' : '480P / 3 秒'}；关闭时保持标准 544P / 5 秒（不影响已有节点和自定义预设）
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={lowSpecVideo}
+                      onChange={(e) => {
+                        localStorage.setItem('qiyu.lowSpecVideo', e.target.checked ? '1' : '0');
+                        setLowSpecVideo(e.target.checked);
+                        window.dispatchEvent(new Event('desk-display'));
+                      }}
+                      className="mt-1 h-4 w-4 accent-sky-400"
+                    />
+                  </label>
+                  <p className="text-xs text-zinc-400 leading-5">
+                    显存参考：≤8 GB 建议 384P / 3 秒，12 GB 建议 480P / 3 秒，≥16 GB 建议 544P / 5 秒起步。
+                    {hardware?.gpu?.vramTotalMB?(' 当前空闲 '+(hardware.gpu.vramFreeMB/1024).toFixed(1)+' GB。'+
+                      (hardware.gpu.vramFreeMB<4096?'建议关闭采样预览，先短片试跑。':'建议先单任务测试。')):''}
+                  </p>
                   <div className="text-[13px] font-medium text-white">生成后显存与缓存清理策略</div>
                   <label className="flex cursor-pointer items-start justify-between gap-3 rounded-xl border border-white/[0.07] bg-white/[0.03] p-3">
                     <div>
                       <div className="font-medium text-zinc-100">生成视频后自动清缓存</div>
                       <div className="mt-0.5 text-[11px] text-zinc-400">
-                        每条视频完成后自动释放 ComfyUI 临时显存缓存，防止连续出片或 1080P/4K 渲染时 OOM 爆显存
+每条视频完成后释放临时缓存，减少连续生成时的显存压力。
                       </div>
                     </div>
                     <input
@@ -529,9 +599,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       className="mt-1 h-4 w-4 accent-emerald-400"
                     />
                   </label>
+<AdvancedOptions area="vram" label="显存清理" summary={cacheSettings.unloadModelsOnClear ? '清缓存时同时卸载模型' : '卸载模型与手动清理'} active={cacheSettings.unloadModelsOnClear}>
                   <label className="flex cursor-pointer items-start justify-between gap-3 rounded-xl border border-white/[0.07] bg-white/[0.03] p-3">
                     <div>
-                      <div className="font-medium text-zinc-100">清缓存时同步卸载模型权重</div>
+                      <div className="font-medium text-zinc-100">清缓存时同时卸载模型</div>
                       <div className="mt-0.5 text-[11px] text-zinc-400">
                         开启后释放最彻底（适合 12G/16G 显存切换不同大模型）；关闭则保留权重驻留显存，下次同模型出片更快
                       </div>
@@ -552,7 +623,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       className="flex items-center justify-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.05] py-2 text-[11.5px] text-zinc-200 hover:bg-white/10 disabled:opacity-50"
                     >
                       {clearingCache ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Eraser className="h-3.5 w-3.5 text-sky-300" />}
-                      <span>轻量清缓存</span>
+                      <span>仅清缓存</span>
                     </button>
                     <button
                       type="button"
@@ -561,7 +632,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       className="flex items-center justify-center gap-1.5 rounded-xl border border-emerald-400/35 bg-emerald-500/20 py-2 text-[11.5px] font-medium text-emerald-100 hover:bg-emerald-500/30 disabled:opacity-50"
                     >
                       <Eraser className="h-3.5 w-3.5" />
-                      <span>彻底清空显存</span>
+                      <span>清缓存并卸载模型</span>
                     </button>
                     <button
                       type="button"
@@ -570,9 +641,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       className="flex items-center justify-center gap-1.5 rounded-xl border border-violet-400/35 bg-violet-500/20 py-2 text-[11.5px] font-medium text-violet-100 hover:bg-violet-500/30 disabled:opacity-50"
                     >
                       {unloadingVlm ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Cpu className="h-3.5 w-3.5" />}
-                      <span>卸载本地 VLM</span>
+                      <span>卸载视觉模型</span>
                     </button>
                   </div>
+</AdvancedOptions>
                 </div>
 
                 {hardware && (
@@ -625,7 +697,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <Grid className="h-4 w-4 text-sky-400" />
                       <div>
                         <div className="font-medium text-zinc-100">节点网格自动吸附</div>
-                        <div className="text-[10.5px] text-zinc-400">拖动节点时按 24px 网格自动对齐排布</div>
+                        <div className="text-[10.5px] text-zinc-400">新节点对齐网格，拖动时吸附边缘或中心。按住 Alt 暂停吸附</div>
                       </div>
                     </div>
                     <button
@@ -705,7 +777,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-1.5 text-[13px] font-medium text-white">
                       <KeyRound className="h-3.5 w-3.5 text-sky-400" />
-                      <span>外部大模型 API 配置（OpenAI 兼容）</span>
+                      <span>对话大模型 API（OpenAI 兼容）</span>
                     </div>
                     <label className="flex cursor-pointer items-center gap-1.5 text-[11.5px] text-zinc-300">
                       <input
@@ -718,6 +790,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </label>
                   </div>
 
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-zinc-400">
+                    <span>用于创作 Agent、剧本拆分和提示词优化，需要支持对话的密钥。</span>
+                    <button
+                      type="button"
+                      className="text-sky-300 hover:text-sky-200"
+                      onClick={() => {
+                        if (useStudioStore.getState().activeSidebarTab !== 'apis') setSidebarTab('apis');
+                        onClose();
+                      }}
+                    >
+                      配置生图与视频 API →
+                    </button>
+                  </div>
                   <div className="grid grid-cols-2 gap-2.5">
                     <div>
                       <div className="mb-1 text-[10.5px] text-zinc-400">服务商名称</div>
@@ -736,7 +821,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       />
                     </div>
                     <div className="col-span-2">
-                      <div className="mb-1 text-[10.5px] text-zinc-400">API Base URL</div>
+                      <div className="mb-1 text-[10.5px] text-zinc-400">接口地址（Base URL）</div>
                       <input
                         value={llmBaseUrl}
                         onChange={(e) => setLlmBaseUrl(e.target.value)}

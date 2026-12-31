@@ -1,10 +1,13 @@
+import {taskPercent} from './RenderDetails';
 import {Gallery} from './Gallery'
 import {PreviewTile} from './PreviewTile'
 import {Shortcuts} from './Shortcuts';
 import {DownloadHistory} from './DownloadHistory';
+import {useAssetFilters} from './AssetParameters'
 import {RecipeActions} from './LocalStudio';
 import { ProjectMenu } from './ProjectMenu';
 import { Contributors } from './Contributors';
+import { GitHubStar } from './GitHubStar';
 import { captions, PlazaPreview } from './PlazaPreview';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -16,6 +19,7 @@ import {
   Clapperboard,
   Search,
   PanelLeftClose,
+  ArrowUpRight,
   Plus,
   Play,
   Image as ImageIcon,
@@ -64,18 +68,21 @@ import {
   FolderOpen,
   Settings,
 } from 'lucide-react';
-import { useStudioStore, type SidebarTab } from '../store/studioStore';
+import { useStudioStore, findOpenCanvasSpot, requireSavedProject, reloadChangedProject, type SidebarTab } from '../store/studioStore';
+import { openHub } from '../services/workflowHub';
 import type { AssetItem, CacheSettings, CanvasNode, NodeKind } from '../types/canvas';
 import { VIDEO_PRESET_CATEGORIES, stripPresetTokenFromPrompt } from '../data/presets';
 import { NewBadge } from './NewBadge';
 import type { SettingsModalTab } from './SettingsModal';
 const CustomWorkflowsDrawer = React.lazy(() => import('./CustomWorkflowsDrawer').then(({ CustomWorkflowsDrawer }) => ({ default: CustomWorkflowsDrawer })));
 const CloudComputeDrawer = React.lazy(() => import('./CloudComputeDrawer').then(({ CloudComputeDrawer }) => ({ default: CloudComputeDrawer })));
+const MediaApiDrawer = React.lazy(() => import('./MediaApiDrawer').then(({ MediaApiDrawer }) => ({ default: MediaApiDrawer })));
 const SettingsModal = React.lazy(() => import('./SettingsModal').then(({ SettingsModal }) => ({ default: SettingsModal })));
 import { FolderPickerModal } from './FolderPickerModal';
 import { api } from '../services/api';
 
 interface Props {
+  home?: boolean;
   onTriggerUpload: () => void;
 }
 
@@ -98,7 +105,7 @@ const NODE_ICON_MAP: Record<NodeKind, React.ComponentType<{ className?: string }
  *   1. 节点列表  2. 素材广场 (角色/风格/配色/构图/节奏/相机/我的Skill)  3. 资产库 (生成历史/我保存的/画布上的)
  *   4. 添加节点  5. 全部功能 (SeedVR2 / Kandinsky SR / FFmpeg / H3 / MOSS / 3D骨骼导演台)  6. 剪辑器
  */
-export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
+export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload, home }) => {
   const assetProjectId=useStudioStore(s=>s.projectId);
   const projectName = useStudioStore((s) => s.projectName);
   const setProjectName = useStudioStore((s) => s.setProjectName);
@@ -118,7 +125,6 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
   const queueDrawerOpen = useStudioStore((s) => s.queueDrawerOpen);
   const setQueueDrawerOpen = useStudioStore((s) => s.setQueueDrawerOpen);
   const openVideoToolsModal = useStudioStore((s) => s.openVideoToolsModal);
-  const bootstrap = useStudioStore((s) => s.bootstrap);
   const nodes = useStudioStore((s) => s.nodes);
   const selectedNodeIds = useStudioStore((s) => s.selectedNodeIds);
   const assets = useStudioStore((s) => s.assets);
@@ -181,7 +187,7 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
   const [autosaveMenuOpen, setAutosaveMenuOpen] = useState(false);
   const [autosaveDirDraft, setAutosaveDirDraft] = useState('');
   useEffect(()=>{
-    const open=()=>{setSettingsTab('engine');setSettingsOpen(true)};
+    const open=(e:Event)=>{setSettingsTab((e as CustomEvent).detail==='general'?'autosave':'engine');setSettingsOpen(true)};
     window.addEventListener('studio-api-settings',open);
     return ()=>window.removeEventListener('studio-api-settings',open);
   },[]);
@@ -251,7 +257,7 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
       const freeGB = res.vramFreeMB ? (res.vramFreeMB / 1024).toFixed(1) : null;
       const freedGB = res.freedMB && res.freedMB >= 50 ? (res.freedMB / 1024).toFixed(2) : null;
       pushToast(
-        `${unload ? '已深度清理显存与模型缓存' : '已清理显存临时缓存'}${freedGB ? `（释放 ${freedGB} GB` : ''}${freeGB ? `${freedGB ? ' · ' : '（'}当前可用 ${freeGB} GB）` : freedGB ? '）' : ''}`,
+        `${unload ? '已请求清理显存与模型缓存' : '已请求清理显存临时缓存'}${freedGB ? `（占用减少 ${freedGB} GB` : ''}${freeGB ? `${freedGB ? ' · ' : '（'}当前可用 ${freeGB} GB）` : freedGB ? '）' : ''}`,
         'success'
       );
       setCacheMenuOpen(false);
@@ -297,8 +303,8 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
     } catch {}
   };
   const [plazaTab, setPlazaTab] = useState<'character' | 'style' | 'palette' | 'composition' | 'rhythm' | 'camera' | 'vfx' | 'skill'>('style');
-  const [assetTab, setAssetTab] = useState<'all' | 'history' | 'saved' | 'uploaded'>('history');
-  const [assetScope, setAssetScope] = useState<'project' | 'all'>('all');
+  const [assetTab, setAssetTab] = useState<'all' | 'history' | 'saved' | 'uploaded'>('all');
+  const [assetScope, setAssetScope] = useState<'project' | 'all'>('project');
   const [assetTypeFilter, setAssetTypeFilter] = useState<'all' | 'video' | 'image' | 'audio'>('all');
   const [assetSortOrder, setAssetSortOrder] = useState<'desc' | 'asc'>('desc');
   const [assetFilterOpen, setAssetFilterOpen] = useState(false);
@@ -335,15 +341,17 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
         await useStudioStore.getState().triggerAutosaveSnapshot('manual');
         if(useStudioStore.getState().saveStatus!=='saved') return;
       }
+      const saved=await requireSavedProject();
+      const {projectId:targetId,saveRevision:expectedRevision}=saved;
       if (f.name.toLowerCase().endsWith('.zip')) {
-        const res = await api.importBackupZip(f);
-        await bootstrap(true);
+        const res = await api.importBackupZip(f,targetId,expectedRevision);
+        await reloadChangedProject(saved);
         pushToast(`已从完整归档「${f.name}」恢复工程与 ${res.restoredMedia} 个媒体文件！`, 'success');
       } else {
         const text = await f.text();
         const parsed = JSON.parse(text);
-        await api.importBackup(parsed);
-        await bootstrap(true);
+        await api.importBackup({...parsed,targetId,expectedRevision});
+        await reloadChangedProject(saved);
         pushToast(`已从备份「${f.name}」恢复全部工程、角色库与资产记录`, 'success');
       }
     } catch (err) {
@@ -365,8 +373,8 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
         setShowHotkeys(false);
       }
       if (
-        activeSidebarTab &&
-        !target?.closest('[data-sidebar-drawer]') &&
+        activeSidebarTab && !home &&
+        !target?.closest('[data-sidebar-drawer],[data-multi-tools]') &&
         !target?.closest('[data-sidebar-rail]') &&
         !target?.closest('[data-asset-menu]')
       ) {
@@ -389,7 +397,7 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
       window.removeEventListener('mousedown', onPointerOutside, true);
       window.removeEventListener('keydown', onKey);
     };
-  }, [activeSidebarTab, assetMenu, assetFilterOpen, showHotkeys, setSidebarTab]);
+  }, [activeSidebarTab, assetMenu, assetFilterOpen, showHotkeys, setSidebarTab, home]);
 
   const selectedNode: CanvasNode | null = useMemo(() => {
     if (selectedNodeIds.length !== 1) return null;
@@ -397,8 +405,9 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
   }, [nodes, selectedNodeIds]);
 
   const spawnAtCenter = (kind: NodeKind, overrides?: Partial<CanvasNode>) => {
-    const cx = (window.innerWidth / 2 - panX) / zoom - 140 + (nodes.length % 4) * 28;
-    const cy = (window.innerHeight / 2 - panY) / zoom - 110 + (nodes.length % 4) * 24;
+    const baseX = overrides?.x ?? (window.innerWidth / 2 - panX) / zoom - 140;
+    const baseY = overrides?.y ?? (window.innerHeight / 2 - panY) / zoom - 110;
+    const [cx, cy] = findOpenCanvasSpot(nodes, baseX, baseY);
     return addNode(kind, cx, cy, overrides);
   };
 
@@ -479,8 +488,8 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
             url: res.asset.url,
             name: res.asset.name,
             duration: res.meta.duration,
-            sampleRate: res.meta.audioSampleRate || 32000,
-            channels: res.meta.audioChannels || 2,
+            sampleRate: res.meta?.audioSampleRate || 0,
+            channels: res.meta?.audioChannels || 0,
             peaks: res.peaks || [],
             trimStart: 0,
             trimEnd: res.meta.duration,
@@ -518,8 +527,24 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
       setSidebarTab(null);
     } else if (toolId === 'tool_characters') {
       openAssetModal('characters');
+    } else if (toolId === 'hub_workflow') {
+      openHub({ page: 'workflow' });
+      setSidebarTab(null);
+    } else if (toolId === 'hub_models') {
+      openHub({ page: 'models' });
+      setSidebarTab(null);
+    } else if (toolId === 'hub_snapshots') {
+      openHub({ page: 'snapshots' });
+      setSidebarTab(null);
+    } else if (toolId === 'hub_engine_connect') {
+      openHub({ page: 'engine', section: 'connect' });
+      setSidebarTab(null);
+    } else if (toolId === 'hub_engine_mirrors') {
+      openHub({ page: 'engine', section: 'mirrors' });
+      setSidebarTab(null);
     } else if (toolId === 'tool_hardware') {
       setHardwareModalOpen(true);
+      setSidebarTab(null);
     } else if (toolId === 'video_keyframes') {
       openVideoToolsModal('keyframes', srcVideo?.mediaUrl);
       setSidebarTab(null);
@@ -588,7 +613,6 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
     document.body.appendChild(a);
     a.click();
     a.remove();
-    pushToast(`已开始下载「${asset.name.slice(0, 18)}」`, 'success');
   };
 
   function references(urls:Set<string>){
@@ -617,8 +641,8 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
           url: asset.url,
           name: asset.name,
           duration: asset.duration || 0,
-          sampleRate: 32000,
-          channels: 2,
+          sampleRate: asset.sampleRate || asset.audioSampleRate || 0,
+          channels: asset.channels || asset.audioChannels || 0,
           peaks: asset.peaks || [],
           trimStart: 0,
           trimEnd: asset.duration || 0,
@@ -640,12 +664,18 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
     { id: 'editor_dock', label: '剪辑器', Icon: Clapperboard },
     { id: 'workflows', label: '工作流', Icon: Workflow },
     { id: 'cloud', label: '云端算力', Icon: Cloud },
+    { id: 'apis', label: '商业API', Icon: Zap },
   ];
 
-  const filteredNodes = nodes.filter((n) => !nodeSearch.trim() || n.title.toLowerCase().includes(nodeSearch.toLowerCase()));
+  const chapters=useStudioStore(s=>s.groups);
+  const searchText=nodeSearch.trim().toLowerCase();
+  const chapterNames=new Map(chapters.flatMap(g=>g.nodeIds.map(id=>[id,g.title] as const)));
+  const filteredNodes=nodes.filter(n=>!searchText||[n.title,n.id,n.prompt,n.modelPreset,chapterNames.get(n.id)]
+    .some(value=>value?.toLowerCase().includes(searchText)));
 
+  const params=useAssetFilters(assets);
   const displayedAssets = useMemo(() => {
-    let list = assets;
+    let list = params.list;
     if (assetTab === 'saved') {
       list = list.filter((a) => Boolean(a.saved));
     } else if (assetTab === 'uploaded') {
@@ -665,7 +695,7 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
       return assetSortOrder === 'desc' ? tb - ta : ta - tb;
     });
     return sorted;
-  }, [assets, assetTab, assetScope, assetProjectId, projectName, assetTypeFilter, assetSortOrder]);
+  }, [params.list, assetTab, assetScope, assetProjectId, projectName, assetTypeFilter, assetSortOrder]);
 
   useEffect(()=>{setBatch(v=>v?[]:null)},[assetTab,assetScope,assetTypeFilter,projectName]);
   const groupedAssetsByDate = useMemo(() => {
@@ -714,12 +744,22 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
       ],
     },
     {
+      title: '本地工作台 (ComfyUI)',
+      items: [
+        { id: 'hub_workflow', label: '工作流检查与自动体检', badge: '工作台', Icon: Workflow, desc: '拖入 JSON / PNG 自动体检 · 缺失插件安装 · 候选模型匹配 · 简易节点' },
+        { id: 'hub_models', label: '模型下载中心 (HF-Mirror / Civitai)', badge: '工作台', Icon: Download, desc: '公开模型站内搜索 · 可视化断点续传队列 · SHA-256 哈希校验' },
+        { id: 'hub_snapshots', label: '环境快照与核心回滚', badge: '工作台', Icon: RotateCcw, desc: '备份恢复 ComfyUI 核心、custom_nodes 插件与独立 Python 目录' },
+        { id: 'hub_engine_connect', label: '整合包接入与共享模型目录', Icon: FolderOpen, desc: '自动发现 Kano/秋叶整合包 · 仅连接模式 · 多盘共享模型映射' },
+        { id: 'hub_engine_mirrors', label: '国内镜像测速与加速组件', Icon: Activity, desc: 'GitHub / PyPI / HF 线路测速切换 · SageAttention 预编译包匹配' },
+        { id: 'tool_hardware', label: '本机硬件监控与重复模型清理', Icon: Cpu, desc: '实时监控 CPU/内存/显存 · 重复权重扫描 · 后台静默日志' },
+      ],
+    },
+    {
       title: '创作小工具',
       items: [
         { id: 'tool_director', label: '3D 骨骼导演台 (3ds Max)', badge: 'NEW', Icon: Clapperboard, desc: '19关节可动骨骼摆姿 + Q/W/E/R 操控' },
         { id: 'tool_characters', label: '角色造型库', Icon: UserPlus, desc: '管理主角定妆照与 Ref2VA 绑定' },
         { id: 'tool_script', label: 'AI 剧本拆镜头', badge: 'NEW', Icon: FileText, desc: '一键拆解长剧本并批量建节点' },
-        { id: 'tool_hardware', label: '本机硬件与环境管理', Icon: Cpu, desc: '实时监控 CPU/内存/显存 · 模型查重 · 运行日志' },
       ],
     },
   ];
@@ -814,7 +854,7 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
                       title="删除画布"
                       onClick={(e) => {
                         e.stopPropagation();
-                        if(confirm('删除画布「'+cv.name+'」？')) deleteCanvas(cv.id);
+                        if(confirm('将「'+cv.name+'」移入回收站？可在首页恢复，保存在本机回收站。')) deleteCanvas(cv.id);
                       }}
                       className="ml-0.5 rounded p-0.5 text-zinc-500 opacity-0 transition group-hover:opacity-100 hover:bg-white/15 hover:text-rose-300"
                     >
@@ -1121,7 +1161,7 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
               )}
             </div>
             <a
-              onClick={exportCurrent}
+              data-save-first="1" onClick={exportCurrent}
               href="/api/backup/export"
               download
               title="导出轻量工程配置 JSON"
@@ -1130,7 +1170,7 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
               <Download className="h-3.5 w-3.5" />
             </a>
             <a
-              onClick={exportCurrent}
+              data-save-first="1" onClick={exportCurrent}
               href="/api/backup/export-zip"
               download
               title="打包导出完整工程+媒体文件便携归档 (.zip)"
@@ -1156,7 +1196,7 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
             <button
               type="button"
               onClick={() => setHardwareModalOpen(true)}
-              title={`整卡统计，包含桌面及其他程序 · CPU ${hardware.cpu.usagePct ?? 0}% (${hardware.cpu.threads}线程) | 内存 ${hardware.ram.usedGB ?? Number((hardware.ram.totalGB - hardware.ram.freeGB).toFixed(1))}/${hardware.ram.totalGB}GB (${hardware.ram.usagePct ?? 0}%)${hardware.gpu.detected !== false && hardware.gpu.vramTotalMB > 0 ? ` | GPU ${hardware.gpu.utilizationPct}% · 显存 ${(hardware.gpu.vramUsedMB / 1024).toFixed(1)}/${(hardware.gpu.vramTotalMB / 1024).toFixed(1)}GB · ${hardware.gpu.temperatureC}°C` : ''}（点击查看详情）`}
+              title={`整卡统计，包含桌面及其他程序 · CPU ${hardware.cpu.usagePct ?? 0}% (${hardware.cpu.threads}线程) | 内存 ${hardware.ram.usedGB ?? Number((hardware.ram.totalGB - hardware.ram.freeGB).toFixed(1))}/${hardware.ram.totalGB}GB (${hardware.ram.usagePct ?? 0}%)${hardware.gpu.detected !== false && hardware.gpu.vramTotalMB > 0 ? ` | GPU ${hardware.gpu.utilizationPct}% · 显存 ${(hardware.gpu.vramUsedMB / 1024).toFixed(1)}/${(hardware.gpu.vramTotalMB / 1024).toFixed(1)}GB · ${hardware.gpu.temperatureC}°C` : ''}${comfy.mode==='local' && hardware.gpu.comfyMemory ? ` | ComfyUI 专用 ${(hardware.gpu.comfyMemory.dedicatedMB/1024).toFixed(1)}G · 共享 ${(hardware.gpu.comfyMemory.sharedMB/1024).toFixed(1)}G` : ''}（点击查看详情）`}
               className="hidden md:flex items-center gap-2 rounded-full border border-white/[0.08] bg-white/[0.03] px-2.5 py-1 text-[10.5px] tabular-nums text-zinc-300 transition-colors hover:border-sky-400/40 hover:bg-white/[0.07]"
             >
               <Activity className="h-3 w-3 shrink-0 text-sky-400" />
@@ -1173,6 +1213,8 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
                   <span className={(hardware.gpu.vramUsagePct ?? 0) >= 88 ? 'text-rose-300' : 'text-emerald-300/90'}>
                     GPU {hardware.gpu.utilizationPct}% · 整卡显存 {(hardware.gpu.vramUsedMB / 1024).toFixed(1)}/{(hardware.gpu.vramTotalMB / 1024).toFixed(0)}G
                   </span>
+                  {comfy.mode==='local' && hardware.gpu.comfyMemory &&
+                    <span className="hidden xl:inline text-sky-200">引擎共享 {(hardware.gpu.comfyMemory.sharedMB/1024).toFixed(1)}G</span>}
                 </>
               )}
             </button>
@@ -1284,27 +1326,40 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
             )}
           </button>
 
+          {comfy.mode === 'cloud' && (
+            <button type="button" className="flex shrink-0 items-center gap-1.5 rounded-full border border-sky-400/35 bg-sky-500/15 px-3 py-1 text-xs font-medium text-sky-200 hover:bg-sky-400/25"
+              onClick={() => openHub({ page: 'workflow' })} title="本地工作台 · 工作流、下载、快照和环境">
+              <Cpu size={14} />本地工作台
+            </button>
+          )}
           <button
             type="button"
-            onClick={() => (comfy.mode === 'cloud' ? setSidebarTab('cloud') : setHardwareModalOpen(true))}
+            data-testid="topbar-comfy-workbench"
+            onClick={() =>
+              comfy.mode === 'cloud'
+                ? setSidebarTab('cloud')
+                : openHub({ page: comfy.connected ? 'workflow' : 'engine', section: comfy.connected ? undefined : 'connect' })
+            }
             title={
               comfy.mode === 'cloud' && comfy.connected && comfy.remoteGpu
                 ? `云端算力：${comfy.activeProfileName || '云端 ComfyUI'} | ${comfy.remoteGpu.name} | 显存已用 ${(comfy.remoteGpu.vramUsedMB / 1024).toFixed(1)}G / ${(comfy.remoteGpu.vramTotalMB / 1024).toFixed(1)}G · 可用 ${(comfy.remoteGpu.vramFreeMB / 1024).toFixed(1)}G（点击管理云端算力与工作流）`
                 : comfy.mode === 'cloud'
                   ? '点击管理云端 ComfyUI 节点'
-                  : '点击查看本地硬件与 ComfyUI 状态'
+                  : `本地工作台 · ComfyUI ${comfy.connected ? '已连接' : '未启动，点此启动或连接'} · 工作流、模型与环境`
             }
             className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] transition-colors ${
               comfy.mode === 'cloud'
                 ? 'border-violet-400/40 bg-violet-500/15 text-violet-100 hover:bg-violet-500/25'
-                : 'border-white/[0.08] bg-white/[0.04] text-zinc-200 hover:border-sky-400/40 hover:bg-white/[0.08]'
+                : comfy.connected
+                  ? 'border-sky-400/40 bg-sky-500/15 text-sky-100 hover:border-sky-400/60 hover:bg-sky-500/25'
+                  : 'border-amber-400/35 bg-amber-500/[0.12] text-amber-100 hover:border-amber-400/60 hover:bg-amber-500/[0.2]'
             }`}
           >
             <span className={`h-2 w-2 shrink-0 rounded-full ${comfy.connected ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]' : 'bg-amber-400'}`} />
             {comfy.mode === 'cloud' ? (
               <Cloud className="h-3.5 w-3.5 shrink-0 text-violet-300" />
             ) : (
-              <Cpu className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+              <Cpu className="h-3.5 w-3.5 shrink-0 text-sky-300" />
             )}
             <span className="max-w-[240px] truncate tabular-nums">
               {comfy.mode === 'cloud'
@@ -1313,9 +1368,10 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
                     ? `云端 · ${comfy.remoteGpu.name.replace(/^NVIDIA\s+(GeForce\s+)?/i, '')} · 可用 ${(comfy.remoteGpu.vramFreeMB / 1024).toFixed(1)}G`
                     : `云端 · ${comfy.activeProfileName || '已就绪'}`
                   : `云端未连通`
-                : comfy.connected
-                  ? 'ComfyUI'
-                  : '启动 ComfyUI'}
+                : <span className="inline-flex items-center gap-2 whitespace-nowrap align-middle">
+                    <b className="font-semibold">本地工作台</b>
+                    <span className="hidden border-l border-white/15 pl-2 text-[11px] xl:inline">{comfy.connected ? 'ComfyUI' : '启动引擎'}</span>
+                  </span>}
             </span>
           </button>
 
@@ -1340,7 +1396,7 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
         onDoubleClick={(e) => e.stopPropagation()}
         className="fixed bottom-0 left-0 top-12 z-[46] flex w-[58px] flex-col items-center justify-between border-r border-white/[0.06] bg-[#141416]/95 py-2.5 backdrop-blur-xl"
       >
-        <div className="flex w-full flex-col items-center gap-1 px-1">
+        <div className="flex min-h-0 w-full flex-col items-center gap-1 overflow-y-auto overscroll-contain px-1 [@media(max-height:720px)]:gap-0.5">
           {railItems.map(({ id, label, Icon }) => {
             const active = id === 'editor_dock' ? editorDockOpen : activeSidebarTab === id;
             return (
@@ -1354,7 +1410,7 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
                     setSidebarTab(id);
                   }
                 }}
-                className={`group flex w-full flex-col items-center justify-center gap-1 rounded-xl py-2 transition-all ${
+                className={`group flex w-full shrink-0 flex-col items-center justify-center gap-1 rounded-xl py-2 transition-all [@media(max-height:720px)]:py-1 ${
                   active
                     ? 'bg-sky-500/[0.18] text-sky-300'
                     : 'text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100'
@@ -1368,7 +1424,8 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
         </div>
 
         {/* Bottom utility icons */}
-        <div className="flex flex-col items-center gap-1.5">
+        <div className="mt-1 flex shrink-0 flex-col items-center gap-1.5">
+          <GitHubStar />
           <Contributors />
           <button
             type="button"
@@ -1376,7 +1433,7 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
               setSettingsTab('autosave');
               setSettingsOpen(true);
             }}
-            title="系统设置（自动保存目录 / 显存缓存 / 画布偏好 / 大模型 API）"
+            title="系统设置（自动保存目录 / 显存缓存 / 画布偏好 / 大模型 API / MCP 与 CLI）"
             className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors ${
               settingsOpen
                 ? 'bg-sky-500/20 text-sky-300'
@@ -1409,13 +1466,16 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
       {activeSidebarTab && (
         <div
           data-sidebar-drawer="true"
+          data-home-panel={home ? activeSidebarTab : undefined}
+          onDrop={e=>{if(home){e.preventDefault();e.stopPropagation()}}}
+          onDragOver={e=>{if(home){e.preventDefault();e.stopPropagation()}}}
           onMouseDown={(e) => e.stopPropagation()}
           onDoubleClick={(e) => e.stopPropagation()}
           className={`fixed bottom-4 left-[66px] top-[56px] z-[45] flex flex-col overflow-hidden rounded-[18px] border border-white/[0.09] bg-[#18181A]/[0.92] shadow-[0_24px_64px_rgba(0,0,0,0.72)] backdrop-blur-2xl transition-all duration-200 ${
             activeSidebarTab === 'assets' && sidebarExpanded
               ? 'w-[660px]'
-              : activeSidebarTab === 'workflows' || activeSidebarTab === 'cloud'
-                ? 'w-[372px]'
+              : activeSidebarTab === 'workflows' || activeSidebarTab === 'cloud' || activeSidebarTab === 'apis'
+                ? 'w-[388px]'
                 : 'w-[312px]'
           }`}
         >
@@ -1432,9 +1492,11 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
                 <div className="flex items-center gap-2 rounded-xl border border-white/[0.07] bg-black/30 px-2.5 py-1.5">
                   <Search className="h-3.5 w-3.5 text-zinc-500" />
                   <input
-                    value={nodeSearch}
+                    id="canvas-node-search" value={nodeSearch}
+                    onKeyDown={e=>{if(e.key==='Enter'&&!e.nativeEvent.isComposing&&filteredNodes.length)
+                      useStudioStore.getState().focusNode(filteredNodes[0].id)}}
                     onChange={(e) => setNodeSearch(e.target.value)}
-                    placeholder="搜索画布节点..."
+                    placeholder="搜节点、提示词、模型或组名 · Ctrl+F"
                     className="w-full bg-transparent text-[12px] text-zinc-100 placeholder-zinc-500 outline-none select-text"
                   />
                 </div>
@@ -1465,7 +1527,7 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
                           <div className="min-w-0">
                             <div className="truncate text-[12.5px]">{n.title}</div>
                             <div className="text-[10px] text-zinc-500">
-                              {n.status === 'running' ? `渲染中 ${n.progress || 0}%` : n.resolution || n.kind.toUpperCase()}
+                              {n.status === 'running' ? taskPercent(queueJobs.find(j=>j.id===n.activeJobId),n.progress,n.indeterminate) : n.resolution || n.kind.toUpperCase()}
                             </div>
                           </div>
                         </div>
@@ -1530,7 +1592,7 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
               </div>
               <div className="flex-1 overflow-y-auto p-3">
                 {plazaTab === 'character' && (
-                  <div className="grid grid-cols-2 gap-2.5">
+                  <div className="plaza-items grid grid-cols-2 gap-2.5">
                     <button
                       type="button"
                       onClick={() => openAssetModal('characters')}
@@ -1733,7 +1795,7 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
                   ) : (
                     <p className="mb-3 truncate text-[11px] text-zinc-400">仅适配视频 · 点击预设将新建视频节点</p>
                   )}
-                  <div className="grid grid-cols-2 gap-2.5">
+                  <div className="plaza-items grid grid-cols-2 gap-2.5">
                     {activePlazaCategory.options.map(opt=>{
                       const chosen=presetTarget?.presets?.[activePlazaCategory.key]===opt.label;
                       return <button key={opt.id} type="button" aria-pressed={chosen} title={opt.promptToken}
@@ -1783,6 +1845,12 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
                   ))}
                 </div>
                 <button
+                  type="button" title="打开全局资产库" aria-label="打开全局资产库"
+                  className="rounded-lg p-1 text-zinc-400 hover:bg-white/[.08] hover:text-sky-300"
+                  onClick={()=>window.dispatchEvent(new CustomEvent('studio-home',{detail:'assets'}))}>
+                  <ArrowUpRight size={15}/>
+                </button>
+                <button
                   type="button"
                   onClick={() => setSidebarTab(null)}
                   title="收起面板"
@@ -1792,6 +1860,7 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
                 </button>
               </div>
 
+              <div className="px-3">{params.controls}</div>
               {/* Sub-header row: 本项目 | 全部项目   [上传] [筛选] [展开] */}
               <div className="relative flex items-center justify-between px-3.5 py-2.5 text-[12px]">
                 <div className="flex items-center gap-3.5">
@@ -1918,21 +1987,41 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
                 {groupedAssetsByDate.length === 0 ? (
                   <div className="flex flex-col items-center justify-center py-16 text-center">
                     <FolderClosed className="mb-2.5 h-8 w-8 text-zinc-600" />
-                    <div className="text-[12px] text-zinc-500">
-                      {assetTab === 'saved'
-                        ? '暂无收藏资产（点击卡片 ··· 选择「保存到资产」）'
-                        : assetTab === 'uploaded'
-                          ? '暂无上传素材，点击下方或右上角上传本地图片/视频/音频'
-                          : '暂无生成历史记录'}
+                    <div className="text-[12px] text-zinc-400">
+                      {params.active || assetTypeFilter !== 'all'
+                        ? '当前筛选条件下没有匹配的资产'
+                        : assetTab === 'saved'
+                          ? '暂无收藏资产（点击卡片 ··· 选择「保存到资产」）'
+                          : assetTab === 'uploaded'
+                            ? '暂无上传素材，点击下方或右上角上传本地图片/视频/音频'
+                            : assetTab === 'all'
+                              ? assetScope === 'project'
+                                ? '本项目暂无资产，可切换到全部项目查看'
+                                : '暂无匹配的资产'
+                              : '暂无生成历史记录'}
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => quickUploadRef.current?.click()}
-                      className="mt-3.5 flex items-center gap-1.5 rounded-xl bg-white/[0.09] px-3.5 py-1.5 text-[12px] text-zinc-200 hover:bg-white/[0.16]"
-                    >
-                      <Upload className="h-3.5 w-3.5" />
-                      <span>上传素材</span>
-                    </button>
+                    {params.active || assetTypeFilter !== 'all' ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          params.reset();
+                          setAssetTypeFilter('all');
+                        }}
+                        className="mt-3.5 flex items-center gap-1.5 rounded-xl border border-sky-400/35 bg-sky-500/15 px-3.5 py-1.5 text-[12px] text-sky-200 hover:bg-sky-500/25"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                        <span>清除筛选条件</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => quickUploadRef.current?.click()}
+                        className="mt-3.5 flex items-center gap-1.5 rounded-xl bg-white/[0.09] px-3.5 py-1.5 text-[12px] text-zinc-200 hover:bg-white/[0.16]"
+                      >
+                        <Upload className="h-3.5 w-3.5" />
+                        <span>上传素材</span>
+                      </button>
+                    )}
                   </div>
                 ) : (
                   groupedAssetsByDate.map(([dateStr, items]) => (
@@ -2017,6 +2106,7 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
                 </button>
               </div>
               <div className="flex-1 space-y-1 overflow-y-auto p-3 text-[13px]">
+              <div className="px-2 pb-2 text-[11px] text-zinc-400">选择要做的事，点一下就能添加节点</div>
                 {[
                   { kind: 'text' as NodeKind, label: '文本', Icon: Type },
                   { kind: 'script' as NodeKind, label: '脚本生成器', Icon: FileText, isNew: true },
@@ -2041,6 +2131,12 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
                     <span className="flex items-center gap-2.5">
                       <item.Icon className="h-4 w-4 text-zinc-400" />
                       <span>{item.label}</span>
+                  <span className="text-[11px] text-zinc-400">{({
+                    text:'写提示词或备注', script:'把故事拆成分镜', image:'文字生图、改图或超分',
+                    video:'文字或图片生成视频', director:'调整人物姿势和机位',
+                    editor:'拼接镜头并导出', audio:'生成配音或剪音频',
+                    skill:'复用创作规则', lora:'给模型附加风格'
+                  } as Partial<Record<NodeKind, string>>)[item.kind]}</span>
                     </span>
                     {item.isNew && <NewBadge />}
                   </button>
@@ -2083,7 +2179,7 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
                   <input
                     value={toolSearch}
                     onChange={(e) => setToolSearch(e.target.value)}
-                    placeholder="搜索超分、视频、图片、导演台功能..."
+                    placeholder="搜索工作流体检、模型下载、环境快照、超分、导演台..."
                     className="w-full bg-transparent text-[12px] text-zinc-100 placeholder-zinc-500 outline-none select-text"
                   />
                 </div>
@@ -2144,6 +2240,13 @@ export const LeftSidebar: React.FC<Props> = ({ onTriggerUpload }) => {
           {activeSidebarTab === 'cloud' && (
             <React.Suspense fallback={<div className="p-4 text-xs text-zinc-400">正在加载云端算力…</div>}>
               <CloudComputeDrawer />
+            </React.Suspense>
+          )}
+
+          {/* TAB 8: 商业 API（闭源生图/生视频 + 多并发） */}
+          {activeSidebarTab === 'apis' && (
+            <React.Suspense fallback={<div className="p-4 text-xs text-zinc-400">正在加载商业 API 配置…</div>}>
+              <MediaApiDrawer />
             </React.Suspense>
           )}
         </div>

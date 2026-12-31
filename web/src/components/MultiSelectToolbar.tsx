@@ -1,3 +1,4 @@
+import {BatchSettings} from './BatchSettings';
 import React, { useEffect, useState } from 'react';
 import {
   LayoutGrid,
@@ -16,6 +17,7 @@ import {
   Columns,
   Grid2x2,
   Ungroup,
+  Pencil,
   Check,
   X,
   Play,
@@ -23,6 +25,7 @@ import {
 import type { CanvasNode } from '../types/canvas';
 import { useStudioStore } from '../store/studioStore';
 import { api } from '../services/api';
+import { downloadJSON } from '../services/downloads';
 
 interface Props {
   selectedNodes: CanvasNode[];
@@ -78,11 +81,13 @@ export const MultiSelectToolbar: React.FC<Props> = ({
     };
   }, [openDrop]);
 
+  const groups = useStudioStore(s => s.groups);
   if (selectedNodes.length < 2) return null;
 
   const ids = selectedNodes.map((n) => n.id);
+  const wholeGroup = groups.find(g => g.nodeIds.length === ids.length && ids.every(id => g.nodeIds.includes(id)));
   const minX = Math.min(...selectedNodes.map((n) => n.x)) - 22;
-  const minY = Math.min(...selectedNodes.map((n) => n.y)) - 24;
+  const minY = Math.min(...selectedNodes.map((n) => n.y)) - (wholeGroup ? 38 : 24);
   const maxX = Math.max(...selectedNodes.map((n) => n.x + n.width)) + 22;
   const maxY = Math.max(...selectedNodes.map((n) => n.y + n.height + 28)) + 16;
 
@@ -92,7 +97,7 @@ export const MultiSelectToolbar: React.FC<Props> = ({
   const boxH = (maxY - minY) * zoom;
 
   const minSafeLeft = activeSidebarTab ? 392 : 74;
-  const estimatedBarW = Math.min(720, window.innerWidth - minSafeLeft - 16);
+  const estimatedBarW = Math.min(835, window.innerWidth - minSafeLeft - 16);
   const idealBarLeft = boxLeft + boxW / 2 - estimatedBarW / 2;
   const barLeft = Math.max(minSafeLeft, Math.min(idealBarLeft, window.innerWidth - estimatedBarW - 16));
   const barTop = Math.max(58, Math.min(boxTop - 56, window.innerHeight - 104));
@@ -141,7 +146,6 @@ export const MultiSelectToolbar: React.FC<Props> = ({
         a.click();
         a.remove();
       });
-      pushToast(`已触发下载 ${withMedia.length} 个选中素材文件`, 'success');
       return;
     }
     // Otherwise export selected subgraph JSON
@@ -152,13 +156,7 @@ export const MultiSelectToolbar: React.FC<Props> = ({
       edges: edges.filter((e) => idSet.has(e.sourceId) && idSet.has(e.targetId)),
     };
     const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `libtv_subgraph_${selectedNodes.length}nodes.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-    pushToast('已导出选中子图 JSON 工程文件', 'success');
+    downloadJSON(`libtv_subgraph_${selectedNodes.length}nodes.json`, blob);
   };
 
   const handleCreateSkill = async () => {
@@ -192,10 +190,11 @@ export const MultiSelectToolbar: React.FC<Props> = ({
 
       {/* LibTV Multi-Selection Floating Action Pill Bar */}
       <div
+        data-multi-tools
         style={{ left: barLeft, top: barTop, maxWidth: `calc(100vw - ${minSafeLeft + 16}px)` }}
         onMouseDown={(e) => e.stopPropagation()}
         onDoubleClick={(e) => e.stopPropagation()}
-        className="fixed z-[38] flex items-center gap-1 rounded-full border border-white/[0.11] bg-[#1C1C1E]/95 px-2 py-1.5 text-[12px] text-zinc-200 shadow-[0_18px_48px_rgba(0,0,0,0.68)] backdrop-blur-2xl"
+        className="fixed z-[38] flex flex-wrap items-center gap-1 rounded-[22px] border border-white/[0.11] bg-[#1C1C1E]/95 px-2 py-1.5 text-[12px] text-zinc-200 shadow-[0_18px_48px_rgba(0,0,0,0.68)] backdrop-blur-2xl"
       >
         {/* 1. Align / Arrange Dropdown (:::) */}
         <div className="relative" data-ms-drop="align">
@@ -269,11 +268,11 @@ export const MultiSelectToolbar: React.FC<Props> = ({
             <div className="absolute left-0 top-[calc(100%+8px)] z-50 w-[156px] rounded-[14px] libtv-glass p-1.5 text-[12px]">
               <button
                 type="button"
-                onClick={() => { groupSelected(); setOpenDrop(null); }}
+                onClick={() => { groupSelected(true); setOpenDrop(null); }}
                 className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-zinc-200 hover:bg-white/[0.08]"
               >
-                <Group className="h-3.5 w-3.5 text-sky-400" />
-                <span>打组 (Ctrl+G)</span>
+                {wholeGroup ? <Pencil className="h-3.5 w-3.5 text-sky-400" /> : <Group className="h-3.5 w-3.5 text-sky-400" />}
+                <span>{wholeGroup ? '重命名组' : '打组 (Ctrl+G)'}</span>
               </button>
               <button
                 type="button"
@@ -355,6 +354,7 @@ export const MultiSelectToolbar: React.FC<Props> = ({
           )}
         </div>
 
+        <BatchSettings nodes={selectedNodes}/>
         {/* 8. Cyan Primary Pill: 一键拓扑串行渲染 */}
         {chainableCount >= 2 && (
           <button

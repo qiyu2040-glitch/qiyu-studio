@@ -1,3 +1,4 @@
+import {assetParameters,parseRecipe,toRecipe} from './projectRecipe.js'
 import path from 'node:path';
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -79,8 +80,39 @@ function bundle(a, w, brief, tags) {
   });
   return { data, files };
 }
-function restore(a, w, tmp) {
-  const m = JSON.parse(fs.readFileSync(path.join(tmp, 'project.json'), 'utf8'));
+// Recipe references are structural. A prompt, shot ID or widget can legitimately equal a node ID.
+function remapRecipe(input, replace) {
+  const project=clean(input);
+  project.activeCanvasId=replace(project.activeCanvasId);
+  for(const c of project.canvases) {
+    c.id=replace(c.id);
+    const groups=new Map();
+    for(const g of c.groups){
+      const id='group-'+randomUUID();
+      groups.set(g.id,id);
+      g.id=id;
+      g.nodeIds=g.nodeIds.map(replace);
+    }
+    for(const e of c.edges){
+      e.id='edge-'+randomUUID();
+      e.sourceId=replace(e.sourceId);
+      e.targetId=replace(e.targetId);
+    }
+    for(const n of c.nodes) {
+      n.id=replace(n.id);
+      if(n.groupId)n.groupId=groups.get(n.groupId);
+      if(n.modelPreset)n.modelPreset=replace(n.modelPreset);
+      if(n.scriptOwner)n.scriptOwner=replace(n.scriptOwner);
+      if(n.shotLink?.script)n.shotLink.script=replace(n.shotLink.script);
+      if(n.scriptData?.videoPreset)n.scriptData.videoPreset=replace(n.scriptData.videoPreset);
+      for(const shot of n.scriptData?.shots||[])if(shot.render?.model)shot.render.model=replace(shot.render.model);
+    }
+  }
+  const active=project.canvases.find(c=>c.id===project.activeCanvasId);
+  return {...project,nodes:active.nodes,edges:active.edges,groups:active.groups};
+}
+function restore(a, w, tmp, lightweight) {
+  const m = lightweight || JSON.parse(fs.readFileSync(path.join(tmp, 'project.json'), 'utf8'));
   if (
     m.format !== 'qiyu-project-2' ||
     !Array.isArray(m.project?.canvases) ||
@@ -130,12 +162,14 @@ function restore(a, w, tmp) {
       map.set(url, '/media/' + name);
     });
     for (const wf of m.workflows) {
+      const baseName = `${wf.label} · 迁移`;
+      const safeLabel = typeof w.uniqueLabel === 'function' ? w.uniqueLabel(baseName) : baseName;
       const saved = w.upsert({
-        ...clean(wf, replace),
+        ...(lightweight ? clean(wf) : clean(wf, replace)),
         id: undefined,
         sourceRemotePath: '',
         sourceModelKey: '',
-        label: wf.label + ' · 迁移',
+        label: safeLabel,
       });
       map.set('custom:' + wf.id, saved.presetId);
     }
@@ -146,13 +180,31 @@ function restore(a, w, tmp) {
       fs.writeFileSync(file, JSON.stringify(clean(recipe, replace)), { flag: 'wx' });
       made.push(file);
     }
+    const baseProjName = String(m.project?.projectName || '项目').trim() || '项目';
+    const existingProjNames = new Set(
+      [a.db.project, ...(a.db.otherProjects || [])]
+        .filter(Boolean)
+        .map((p) => String(p.projectName || '').trim().toLowerCase()),
+    );
+    let finalProjName = m.customProjectName
+      ? String(m.customProjectName).trim().slice(0, 80)
+      : `${baseProjName} · 导入`;
+    if (existingProjNames.has(finalProjName.toLowerCase())) {
+      for (let i = 2; i < 999; i++) {
+        const cand = `${baseProjName.slice(0, 66)} · 导入 ${i}`;
+        if (!existingProjNames.has(cand.toLowerCase())) {
+          finalProjName = cand;
+          break;
+        }
+      }
+    }
     const project = {
-      ...clean(m.project, replace),
+      ...(lightweight ? remapRecipe(m.project, replace) : clean(m.project, replace)),
       projectId: id,
-      projectName: String(m.project.projectName || '项目') + ' · 导入',
+      projectName: finalProjName,
       updatedAt: new Date().toISOString(),
     };
-    for (const n of [...project.canvases.flatMap((c) => c.nodes), ...(project.nodes || [])]) {
+    for (const n of new Set([...project.canvases.flatMap((c) => c.nodes), ...(project.nodes || [])])) {
       if (n.advanced?.workflowValues)
         n.advanced.workflowValues = Object.fromEntries(
           Object.entries(n.advanced.workflowValues).map(([k, v]) => [replace(k), v]),
@@ -193,7 +245,30 @@ function restore(a, w, tmp) {
 }
 export function projects(app, post, upload, a, w, python) {
   const downloads = new Map();
-  post('pack', async ({ id, brief, tags }) => {
+  post('asset-parameters',({ids})=>assetParameters(a,ids,w))
+  post('recipe-export', async ({id})=>{
+    const data=toRecipe(a,w,id);
+    if(app.locals.runtimeManifest)data.environments=await Promise.all(data.workflows.map(wf=>app.locals.runtimeManifest(wf)))
+    return data
+  })
+  post('recipe-import',({recipe,confirm,projectName})=>{
+    const portable=parseRecipe(recipe)
+    const conflicts=portable.workflows
+      .filter((wf)=>w.workflows.some((x)=>x.id===wf.id||x.label.trim().toLowerCase()===String(wf.label||'').trim().toLowerCase()))
+      .map((wf)=>wf.label);
+    if(confirm!==true)return {
+      name:portable.project.projectName,
+      pages:portable.project.canvases.length,
+      nodes:portable.project.canvases.reduce((s,c)=>s+c.nodes.length,0),
+      workflows:portable.workflows.length,
+      workflowNames:portable.workflows.map((wf)=>wf.label),
+      conflicts,
+      missing:portable.missing.length,
+    }
+    if(typeof projectName==='string'&&projectName.trim())portable.customProjectName=projectName.trim().slice(0,80);
+    return restore(a,w,null,portable)
+  })
+  post('pack', async ({ id, brief, tags, withEnvironment }) => {
     if (!a.db.project || id !== a.currentProjectId()) throw Error('请先保存当前项目');
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'qiyu-out-')),
       zip = path.join(tmp, 'project.zip'),
@@ -204,6 +279,9 @@ export function projects(app, post, upload, a, w, python) {
     };
     try {
       const { data, files } = bundle(a, w, brief, tags);
+      if(withEnvironment===true&&app.locals.runtimeManifest){
+        data.environments=await Promise.all(data.workflows.map(wf=>app.locals.runtimeManifest(wf)));
+      }
       fs.writeFileSync(path.join(tmp, 'project.json'), JSON.stringify(data));
       fs.writeFileSync(path.join(tmp, 'files.json'), JSON.stringify(files));
       await python('export', tmp, zip);
@@ -216,9 +294,15 @@ export function projects(app, post, upload, a, w, python) {
       throw e;
     }
   });
-  app.get('/api/v2/download/:key', (req, res) => {
+  app.get('/api/v2/download/:key', async (req, res) => {
     const item = downloads.get(req.params.key);
     if (!item) return res.sendStatus(404);
+    if (req.get('X-Qiyu-Download') === 'save') {
+      try { res.json(await app.locals.downloads.save('Qiyu-project.zip', item.zip)); }
+      catch (err) { res.status(400).json({error:err.message}); }
+      finally { item.clear(); }
+      return;
+    }
     res.download(item.zip, 'Qiyu-project.zip', item.clear);
   });
   upload('unpack', async (_, file) => {

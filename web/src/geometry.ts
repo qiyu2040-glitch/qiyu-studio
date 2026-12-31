@@ -32,63 +32,59 @@ export function clearFixed(nodes:Box[], positions:Map<string,Point>, byColumn=fa
   }
 }
 
-export function wireLane(nodes:Box[],src:Box,dst:Box){
-  return wireRoute(nodes,src,dst)?.lane
+// A single path is shared by the glow, hit area and visible stroke.
+type Cubic = [Point, Point, Point, Point]
+const mid = (a:Point,b:Point):Point=>({x:(a.x+b.x)/2,y:(a.y+b.y)/2})
+const command = ([,a,b,c]:Cubic)=>`C ${a.x} ${a.y}, ${b.x} ${b.y}, ${c.x} ${c.y}`
+function directCurve(x:number,y:number,end:number,finish:number):Cubic {
+  const span=end-x, rise=Math.abs(finish-y)
+  // Keep the reference S shape on diagonals. Limit the handles when the
+  // ports face away from one another, and bow gently on the same row.
+  const dx=Math.max(Math.min(48,rise*.3),span>=0 ? span*.48 : Math.min(400,-span*.4))
+  const lift=span>=0
+    ? Math.min(22,span*.1)*Math.max(0,1-rise/40)**2
+    : Math.min(208,-span*.4)
+  return [{x,y},{x:x+dx,y:y-lift},{x:end-dx,y:finish-lift},{x:end,y:finish}]
 }
 
-export function wireRoute(nodes:Box[],src:Box,dst:Box){
-  const x=src.x+src.width+6, end=dst.x-6
-  const y=src.y+24+src.height/2, finish=dst.y+24+dst.height/2
-  const forward=end>x
-  const offset=forward?Math.min(18,(end-x)/3):18
-  const left=x+offset,right=end-offset
-  const lo=Math.min(left,right),hi=Math.max(left,right)
-  const blocks=nodes.filter(n=>n.x-8<hi&&n.x+n.width+8>lo)
-  const mid=(y+finish)/2
-  if(forward&&!blocks.some(n=>n.y-10<Math.max(y,finish)&&n.y+n.height+34>Math.min(y,finish)))return
-  // Only boundaries of merged occupied intervals can be the closest clear lane.
-  const intervals=blocks.map(n=>[n.y-16,n.y+n.height+40]).sort((a,b)=>a[0]-b[0])
-  const spans:number[][]=[]
-  for(const pair of intervals){
-    const prev=spans[spans.length-1]
-    if(prev&&prev[1]>=pair[0])prev[1]=Math.max(prev[1],pair[1])
-    else spans.push(pair)
-  }
-  const candidates=spans.flat()
-  if(!spans.some(([a,b])=>a<mid&&mid<b))candidates.push(mid)
-  const hits=(px:number,py:number,lane:number)=>blocks.some(n=>
-    n.x-6<px&&px<n.x+n.width+6&&n.y-8<Math.max(py,lane)&&n.y+n.height+32>Math.min(py,lane))
-  const ordered=candidates.sort((a,b)=>Math.abs(a-mid)-Math.abs(b-mid))
-  const lane=ordered.find(v=>!hits(left,y,v)&&!hits(right,finish,v))
-  if(lane!==undefined)return {left,right,lane}
+function curvePath(curve:Cubic) {
+  return 'M '+curve[0].x+' '+curve[0].y+' '+command(curve)
+}
 
-  // If a vertical leg is blocked, slide the bend along its port's clear corridor.
-  const corridor=(port:number,py:number,sign:number)=>{
-    let extent=Infinity
-    for(const n of nodes){
-      if(n.y-8>=py||n.y+n.height+32<=py)continue
-      const near=sign>0?n.x-8-port:port-n.x-n.width-8
-      const far=near+n.width+16
-      if(far>2)extent=Math.min(extent,near)
-    }
-    if(extent<4)return []
-    const distances=new Set([Math.min(offset,extent),4])
-    for(const n of nodes){
-      const d=sign>0?n.x+n.width+12-port:port-n.x+12
-      if(d>4&&d<=extent)distances.add(d)
-    }
-    return [...distances].sort((a,b)=>a-b).slice(0,16).map(d=>port+sign*d)
+export function previewWire(x:number,y:number,end:number,finish:number){
+  return curvePath(directCurve(x,y,end,finish))
+}
+
+// Marquee selection follows the displayed curve, including its bow on aligned ports.
+// Reject disjoint control hulls before subdividing, including on reverse wires.
+type Cover = {left:number, top:number, right:number, bottom:number}
+function curveHitsRect([a,b,c,d]:Cubic, left:number, top:number, right:number, bottom:number, depth:number, covers:Cover[]):boolean {
+  const x1=Math.max(left,Math.min(a.x,b.x,c.x,d.x)), x2=Math.min(right,Math.max(a.x,b.x,c.x,d.x))
+  const y1=Math.max(top,Math.min(a.y,b.y,c.y,d.y)), y2=Math.min(bottom,Math.max(a.y,b.y,c.y,d.y))
+  if(x1>x2 || y1>y2)return false
+  // A marquee can cross a node in wire-only mode. Ignore the covered portion
+  // without dropping the rest of a partially visible connection.
+  for(const box of covers){
+    if(x1>=box.left && x2<=box.right && y1>=box.top && y2<=box.bottom)return false
   }
-  const starts=corridor(x,y,1), ends=corridor(end,finish,-1)
-  const clearLeg=(px:number,py:number,v:number)=>!nodes.some(n=>
-    n.x-6<px&&px<n.x+n.width+6&&n.y-8<Math.max(py,v)&&n.y+n.height+32>Math.min(py,v))
-  const outside=[Math.min(...nodes.map(n=>n.y))-16,Math.max(...nodes.map(n=>n.y+n.height))+40]
-  for(const v of [...ordered.slice(0,6),...outside]){
-    const l=starts.find(px=>clearLeg(px,y,v))
-    if(l===undefined)continue
-    const r=ends.find(px=>clearLeg(px,finish,v))
-    if(r===undefined)continue
-    if(!nodes.some(n=>n.x-6<Math.max(l,r)&&n.x+n.width+6>Math.min(l,r)&&n.y-8<v&&n.y+n.height+32>v))
-      return {left:l,right:r,lane:v}
-  }
+  if(depth===0 || (!covers.length && ((a.x>left && a.x<right && a.y>top && a.y<bottom) ||
+     (d.x>left && d.x<right && d.y>top && d.y<bottom))))return true
+  const ab=mid(a,b),bc=mid(b,c),cd=mid(c,d)
+  const l=mid(ab,bc),r=mid(bc,cd),m=mid(l,r)
+  return curveHitsRect([a,ab,l,m],left,top,right,bottom,depth-1,covers) ||
+    curveHitsRect([m,r,cd,d],left,top,right,bottom,depth-1,covers)
+}
+
+export function wireIntersectsRect(wire:ReturnType<typeof canvasWire>, min:Point, max:Point, padding=1, covers:Cover[]=[]){
+  return wire.curves.some(c=>curveHitsRect(c,min.x-padding,min.y-padding,max.x+padding,max.y+padding,18,covers))
+}
+
+// Keep the existing caller signature, but never route around intervening cards.
+// The card layer covers the wire. Moving a third card must not move the path.
+export function canvasWire(_nodes:Box[],src:Box,dst:Box){
+  const x=src.x+src.width+6, y=src.y+24+src.height/2
+  const end=dst.x-6, finish=dst.y+24+dst.height/2
+  const curve=directCurve(x,y,end,finish)
+  const [a,b,c,d]=curve
+  return {curves:[curve],d:curvePath(curve),mx:(x+end)/2,my:(a.y+3*b.y+3*c.y+d.y)/8}
 }

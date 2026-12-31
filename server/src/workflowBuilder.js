@@ -1,15 +1,21 @@
 /**
- * Compiles LibTV H3 Studio node settings into exact, validated ComfyUI v0.45.0 / v0.38.0 API prompt graphs.
+ * Compiles Qiyu Studio node settings into exact, validated ComfyUI official API prompt graphs.
  * Supports:
  *   - MiniMax H3 Video (T2V / I2V / FLF2V / Ref2VA / 3D Latent Upscale / 32kHz Stereo)
- *   - MOSS-Image SFT (INT8 / BF16, T2I & I2I)
- *   - MiniMax H3 Image (INT8, T2I & Multi-Ref I2I <Picture 1..N>)
- *   - SeedVR2 3B INT8 (Native Image & Video Super-Resolution 2x / 4x)
- *   - Kandinsky SR 2.0 (Kandinsky ImageSR 2.0 INT8 & Kandinsky 6.0 VSR 2.0 INT8 Video Super-Resolution)
+ *   - Official 5 Image Engines:
+ *       1) MOSS-Image SFT (INT8 / BF16, T2I & I2I)
+ *       2) MiniMax H3 Image (INT8, T2I & Multi-Ref I2I <Picture 1..N>)
+ *       3) Qwen-Image (2512 / FP8, Official ComfyUI AuraFlow 3.1)
+ *       4) Z-Image (Turbo 8-step & Base, Official ComfyUI Lumina2 + Qwen3-4B)
+ *       5) Anima (Base v1.0, Official ComfyUI Qwen3-0.6B + Qwen VAE)
+ *   - SeedVR2 3B INT8 & Kandinsky SR 2.0 Super-Resolution
  */
 
 export function alignMiniMaxFrames(seconds) {
-  const clamped = Math.max(1, Math.min(15, Number(seconds || 5)));
+  return alignH3Frames(Math.max(1, Math.min(15, Number(seconds || 5))));
+}
+
+export function alignH3Frames(clamped) {
   const raw = Math.round(clamped * 24);
   const k = Math.max(1, Math.round((raw - 5) / 17));
   return k * 17 + 5;
@@ -37,6 +43,9 @@ export function estimateVramGB({ kind, modelPreset = '', resolution='544P', reso
   if (kind === 'image') {
     if (modelPreset === 'moss-sft-int8') return resolutionTier === '4K' ? 16.8 : resolutionTier === '2K' ? 10.6 : 8.8;
     if (modelPreset === 'moss-sft-bf16' || modelPreset === 'moss-sft-bf16-hq') return resolutionTier === '4K' ? 21.4 : resolutionTier === '2K' ? 14.2 : 12.6;
+    if (modelPreset === 'qwen-image') return resolutionTier === '4K' ? 22.0 : resolutionTier === '2K' ? 16.5 : 13.8;
+    if (modelPreset === 'z-image') return resolutionTier === '4K' ? 18.8 : resolutionTier === '2K' ? 13.6 : 10.4;
+    if (modelPreset === 'anima') return resolutionTier === '4K' ? 14.5 : resolutionTier === '2K' ? 9.2 : 6.8;
     return resolutionTier === '4K' ? 21.8 : resolutionTier === '2K' ? 14.2 : 11.8;
   }
   let base = 11.4;
@@ -424,7 +433,12 @@ export function buildVideoApiPrompt(params, availableModels = {}) {
   const promptWithTriggers = mergeLoraTriggers(prompt, normalizedExtraLoras);
 
   const [width, height] = resolveDimensions(aspect, resolution);
-  const length = alignMiniMaxFrames(duration);
+  const guide=params.h3ContextComfyName;
+  if(guide&&(!modelPreset.startsWith('h3-')||!['ref2va','t2v'].includes(mode)||!(duration>=1&&duration<=14)))
+    throw Error('H3 片段续接适用于本地 H3 多图参考或文生视频，每段 1–14 秒');
+  // Native H3 latents use a 17*k+5 frame grid. Round up before cropping the guide.
+  const outputFrames=guide?Math.round(duration*24):alignMiniMaxFrames(duration);
+  const length=guide?Math.ceil((outputFrames+22-5)/17)*17+5:outputFrames;
 
   const autoPromotedRef = (mode === 'i2v' || mode === 't2v') && refImageComfyNames.length >= 2;
   const isRef = mode === 'ref2va' || modelPreset.includes('ref2va') || modelPreset === 'h3-singularity' || autoPromotedRef;
@@ -684,7 +698,14 @@ export function buildVideoApiPrompt(params, availableModels = {}) {
   }
 
   graph['11'] = { class_type: 'RandomNoise', inputs: { noise_seed: Number(seed) } };
-  graph['12'] = { class_type: 'BasicGuider', inputs: { model: modelRef, conditioning: [condNodeId, 0] } };
+  if(guide){
+    graph['h3_load']={class_type:'LoadVideo',inputs:{file:guide}};
+    graph['h3_frames']={class_type:'GetVideoComponents',inputs:{video:['h3_load',0]}};
+    graph['h3_context']={class_type:'MiniMaxH3AddGuide',inputs:{
+      positive:[condNodeId,0],latent:[condNodeId,1],vae:['3',0],image:['h3_frames',0],frame_idx:0
+    }};
+  }
+  graph['12'] = { class_type: 'BasicGuider', inputs: { model: modelRef, conditioning: [guide?'h3_context':condNodeId, 0] } };
   if (usePikaFlex) {
     // Exact official Pika H3 Flex 6-step LCM schedule from ComfyUI video_pika_h3_flex_{ref2va,fl2va}.json
     graph['13'] = { class_type: 'KSamplerSelect', inputs: { sampler_name: 'lcm' } };
@@ -765,6 +786,14 @@ export function buildVideoApiPrompt(params, availableModels = {}) {
     createInputs.audio = ['17', 0];
   }
 
+  if(guide){
+    graph['h3_trim']={class_type:'ImageFromBatch',inputs:{image:createInputs.images,batch_index:22,length:outputFrames}};
+    createInputs.images=['h3_trim',0];
+    if(nativeAudio){
+      graph['h3_audio_trim']={class_type:'TrimAudioDuration',inputs:{audio:createInputs.audio,start_index:22/24,duration:outputFrames/24}};
+      createInputs.audio=['h3_audio_trim',0];
+    }
+  }
   graph['18'] = { class_type: 'CreateVideo', inputs: createInputs };
   graph['19'] = {
     class_type: 'SaveVideo',
@@ -788,9 +817,10 @@ export function buildVideoApiPrompt(params, availableModels = {}) {
       baseHeight: height,
       latentRefined768p: useTwoStageLatentRefiner,
       relayVsr2x: useAutoRelay2x,
-      length,
+      length:outputFrames,
+      ...(guide?{contextFrames:22,sampledFrames:length}:{}),
       fps: 24,
-      durationSec: Number((length / 24).toFixed(2)),
+      durationSec: Number((outputFrames / 24).toFixed(2)),
       steps: resolvedSteps,
       sampler: usePikaFlex ? 'lcm' : 'res_multistep',
       scheduler: usePikaFlex ? 'ManualSigmas' : (isRef && isPureFull20 ? 'beta' : 'simple'),
@@ -820,13 +850,13 @@ export function buildImageApiPrompt(params, availableModels = {}) {
   const {
     prompt = 'Cinematic portrait frame, sharp film photography, natural dramatic lighting.',
     negativePrompt = '模糊，低清，错别字，畸变，水印',
-    modelPreset = 'moss-sft-int8', // moss-sft-int8 | moss-sft-bf16 | h3-image-int8
+    modelPreset = 'moss-sft-int8',
     mode = 't2i', // t2i | edit
     aspect = '16:9',
     resolution = '1K',
     seed = Math.floor(Math.random() * 1e9),
     steps,
-    cfg = 3.0,
+    cfg,
     denoise = 0.68,
     loraName = '',
     loraStrength = 0.85,
@@ -840,6 +870,209 @@ export function buildImageApiPrompt(params, availableModels = {}) {
   const normalizedExtraLoras = normalizeExtraLoras(extraLoras);
   const effectiveImagePrompt = mergeLoraTriggers(prompt, normalizedExtraLoras);
   const [width, height] = resolveDimensions(aspect, resolution);
+
+  // ---- Branch C: Official Qwen-Image (image_qwen_Image_2512.json / image_qwen_image.json) ----
+  if (modelPreset === 'qwen-image') {
+    const resolvedSteps = Number(steps) || 20;
+    const resolvedCfg = cfg !== undefined && Number.isFinite(Number(cfg)) ? Number(cfg) : 4.0;
+    const qwenSafePrompt = effectiveImagePrompt.replace(/<Picture\s+(\d+)>/gi, (_m, n) => `参考图${n}`);
+    const unetCandidates = Array.isArray(availableModels.unets) ? availableModels.unets : [];
+    const matchedQwenUnet =
+      unetCandidates.find((u) => /qwen[-_]?image[-_]?2512/i.test(u)) ||
+      unetCandidates.find((u) => /qwen[-_]?image(?![-_]?edit|[-_]?2\.1)/i.test(u)) ||
+      'qwen_image_2512_fp8_e4m3fn.safetensors';
+    const unetFile = pickModelFilename(availableModels.unets, matchedQwenUnet, 'qwen_image_fp8_e4m3fn.safetensors');
+    const clipFile = pickModelFilename(availableModels.clips, 'qwen_2.5_vl_7b_fp8_scaled.safetensors', 'qwen_2.5_vl_7b_fp8_scaled.safetensors');
+    const vaeFile = pickModelFilename(availableModels.vaes, 'qwen_image_vae.safetensors', 'qwen_image_vae.safetensors');
+
+    const graph = {
+      '1': { class_type: 'UNETLoader', inputs: { unet_name: unetFile, weight_dtype: 'default' } },
+      '2': { class_type: 'CLIPLoader', inputs: { clip_name: clipFile, type: 'qwen_image', device: 'default' } },
+      '3': { class_type: 'VAELoader', inputs: { vae_name: vaeFile } },
+      '4': { class_type: 'CLIPTextEncode', inputs: { text: qwenSafePrompt, clip: ['2', 0] } },
+      '5': { class_type: 'CLIPTextEncode', inputs: { text: negativePrompt || '', clip: ['2', 0] } },
+      '7': { class_type: 'ModelSamplingAuraFlow', inputs: { model: ['1', 0], shift: 3.1 } },
+    };
+
+    let modelRef = ['7', 0];
+    let appliedLoras = [];
+    if (normalizedExtraLoras.length > 0) {
+      const chained = applyExtraLorasToGraph(graph, ['1', 0], normalizedExtraLoras, availableModels.loras, 60, []);
+      graph['7'].inputs.model = chained.modelRef;
+      appliedLoras = chained.appliedLoras;
+    }
+
+    let latentRef = ['6', 0];
+    let samplerDenoise = 1.0;
+    if (mode === 'edit' && refImageComfyNames.length > 0) {
+      graph['20'] = { class_type: 'LoadImage', inputs: { image: refImageComfyNames[0] } };
+      graph['21'] = { class_type: 'VAEEncode', inputs: { pixels: ['20', 0], vae: ['3', 0] } };
+      latentRef = ['21', 0];
+      samplerDenoise = Math.max(0.25, Math.min(1.0, Number(denoise) || 0.68));
+    } else {
+      graph['6'] = { class_type: 'EmptySD3LatentImage', inputs: { width, height, batch_size: 1 } };
+    }
+
+    graph['9'] = {
+      class_type: 'KSampler',
+      inputs: {
+        model: modelRef,
+        positive: ['4', 0],
+        negative: ['5', 0],
+        latent_image: latentRef,
+        seed: Number(seed),
+        steps: resolvedSteps,
+        cfg: resolvedCfg,
+        sampler_name: 'euler',
+        scheduler: 'simple',
+        denoise: samplerDenoise,
+      },
+    };
+    graph['10'] = { class_type: 'VAEDecode', inputs: { samples: ['9', 0], vae: ['3', 0] } };
+    graph['11'] = { class_type: 'SaveImage', inputs: { images: ['10', 0], filename_prefix: filenamePrefix } };
+
+    return {
+      prompt: graph,
+      meta: { width, height, steps: resolvedSteps, unetFile, clipFile, vaeFile, engine: 'Qwen-Image', mode, appliedLoras },
+    };
+  }
+
+  // ---- Branch D: Official Z-Image (image_z_image_turbo.json / image_z_image.json) ----
+  if (modelPreset === 'z-image') {
+    const zSafePrompt = effectiveImagePrompt.replace(/<Picture\s+(\d+)>/gi, (_m, n) => `参考图${n}`);
+    const unetCandidates = Array.isArray(availableModels.unets) ? availableModels.unets : [];
+    const matchedTurbo = unetCandidates.find((u) => /z[-_]?image[-_]?turbo/i.test(u));
+    const matchedBase = unetCandidates.find((u) => /z[-_]?image(?![-_]?turbo)/i.test(u));
+    const useBase = !matchedTurbo && Boolean(matchedBase);
+    const preferredUnet = matchedTurbo || matchedBase || 'z_image_turbo_bf16.safetensors';
+    const unetFile = pickModelFilename(availableModels.unets, preferredUnet, 'z_image_turbo_bf16.safetensors');
+    const clipFile = pickModelFilename(availableModels.clips, 'qwen_3_4b.safetensors', 'qwen_3_4b.safetensors');
+    const vaeFile = pickModelFilename(availableModels.vaes, 'ae.safetensors', 'ae.safetensors');
+    const resolvedSteps = Number(steps) || (useBase ? 25 : 8);
+    const resolvedCfg = cfg !== undefined && Number.isFinite(Number(cfg)) ? Number(cfg) : (useBase ? 4.0 : 1.0);
+
+    const graph = {
+      '1': { class_type: 'UNETLoader', inputs: { unet_name: unetFile, weight_dtype: 'default' } },
+      '2': { class_type: 'CLIPLoader', inputs: { clip_name: clipFile, type: 'lumina2', device: 'default' } },
+      '3': { class_type: 'VAELoader', inputs: { vae_name: vaeFile } },
+      '4': { class_type: 'CLIPTextEncode', inputs: { text: zSafePrompt, clip: ['2', 0] } },
+      '5': useBase
+        ? { class_type: 'CLIPTextEncode', inputs: { text: negativePrompt || '', clip: ['2', 0] } }
+        : { class_type: 'ConditioningZeroOut', inputs: { conditioning: ['4', 0] } },
+      '7': { class_type: 'ModelSamplingAuraFlow', inputs: { model: ['1', 0], shift: 3.0 } },
+    };
+
+    let modelRef = ['7', 0];
+    let appliedLoras = [];
+    if (normalizedExtraLoras.length > 0) {
+      const chained = applyExtraLorasToGraph(graph, ['1', 0], normalizedExtraLoras, availableModels.loras, 60, []);
+      graph['7'].inputs.model = chained.modelRef;
+      appliedLoras = chained.appliedLoras;
+    }
+
+    let latentRef = ['6', 0];
+    let samplerDenoise = 1.0;
+    if (mode === 'edit' && refImageComfyNames.length > 0) {
+      graph['20'] = { class_type: 'LoadImage', inputs: { image: refImageComfyNames[0] } };
+      graph['21'] = { class_type: 'VAEEncode', inputs: { pixels: ['20', 0], vae: ['3', 0] } };
+      latentRef = ['21', 0];
+      samplerDenoise = Math.max(0.25, Math.min(1.0, Number(denoise) || 0.68));
+    } else {
+      graph['6'] = { class_type: 'EmptySD3LatentImage', inputs: { width, height, batch_size: 1 } };
+    }
+
+    graph['9'] = {
+      class_type: 'KSampler',
+      inputs: {
+        model: modelRef,
+        positive: ['4', 0],
+        negative: ['5', 0],
+        latent_image: latentRef,
+        seed: Number(seed),
+        steps: resolvedSteps,
+        cfg: resolvedCfg,
+        sampler_name: 'res_multistep',
+        scheduler: 'simple',
+        denoise: samplerDenoise,
+      },
+    };
+    graph['10'] = { class_type: 'VAEDecode', inputs: { samples: ['9', 0], vae: ['3', 0] } };
+    graph['11'] = { class_type: 'SaveImage', inputs: { images: ['10', 0], filename_prefix: filenamePrefix } };
+
+    return {
+      prompt: graph,
+      meta: { width, height, steps: resolvedSteps, unetFile, clipFile, vaeFile, engine: useBase ? 'Z-Image' : 'Z-Image-Turbo', mode, appliedLoras },
+    };
+  }
+
+  // ---- Branch E: Official Anima Base v1.0 (image_anima_base_v1.json) ----
+  if (modelPreset === 'anima') {
+    const resolvedSteps = Number(steps) || 30;
+    const resolvedCfg = cfg !== undefined && Number.isFinite(Number(cfg)) ? Number(cfg) : 4.0;
+    const animaSafePrompt = effectiveImagePrompt.replace(/<Picture\s+(\d+)>/gi, (_m, n) => `参考图${n}`);
+    const unetCandidates = Array.isArray(availableModels.unets) ? availableModels.unets : [];
+    const matchedAnima =
+      unetCandidates.find((u) => /anima[-_]?base/i.test(u)) ||
+      unetCandidates.find((u) => /anima/i.test(u)) ||
+      'anima-base-v1.0.safetensors';
+    const unetFile = pickModelFilename(availableModels.unets, matchedAnima, 'anima-base-v1.0.safetensors');
+    const clipFile = pickModelFilename(availableModels.clips, 'qwen_3_06b_base.safetensors', 'qwen_3_06b_base.safetensors');
+    const vaeFile = pickModelFilename(availableModels.vaes, 'qwen_image_vae.safetensors', 'qwen_image_vae.safetensors');
+    const animaNeg =
+      negativePrompt && negativePrompt !== '模糊，低清，错别字，畸变，水印'
+        ? negativePrompt
+        : 'worst quality, low quality, score_1, score_2, score_3, blurry, jpeg artifacts, sepia';
+
+    const graph = {
+      '1': { class_type: 'UNETLoader', inputs: { unet_name: unetFile, weight_dtype: 'default' } },
+      '2': { class_type: 'CLIPLoader', inputs: { clip_name: clipFile, type: 'stable_diffusion', device: 'default' } },
+      '3': { class_type: 'VAELoader', inputs: { vae_name: vaeFile } },
+      '4': { class_type: 'CLIPTextEncode', inputs: { text: animaSafePrompt, clip: ['2', 0] } },
+      '5': { class_type: 'CLIPTextEncode', inputs: { text: animaNeg, clip: ['2', 0] } },
+    };
+
+    let modelRef = ['1', 0];
+    let appliedLoras = [];
+    if (normalizedExtraLoras.length > 0) {
+      const chained = applyExtraLorasToGraph(graph, modelRef, normalizedExtraLoras, availableModels.loras, 60, []);
+      modelRef = chained.modelRef;
+      appliedLoras = chained.appliedLoras;
+    }
+
+    let latentRef = ['6', 0];
+    let samplerDenoise = 1.0;
+    if (mode === 'edit' && refImageComfyNames.length > 0) {
+      graph['20'] = { class_type: 'LoadImage', inputs: { image: refImageComfyNames[0] } };
+      graph['21'] = { class_type: 'VAEEncode', inputs: { pixels: ['20', 0], vae: ['3', 0] } };
+      latentRef = ['21', 0];
+      samplerDenoise = Math.max(0.25, Math.min(1.0, Number(denoise) || 0.68));
+    } else {
+      graph['6'] = { class_type: 'EmptyLatentImage', inputs: { width, height, batch_size: 1 } };
+    }
+
+    graph['9'] = {
+      class_type: 'KSampler',
+      inputs: {
+        model: modelRef,
+        positive: ['4', 0],
+        negative: ['5', 0],
+        latent_image: latentRef,
+        seed: Number(seed),
+        steps: resolvedSteps,
+        cfg: resolvedCfg,
+        sampler_name: 'euler',
+        scheduler: 'simple',
+        denoise: samplerDenoise,
+      },
+    };
+    graph['10'] = { class_type: 'VAEDecode', inputs: { samples: ['9', 0], vae: ['3', 0] } };
+    graph['11'] = { class_type: 'SaveImage', inputs: { images: ['10', 0], filename_prefix: filenamePrefix } };
+
+    return {
+      prompt: graph,
+      meta: { width, height, steps: resolvedSteps, unetFile, clipFile, vaeFile, engine: 'Anima', mode, appliedLoras },
+    };
+  }
 
   const isMossPreset = modelPreset === 'moss-sft-int8' || modelPreset === 'moss-sft-bf16' || modelPreset === 'moss-sft-bf16-hq';
   const hasPictureToken = /<Picture\s+\d+>/i.test(effectiveImagePrompt);
@@ -873,13 +1106,13 @@ export function buildImageApiPrompt(params, availableModels = {}) {
     const mossSafePrompt = effectiveImagePrompt.replace(/<Picture\s+(\d+)>/gi, (_m, n) => `参考图${n}`);
     const unetFile = pickModelFilename(
       availableModels.unets,
-      isInt8 ? 'MOSS-Image\\moss_image_sft_int8_convrot.safetensors' : 'MOSS-Image\\moss_image_sft_bf16.safetensors',
-      isInt8 ? 'moss_image_sft_int8_convrot.safetensors' : 'moss_image_sft_bf16.safetensors'
+      isInt8 ? 'moss_image_sft_int8_convrot.safetensors' : 'moss_image_sft_bf16.safetensors',
+      isInt8 ? 'moss_image_sft_bf16.safetensors' : 'moss_image_sft_int8_convrot.safetensors'
     );
     const clipFile = pickModelFilename(
       availableModels.clips,
       isHq ? 'qwen3.5_9b_int8_convrot.safetensors' : 'qwen3.5_9b_w4a8_gptq.safetensors',
-      'qwen3.5_9b_int8_convrot.safetensors'
+      'qwen3.5_9b_w4a8_gptq.safetensors'
     );
     const vaeFile = pickModelFilename(
       availableModels.vaes,

@@ -1,3 +1,4 @@
+import { openHub } from '../services/workflowHub';
 import React, { useEffect, useState } from 'react';
 import { X, Cpu, CheckCircle2, AlertTriangle, Download, Play, Trash2, RefreshCw, Loader2, Power, Terminal, ChevronDown } from 'lucide-react';
 import { useStudioStore } from '../store/studioStore';
@@ -162,6 +163,7 @@ export const HardwareWorkflowModal: React.FC = () => {
             <span className="text-[14px] font-medium text-white">本机硬件监控 & ComfyUI 运行环境</span>
           </div>
           <div className="flex items-center gap-2">
+            <button className="rounded-lg border border-sky-400/30 bg-sky-500/15 px-2.5 py-1 text-xs font-medium text-sky-200 hover:bg-sky-500/25" onClick={()=>{setOpen(false);openHub({page:'workflow'});}}>打开本地工作台 →</button>
             <button
               type="button"
               onClick={() => (logsOpen ? setLogsOpen(false) : handleLoadLogs())}
@@ -235,6 +237,10 @@ export const HardwareWorkflowModal: React.FC = () => {
                   <div className="mt-1 text-[11.5px] text-sky-300">
                     {(hardware.gpu.vramTotalMB / 1024).toFixed(1)} GB VRAM · 可用 {(hardware.gpu.vramFreeMB / 1024).toFixed(1)} GB
                   </div>
+                  {comfy.mode==='local' && hardware.gpu.comfyMemory && <div className="mt-1 text-[11px] text-sky-200">
+                    ComfyUI 专用 {(hardware.gpu.comfyMemory.dedicatedMB/1024).toFixed(1)} GB · 共享 {(hardware.gpu.comfyMemory.sharedMB/1024).toFixed(1)} GB
+                    <div className="text-zinc-400">共享部分使用系统内存，可能包含模型暂存。</div>
+                  </div>}
                   <div className="mt-0.5 text-[10.5px] text-zinc-500">
                     CUDA sm_{hardware.gpu.computeCap || '-'} · Driver {hardware.gpu.driver || '-'}
                   </div>
@@ -303,8 +309,12 @@ export const HardwareWorkflowModal: React.FC = () => {
                   <button
                     type="button"
                     onClick={async () => {
-                      await api.freeVram(true);
-                      pushToast('已向 ComfyUI 发送显存清理指令 (/free)', 'success');
+                      try {
+                        await api.freeVram(true);
+                        pushToast('已请求 ComfyUI 清理显存与模型缓存', 'success');
+                      } catch(error) {
+                        pushToast('清理缓存失败：'+(error as Error).message,'error');
+                      }
                     }}
                     className="flex items-center gap-1 rounded-lg bg-white/[0.07] px-2.5 py-1 text-[11px] text-zinc-200 hover:bg-white/[0.14]"
                   >
@@ -412,12 +422,16 @@ export const HardwareWorkflowModal: React.FC = () => {
                         className={`rounded-full px-2.5 py-0.5 text-[10.5px] border ${
                           hardware.localVlm.downloaded
                             ? 'border-emerald-400/35 bg-emerald-500/15 text-emerald-200'
-                            : 'border-amber-400/35 bg-amber-500/15 text-amber-200'
+                            : hardware.localVlm.downloading
+                              ? 'border-sky-400/35 bg-sky-500/15 text-sky-200'
+                              : 'border-white/15 bg-white/[0.06] text-zinc-300'
                         }`}
                       >
                         {hardware.localVlm.downloaded
                           ? `Qwen2.5-VL-3B 已就绪${hardware.localVlm.loadedInVram ? ' (显存热态)' : ' (按需加载)'}`
-                          : 'Qwen2.5-VL-3B 下载中…'}
+                          : hardware.localVlm.downloading
+                            ? 'Qwen2.5-VL-3B 后台加载中…'
+                            : 'Qwen2.5-VL-3B 未安装（按需启用）'}
                       </span>
                     )}
                     {hardware.localVlm?.loadedInVram && (

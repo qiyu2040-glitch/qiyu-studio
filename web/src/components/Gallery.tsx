@@ -440,7 +440,7 @@ function Browser({ node, add, insert, count = 0, close }: Props & { close: () =>
                     <h3>安装本地参考图库</h3>
                     <PackButton action="gallery" onDone={()=>refresh(r=>r+1)}/>
                     <p>
-                      本地参考图库包含 6,162 条素材（姿势、深度图、肖像、穿搭、历史服饰与二次元词条，约 1.1 GB）。源码版用户可自行选择 <code>Qiyu-Gallery-Pack.zip</code> 后导入。完整版请确认 assets/gallery 已完整解压。
+                      本地参考图库包含 6,162 条素材（姿势、深度图、肖像、穿搭、历史服饰与二次元词条，约 1.1 GB）。如使用精简版，请单独下载 <code>Qiyu-Gallery-Pack.zip</code> 后导入。完整版请确认 assets/gallery 已完整解压。
                     </p>
                     <button
                       type="button"
@@ -452,7 +452,7 @@ function Browser({ node, add, insert, count = 0, close }: Props & { close: () =>
                       <span>{busy ? '正在导入图库包…' : '选择 Qiyu-Gallery-Pack.zip 一键导入'}</span>
                     </button>
                     <small>
-                      参考图库和表情库使用不同的素材包。表情包可在系统设置中单独导入。
+                      请从群文件或网盘下载图库压缩包后导入；内置的 54 组「表情库」无需导入，可直接点输入框上方「表情库」使用。
                     </small>
                     {note && <div role="status" className="g-empty-status">{note}</div>}
                   </div>

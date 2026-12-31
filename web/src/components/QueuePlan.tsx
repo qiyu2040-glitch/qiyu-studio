@@ -4,28 +4,33 @@ import type { QueueJobItem as Job } from '../types/canvas';
 
 import {estimate} from '../queueEstimate';
 type Status = { paused?:boolean;resumeAt?:number|null; action: string; retries: number; note: string; remaining: number | null };
-export function QueuePlan({ jobs, now, open }: { jobs: Job[]; now: number; open: boolean }) {
+export function QueuePlan({ jobs, now, open, advanced = true }: { advanced?: boolean; jobs: Job[]; now: number; open: boolean }) {
   const [data, set] = useState<Status>(),
     [error, say] = useState('');
   const [busy, lock] = useState(false);
   useEffect(() => {
     if (busy) return;
     let active = true;
-    const poll = () =>
-      v2('policy', {})
+    let sequence = 0;
+    const poll = () => {
+      const ticket=++sequence;
+      return v2('policy', {})
         .then((r) => {
-          if (active) {
+          if (active && ticket===sequence) {
             set(r);
             say('');
           }
         })
         .catch((e) => {
-          if (active) say(e.message);
+          if (active && ticket===sequence) say(e.message);
         });
+    };
     poll();
+    window.addEventListener('local-queue',poll);
     const timer = data?.action ? window.setInterval(poll, 1000) : undefined;
     return () => {
       active = false;
+      window.removeEventListener('local-queue',poll);
       clearInterval(timer);
     };
   }, [busy, data?.action, open]);
@@ -57,11 +62,15 @@ export function QueuePlan({ jobs, now, open }: { jobs: Job[]; now: number; open:
       apply({ action, ids, confirm: 'confirm-' + action });
   };
   if (!open && !data?.action) return null;
+  const eta = open ? estimate(jobs, now,data?.paused,data?.resumeAt) : '';
+  if (!advanced && !eta && !data?.retries && !data?.action && !data?.note && !error) return null;
   return (
     <div className={'q-plan ' + (open ? '' : 'fixed right-5 bottom-20 z-[200] rounded-xl shadow-lg')}>
       {open && (
         <>
-          <div title="依据同模型、模式、规格的历史中位数与当前进度估算，包含定时等待，不含重试">{estimate(jobs, now,data?.paused,data?.resumeAt)}</div>
+          <div title="依据同模型、模式、规格的历史中位数与当前进度估算，包含定时等待，不含重试">{eta}</div>
+{!advanced && !!data?.retries && <span>连接失败重试 {data.retries} 次</span>}
+{advanced && <>
           <label>
             连接失败重试{' '}
             <select
@@ -84,6 +93,7 @@ export function QueuePlan({ jobs, now, open }: { jobs: Job[]; now: number; open:
               </button>
             </>
           )}
+</>}
         </>
       )}
       {data?.action && (

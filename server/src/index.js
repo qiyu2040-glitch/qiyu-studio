@@ -1,7 +1,13 @@
+import { modelReceiver } from './modelUpload.js';
+import { restoreBundle } from './restoreBundle.js';
+import {isQutuVideo,planQutu,isQutuKling,isDirectMultipartVideo,planDirectVideoReferences} from './qutuVideo.js';
+import { projectCard, assetLocations, coverOptions } from './projectCatalog.js';
 import { maintenance } from './maintenance.js';
 import {gallery} from './gallery.js'
 import {installV2} from './studioV2.js'
-import {localStudio,applyPorts,inspectGraph} from './localStudio.js';
+import {directStoryboard} from './storyDirection.js';
+import {workflowHub} from './workflowHub.js';
+import {localStudio,applyPorts,inspectGraph,checkH3Guide} from './localStudio.js';
 import {installWorkflowControls,applyControls} from './workflowControls.js';
 import {expressions} from './expressions.js';
 import {studioTools} from './studioTools.js';
@@ -19,9 +25,10 @@ import { WebSocketServer } from 'ws';
 import { v4 as uuidv4 } from 'uuid';
 
 import { STUDIO_CONFIG, PROJECT_ROOT } from './config.js';
+import { readComfyMemory } from './comfyMemory.js';
 import { getHardwareTelemetry, scanDuplicateModels, removeVerifiedDuplicates } from './hardware.js';
 import { ComfyBridge } from './comfyBridge.js';
-import { AssetStore } from './assetStore.js';
+import { AssetStore, guardProviderChange } from './assetStore.js';
 import {
   CustomWorkflowStore,
   analyzeComfyApiWorkflow,
@@ -31,13 +38,14 @@ import {
 } from './customWorkflowStore.js';
 import {
   inspectWorkflowDeps,
-  installComfyPlugins,
   downloadModelFile,
   probeRemoteModelSize,
   formatModelBytes,
+  resolvePreflightMissingModels,
 } from './workflowDepsService.js';
 import { SkillManager } from './skillManager.js';
 import { McpClientManager } from './mcpClientManager.js';
+import { canvasTools, installCanvasControl } from './canvasControl.js';
 import { AgentTaskManager } from './agentTaskManager.js';
 import { QueueManager } from './queueManager.js';
 import { localVlm } from './localVlmService.js';
@@ -68,6 +76,16 @@ import {
 } from './scriptEngine.js';
 import { auditStoryboardForH3 } from './storyboardAudit.js';
 import { synthesizeVoiceover, synthesizeBatchVoiceover, TTS_VOICES } from './ttsService.js';
+import {
+  MEDIA_API_PROTOCOLS,
+  MEDIA_API_PRESETS,
+  normalizedVideoSpec, isExternalApiPreset,
+  parseExternalApiPreset,
+  protocolAllowsEmptyKey,
+  freeLocalTelaProviders,
+  testMediaApiProvider,
+  fetchMediaApiModels,
+} from './mediaApiService.js';
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -98,6 +116,12 @@ process.on('uncaughtException', (err) => {
 
 const ALLOWED_LOCAL_ORIGIN_RE = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i;
 const app = express();
+let shuttingDown = false;
+app.use((req,res,next) => {
+  if (shuttingDown && !['GET','HEAD','OPTIONS'].includes(req.method))
+    return res.status(503).json({error:'工作台正在退出，请稍后重试'});
+  next();
+});
 app.use(
   cors({
     origin(origin, cb) {
@@ -119,6 +143,26 @@ function broadcast(payload) {
 }
 
 const assetStore = new AssetStore(DATA_DIR);
+// Capture ownership before multipart parsing and before any asynchronous probes.
+const mediaOperations = new Set();
+app.use(['/api/upload','/api/media','/api/audio','/api/video','/api/editor'], (req,res,next) => {
+  if (req.method === 'POST') {
+    req.originalProjectId = assetStore.currentProjectId();
+    mediaOperations.add(req);
+    const done = () => mediaOperations.delete(req);
+    res.once('finish',done);
+    res.once('close',done);
+  }
+  next();
+});
+
+function mediaOwner(req) {
+  const projectId = req.body?.projectId || req.originalProjectId;
+  const current = projectId === assetStore.currentProjectId();
+  const p = current ? assetStore.db.project : assetStore.db.otherProjects?.find(item=>item.projectId===projectId);
+  if (!current && !p) throw Error('原项目不存在或已移入回收站，请恢复项目后重试');
+  return {projectId,projectName:p?.projectName || req.body?.projectName || '未命名项目'};
+}
 // Default to offloading on small GPUs. An explicit cache policy always wins.
 getHardwareTelemetry().then(({gpu})=>{
   assetStore.smallGpu=gpu.vramTotalMB>0&&gpu.vramTotalMB<=8192;
@@ -130,6 +174,7 @@ const mcpManager = new McpClientManager(DATA_DIR);
 const agentTaskManager = new AgentTaskManager(DATA_DIR);
 const comfyBridge = new ComfyBridge({ projectRoot: PROJECT_ROOT, mediaDir: assetStore.mediaDir, dataDir: DATA_DIR, broadcast });
 const queueManager = new QueueManager({ comfyBridge, assetStore, skillManager, customWorkflowStore, broadcast });
+workflowHub(app,comfyBridge,queueManager,customWorkflowStore,DATA_DIR);
 localStudio(app,queueManager,comfyBridge,customWorkflowStore,assetStore);
 installWorkflowControls(app,customWorkflowStore,comfyBridge,queueManager,STUDIO_CONFIG);
 
@@ -144,28 +189,7 @@ const LORA_MODELS_DIR =
     : path.join(PROJECT_ROOT, 'data', 'loras');
 fs.mkdirSync(LORA_MODELS_DIR, { recursive: true });
 
-const loraUpload = multer({
-  storage: multer.diskStorage({
-    destination: (_req, _file, cb) => cb(null, LORA_MODELS_DIR),
-    filename: (req, file, cb) => {
-      const rawName = Buffer.from(file.originalname || 'custom_lora.safetensors', 'latin1').toString('utf8');
-      const safe = path.basename(rawName).replace(/[<>:"/\\|?*]/g, '_');
-      const baseFile = safe.toLowerCase().endsWith('.safetensors') ? safe : `${safe}.safetensors`;
-      if (String(req.query?.overwrite) === 'true' || !fs.existsSync(path.join(LORA_MODELS_DIR, baseFile))) {
-        return cb(null, baseFile);
-      }
-      const stem = baseFile.replace(/\.safetensors$/i, '');
-      let n = 2;
-      let candidate = `${stem}_${n}.safetensors`;
-      while (fs.existsSync(path.join(LORA_MODELS_DIR, candidate)) && n < 999) {
-        n += 1;
-        candidate = `${stem}_${n}.safetensors`;
-      }
-      cb(null, candidate);
-    },
-  }),
-  limits: { fileSize: 6 * 1024 * 1024 * 1024 },
-});
+const loraUpload = modelReceiver(LORA_MODELS_DIR,{lora:true});
 
 const MODELS_BASE_DIR =
   STUDIO_CONFIG.modelsRoot && fs.existsSync(STUDIO_CONFIG.modelsRoot)
@@ -174,23 +198,7 @@ const MODELS_BASE_DIR =
       ? path.join(STUDIO_CONFIG.comfyDir, 'models')
       : path.join(PROJECT_ROOT, 'data', 'models');
 
-const workflowModelUpload = multer({
-  storage: multer.diskStorage({
-    destination: (req, _file, cb) => {
-      const safeSub = String(req.query.targetDir || 'diffusion_models').replace(/[^a-zA-Z0-9_-]/g, '') || 'diffusion_models';
-      const destDir = path.join(MODELS_BASE_DIR, safeSub);
-      fs.mkdirSync(destDir, { recursive: true });
-      cb(null, destDir);
-    },
-    filename: (req, file, cb) => {
-      const requested = req.query.filename ? String(req.query.filename) : '';
-      const fallback = Buffer.from(file.originalname || 'model.safetensors', 'latin1').toString('utf8');
-      const safe = path.basename(requested || fallback).replace(/[<>:"/\\|?*]/g, '_');
-      cb(null, safe);
-    },
-  }),
-  limits: { fileSize: 32 * 1024 * 1024 * 1024 },
-});
+const workflowModelUpload = modelReceiver(MODELS_BASE_DIR,{canReceive:()=>comfyBridge.mode!=='cloud'});
 
 // Static serving for media & exports
 studioTools(app,assetStore,comfyBridge,queueManager);
@@ -211,13 +219,13 @@ const upload = multer({
 
 // ---- Hardware & ComfyUI Status ----
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, service: 'Qiyu Studio Server', workflowFields:true, studioVersion:2, releaseVersion, studioRoot:PROJECT_ROOT, timestamp: new Date().toISOString() });
+  res.json({ ok: true, service: 'Qiyu Studio Server', workflowHub:1,workflowFields:true, h3Context:true, studioVersion:2, releaseVersion, studioRoot:PROJECT_ROOT, timestamp: new Date().toISOString() });
 });
 
 app.get('/api/hardware', async (_req, res) => {
   try {
     const hw = await getHardwareTelemetry();
-    res.json({ ...hw, localVlm: localVlm.getStatus() });
+    res.json({ ...hw, gpu:{...hw.gpu, comfyMemory:readComfyMemory(comfyBridge)}, localVlm: localVlm.getStatus() });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -251,33 +259,26 @@ app.post('/api/models/duplicates/clean', (req, res) => {
 app.delete('/api/queue/:id', async (req,res)=>{
   try {
     const jobId=req.params.id;
-    await queueManager.cancel({jobId});
-    queueManager.jobs=queueManager.jobs.filter(j=>j.id!==jobId);
-    queueManager.saveState();
-    queueManager.broadcastQueue('queue_update',{activeJob:queueManager.activeJob});
+    const cancelled=await queueManager.cancel({jobId});
+    if(cancelled.stopping)return res.status(409).json({error:'正在停止超分，确认结束后才能移除记录'});
+    queueManager.removeRecords(j=>j.id===jobId);
     res.json({ok:true});
   } catch(e){ res.status(400).json({error:e.message}); }
 });
 
 app.post('/api/assets/remove-many',(req,res)=>{
-  const ids=new Set(req.body.ids);
-  const db=assetStore.db;
-  db.assetTrash=[...db.assets.filter(a=>ids.has(a.id)),...(db.assetTrash||[])].slice(0,500);
-  db.assets=db.assets.filter(a=>{
-    if(!ids.has(a.id))return true;
-    if(a.url?.startsWith('/media/sample_'))db.deletedSampleUrls.push(a.url);
-    return false;
-  });
-  assetStore.save();
-  res.json({ok:true});
+  try {
+    const removed=assetStore.deleteAssets(req.body?.ids);
+    res.json({ok:true,count:removed.length});
+  } catch(error) {res.status(409).json({error:error.message});}
 });
 
 app.post('/api/queue/resume', (_req, res) => {
-  res.json(queueManager.resumeRecovered());
+  try { res.json(queueManager.resumeRecovered()); } catch(err) { res.status(503).json({error:err.message}); }
 });
 
 app.post('/api/queue/clear-finished', (_req, res) => {
-  res.json(queueManager.clearFinished());
+  try { res.json(queueManager.clearFinished()); } catch(err) { res.status(503).json({error:err.message}); }
 });
 
 app.get('/api/comfy/status', async (req, res) => {
@@ -303,11 +304,8 @@ app.post('/api/comfy/endpoints/profile', async (req, res) => {
   try {
     const body = req.body || {};
     const saved = comfyBridge.saveProfile(body);
-    if (body.activate) {
-      const state = await comfyBridge.activateProfile(saved.id);
-      return res.json({ ok: true, profile: saved, state });
-    }
-    res.json({ ok: true, profile: saved, state: comfyBridge.getEndpointState() });
+    const state = body.activate ? await comfyBridge.activateProfile(saved.id) : comfyBridge.getEndpointState();
+    res.json({ ok:true, profile:state.profiles.find(p=>p.id===saved.id), state });
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
@@ -455,7 +453,7 @@ app.post('/api/comfy/generate-model-workflow', async (req, res) => {
   }
 });
 
-app.post('/api/loras/upload', loraUpload.single('file'), async (req, res) => {
+app.post('/api/loras/upload', loraUpload, async (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ error: '请选择 .safetensors LoRA 权重文件' });
     const status = await comfyBridge.probe();
@@ -494,43 +492,59 @@ app.post('/api/settings/cache', (req, res) => {
   res.json({ ok: true, settings });
 });
 
+function rendering() {
+  return comfyBridge.engineBusy || queueManager.jobs.some(job =>
+    ['running','queued','stopping'].includes(job.status) || job.stopState === 'draining');
+}
+let clearingCache = false;
+async function requestCacheClear(unloadModels) {
+  if (clearingCache || rendering()) throw Error('有渲染或清理任务正在执行，请稍后再试');
+  const {mode,baseUrl,activeProfileId} = comfyBridge;
+  const local = mode !== 'cloud';
+  const unchanged = () => mode === comfyBridge.mode && baseUrl === comfyBridge.baseUrl && activeProfileId === comfyBridge.activeProfileId;
+  clearingCache = true;
+  try {
+    const before = local ? (await getHardwareTelemetry()).gpu : comfyBridge.remoteGpu;
+    if (!unchanged() || rendering()) throw Error('任务或引擎已变化，请稍后重试');
+    if (comfyBridge.connected) {
+      const q = await comfyBridge.engineQueue();
+      if (q.running.length || q.pending.length) throw Error('ComfyUI 仍有任务，未清理缓存');
+    }
+    if (!unchanged() || rendering() || (local && localVlm.busy)) throw Error('引擎忙或已切换，请稍后重试');
+    const connected = comfyBridge.connected;
+    const accepted = connected && await comfyBridge.freeVram({unloadModels,freeMemory:true});
+    let other = false;
+    if (local && unchanged() && !rendering() && !localVlm.busy) {
+      if (localVlm.getStatus().workerAlive) {
+        await localVlm.unload();
+        other = true;
+      }
+      if (!rendering() && unchanged()) other = (await freeLocalTelaProviders(assetStore).catch(()=>false)) || other;
+    }
+    if (!accepted && (connected || !other)) throw Error(connected ? '引擎未接受清理请求' : '未连接可清理的引擎');
+    await new Promise(r=>setTimeout(r,350));
+    if (!unchanged()) throw Error('清理请求已发送，引擎已切换，无法核对结果');
+    const comfy = accepted ? await comfyBridge.probe().catch(()=>comfyBridge.getEndpointState()) : comfyBridge.getEndpointState();
+    const hardware = await getHardwareTelemetry().catch(()=>null);
+    const after = local ? hardware?.gpu : comfy?.remoteGpu;
+    const measured = unchanged() && !rendering() && (local ? before?.detected && after?.detected : comfy?.connected);
+    const freedMB = measured && Number.isFinite(before?.vramUsedMB) && Number.isFinite(after?.vramUsedMB)
+      ? Math.max(0,before.vramUsedMB-after.vramUsedMB) : 0;
+    return {ok:true,unloadModels,freedMB,vramFreeMB:after?.vramFreeMB||0,vramTotalMB:after?.vramTotalMB||0,hardware,comfy};
+  } finally {clearingCache = false;}
+}
+
 app.post('/api/comfy/free', async (req, res) => {
-  const beforeHw = await getHardwareTelemetry().catch(() => null);
-  const beforeCloudUsed = comfyBridge.remoteGpu?.vramUsedMB || 0;
-  const unloadModels = Boolean(req.body?.unloadModels);
-  const ok = await comfyBridge.freeVram({
-    unloadModels,
-    freeMemory: true,
-  });
-  if (comfyBridge.mode !== 'cloud') {
-    await localVlm.unload().catch(() => {});
-  }
-  await new Promise((r) => setTimeout(r, 350));
-  const afterComfy = await comfyBridge.probe().catch(() => comfyBridge.getEndpointState());
-  const afterHw = await getHardwareTelemetry().catch(() => null);
-  const freedMB =
-    comfyBridge.mode === 'cloud'
-      ? Math.max(0, Math.round(beforeCloudUsed - (afterComfy?.remoteGpu?.vramUsedMB || 0)))
-      : beforeHw?.gpu?.detected && afterHw?.gpu?.detected
-        ? Math.max(0, Math.round((beforeHw.gpu.vramUsedMB || 0) - (afterHw.gpu.vramUsedMB || 0)))
-        : 0;
-  res.json({
-    ok,
-    unloadModels,
-    freedMB,
-    vramFreeMB: comfyBridge.mode === 'cloud' ? afterComfy?.remoteGpu?.vramFreeMB || 0 : afterHw?.gpu?.vramFreeMB || 0,
-    vramTotalMB: comfyBridge.mode === 'cloud' ? afterComfy?.remoteGpu?.vramTotalMB || 0 : afterHw?.gpu?.vramTotalMB || 0,
-    hardware: afterHw,
-    comfy: afterComfy,
-  });
+  try {res.json(await requestCacheClear(Boolean(req.body?.unloadModels)));}
+  catch (error) {res.status(409).json({ok:false,error:error.message});}
 });
 
 app.post('/api/comfy/interrupt', async (req, res) => {
   const nodeId = req.body?.nodeId ? String(req.body.nodeId) : undefined;
   const jobId = req.body?.jobId ? String(req.body.jobId) : undefined;
   const cancelAll = Boolean(req.body?.cancelAll);
-  const result = await queueManager.cancel({ jobId, nodeId, cancelAll });
-  res.json(result);
+  try { res.json(await queueManager.cancel({ jobId, nodeId, cancelAll })); }
+  catch (error) { res.status(409).json({error:error.message}); }
 });
 
 // ---- Desktop App Runtime Logs & Safe Full Shutdown ----
@@ -538,9 +552,15 @@ const LOGS_DIR = path.join(PROJECT_ROOT, 'data', 'logs');
 function readLogTail(filePath, maxLines = 120) {
   try {
     if (!fs.existsSync(filePath)) return '';
-    const txt = fs.readFileSync(filePath, 'utf8');
-    const lines = txt.split(/\r?\n/);
-    return lines.slice(-maxLines).join('\n');
+    const fd = fs.openSync(filePath,'r');
+    try {
+      const size = fs.fstatSync(fd).size;
+      const buf = Buffer.alloc(Math.min(size,512*1024));
+      const bytes = fs.readSync(fd,buf,0,buf.length,size-buf.length);
+      const lines = buf.toString('utf8',0,bytes).split(/\r?\n/);
+      if (size > buf.length && lines.length > 1) lines.shift();
+      return lines.slice(-maxLines).join('\n');
+    } finally {fs.closeSync(fd);}
   } catch {
     return '';
   }
@@ -563,19 +583,28 @@ app.post('/api/system/shutdown', async (req, res) => {
     if (!isLoopback || (origin && !ALLOWED_LOCAL_ORIGIN_RE.test(origin)) || confirmHdr !== 'shutdown') {
       return res.status(403).json({ error: '拒绝未授权的关闭请求（需本机工作台确认头）' });
     }
-    if (queueManager.jobs.some(job => ['running','queued'].includes(job.status))) {
+    const busy = () => rendering() || clearingCache || mediaOperations.size || agentTaskManager.controllers.size || localVlm.busy;
+    if (busy() || shuttingDown) {
       return res.status(409).json({error:'仍有渲染任务，请先完成或取消后再退出。'});
     }
     const child = comfyBridge.activeChild;
     if (child && child.exitCode === null && child.pid) {
-      const q = await comfyBridge.engineQueue().catch(() => null);
-      if (q && (q.running.length || q.pending.length)) return res.status(409).json({error:'ComfyUI 还有任务，请稍后退出。'});
+      // Check the locally spawned child even if the current canvas is on a cloud endpoint.
+      const port = new URL(STUDIO_CONFIG.comfyUrl || 'http://127.0.0.1:8189').port;
+      const q = await fetch('http://127.0.0.1:'+port+'/queue',{redirect:'error',signal:AbortSignal.timeout(4500)})
+        .then(r=>r.ok?r.json():null).catch(()=>null);
+      if (!Array.isArray(q?.queue_running) || !Array.isArray(q?.queue_pending))
+        return res.status(409).json({error:'无法确认本地引擎队列，已保留引擎进程。'});
+      if (q.queue_running.length || q.queue_pending.length || child!==comfyBridge.activeChild || busy() || shuttingDown)
+        return res.status(409).json({error:'ComfyUI 还有任务或引擎已变化，请稍后退出。'});
+      shuttingDown = true;
       if (child.exitCode === null && !child.killed) {
         if (process.platform === 'win32') await execFileAsync('taskkill.exe', ['/PID',String(child.pid),'/T','/F'],{windowsHide:true,timeout:6000});
         else child.kill();
       }
     }
-    try { mcpManager.disconnectAll(); } catch {}
+    shuttingDown = true;
+    try { await mcpManager.disconnectAll(); } catch {}
     await localVlm.unload().catch(() => {});
     res.json({ok:true,message:'工作台正在退出。独立启动的 ComfyUI 不受影响。'});
     setTimeout(() => {
@@ -583,6 +612,7 @@ app.post('/api/system/shutdown', async (req, res) => {
       process.exit(0);
     }, 550);
   } catch (err) {
+    shuttingDown = false;
     res.status(500).json({ error: err.message });
   }
 });
@@ -672,7 +702,7 @@ app.post('/api/custom-workflows/install-plugins', async (req, res) => {
     }
     const repoUrls = Array.isArray(req.body?.repoUrls) ? req.body.repoUrls : [];
     if (!repoUrls.length) return res.status(400).json({ error: '请提供要安装的插件仓库地址' });
-    const result = await installComfyPlugins(repoUrls);
+    const result = await app.locals.installWorkflowPlugins(repoUrls);
     res.json(result);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -702,7 +732,8 @@ app.post('/api/custom-workflows/download-model', async (req, res) => {
       return res.status(400).json({ error: '当前处于云端算力模式，请在云端环境下载模型' });
     }
     const { url, filename, targetDir } = req.body || {};
-    const result = await downloadModelFile({ url, filename, targetDir });
+    const result = await downloadModelFile({ url: app.locals.publicModelUrl(url), filename, targetDir, exclusive:true });
+    app.locals.downloads.record(result.destPath);
     await comfyBridge.probe().catch(() => {});
     res.json(result);
   } catch (err) {
@@ -710,7 +741,7 @@ app.post('/api/custom-workflows/download-model', async (req, res) => {
   }
 });
 
-app.post('/api/custom-workflows/upload-model', workflowModelUpload.single('file'), async (req, res) => {
+app.post('/api/custom-workflows/upload-model', workflowModelUpload, async (req, res) => {
   try {
     if (comfyBridge.mode === 'cloud') {
       return res.status(400).json({ error: '当前处于云端算力模式，不支持上传到本地模型目录' });
@@ -743,8 +774,13 @@ app.get('/api/custom-workflows/export', (req, res) => {
 
 app.post('/api/custom-workflows/import-pack', (req, res) => {
   try {
-    const imported = customWorkflowStore.importPack(req.body?.pack ?? req.body);
-    res.json({ ok: true, count: imported.length, imported, workflows: customWorkflowStore.list() });
+    const packPayload = req.body?.pack ?? req.body;
+    if (req.body?.preview === true) {
+      return res.json({ ok: true, preview: customWorkflowStore.previewPack(packPayload) });
+    }
+    const imported = customWorkflowStore.importPack(packPayload, { overwrite: req.body?.overwrite === true });
+    const renamedCount = imported.filter((x) => x.renamedFrom).length;
+    res.json({ ok: true, count: imported.length, renamedCount, imported, workflows: customWorkflowStore.list() });
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
@@ -791,6 +827,7 @@ app.post('/api/generate/preview-graph', async (req, res) => {
     // Resolve media placeholders before compiling the preview just as the queue does after upload.
     effectiveSpec={
       ...effectiveSpec,
+      h3ContextComfyName:spec.h3ContextUrl?'h3-context-22.mp4':undefined,
       firstFrameComfyName:previewFile(spec.firstFrameUrl)||spec.firstFrameComfyName,
       lastFrameComfyName:previewFile(spec.lastFrameUrl)||spec.lastFrameComfyName,
       sourceComfyName:previewFile(spec.sourceMediaUrl||spec.firstFrameUrl||spec.refImageUrls?.[0])||spec.sourceComfyName,
@@ -833,6 +870,11 @@ async function ensureComfyConnectedForRender(res) {
 }
 
 async function localPreflight(specs,res){
+ const contexts=specs.filter(s=>s.h3ContextUrl||s.h3ContextSourceId);
+ if(contexts.length){
+   try{await checkH3Guide(comfyBridge,contexts)}
+   catch(e){res.status(400).json({error:e.message});return false}
+ }
  if(comfyBridge.mode==='cloud')return true;
  const seen=new Set();
  try{
@@ -846,38 +888,107 @@ async function localPreflight(specs,res){
      const graph=preview.prompt;
      applyPorts(graph,spec);
      const report=await inspectGraph(graph,comfyBridge);
-     if(report.errors.length)throw Error(report.errors.join('；'));
+     if(report.errors.length){
+       const preErr=Error(report.errors.join('；'));
+       if(report.missingModels?.length)preErr.missingModels=resolvePreflightMissingModels(report.missingModels);
+       throw preErr;
+     }
    }
    return true;
- }catch(e){res.status(400).json({error:'工作流预检失败，请右键工作流核对模型及输入 · '+e.message});return false}
+ }catch(e){
+   res.status(400).json({
+     error:'工作流预检失败，请右键工作流核对模型及输入 · '+e.message,
+     ...(e.missingModels?.length?{missingModels:e.missingModels}:{}),
+   });
+   return false;
+ }
 }
+function validateExternalApiSpecs(specs, res) {
+  const cfg = assetStore.getMediaApiConfig();
+  for (const spec of specs) {
+    if (!isExternalApiPreset(spec?.modelPreset)) continue;
+    if(spec.h3ContextUrl||spec.h3ContextSourceId){
+      res.status(400).json({error:'H3 续接只支持本地工作流，请重新同步分镜'});return false;
+    }
+    const parsed = parseExternalApiPreset(spec.modelPreset);
+    if (!parsed) {
+      res.status(400).json({ error: `商业 API 模型格式无效: ${spec.modelPreset}` });
+      return false;
+    }
+    const provider = cfg.providers.find((p) => p.id === parsed.providerId);
+    if (!provider) {
+      res.status(400).json({ error: '所选商业 API 渠道不存在或已被删除，请在左侧「商业 API」重新配置' });
+      return false;
+    }
+    try{
+      if(provider.protocol==='openai_compat' && Array.isArray(provider.videoModels) && spec.kind==='video' &&
+        !provider.videoModels.some(m=>(m.id||m)===parsed.modelId)){
+        throw Error('该渠道的模型列表已变化，请在视频节点重新选择模型。尚未提交生成');
+      }
+      const checked=normalizedVideoSpec(spec,provider,parsed.modelId);
+      if(spec.kind==='video'&&!spec.chainInputs?.length&&!spec.dependsOnNodeIds?.length&&isDirectMultipartVideo(provider,parsed.modelId)){
+        planDirectVideoReferences(checked,provider,parsed.modelId);
+      }
+      if(spec.kind==='video'&&!spec.chainInputs&&!spec.dependsOnNodeIds?.length&&isQutuVideo(provider,parsed.modelId)){
+        const plan=planQutu(checked,parsed.modelId,provider);
+        if(plan.entries.some(([,r])=>!r.remote)&&spec.qutuImageHost!=='tmp0.cc')throw Error('请保存并刷新画布，生成时确认临时图片托管');
+      }
+    }catch(err){res.status(400).json({error:err.message});return false}
+    if (!provider.enabled) {
+      res.status(400).json({ error: `商业 API 渠道「${provider.name}」当前已停用，请先启用` });
+      return false;
+    }
+    if (!provider.baseUrl || (!provider.apiKey && !protocolAllowsEmptyKey(provider.protocol))) {
+      res.status(400).json({ error: `渠道「${provider.name}」未填写完整 Base URL 或 API Key` });
+      return false;
+    }
+  }
+  return true;
+}
+
 app.post('/api/generate', async (req, res) => {
-  if (!(await ensureComfyConnectedForRender(res))) return;
   const spec = req.body || {};
-  if(!await localPreflight([spec],res))return;
-  const job = queueManager.enqueue(spec);
-  res.json({ job, estimatedVramGB: estimateVramGB(spec) });
+  const isApi = isExternalApiPreset(spec?.modelPreset);
+  if (isApi) {
+    if (!validateExternalApiSpecs([spec], res)) return;
+  } else {
+    if (!(await ensureComfyConnectedForRender(res))) return;
+    if (!await localPreflight([spec], res)) return;
+  }
+  let job;
+  try { job=queueManager.enqueue(spec); } catch(err) { return res.status(409).json({error:err.message}); }
+  res.json({ job, estimatedVramGB: isApi ? 0 : estimateVramGB(spec), concurrency: queueManager.getConcurrencyStatus() });
 });
 
 app.post('/api/generate/batch', async (req, res) => {
-  if (!(await ensureComfyConnectedForRender(res))) return;
   const items = Array.isArray(req.body?.items) ? req.body.items : [];
-  if(!await localPreflight(items,res))return;
-  const jobs = items.map((item) => queueManager.enqueue(item));
-  res.json({ jobs, count: jobs.length });
+  if (!validateExternalApiSpecs(items, res)) return;
+  const needsComfy = items.some((item) => !isExternalApiPreset(item?.modelPreset));
+  if (needsComfy) {
+    if (!(await ensureComfyConnectedForRender(res))) return;
+    if (!await localPreflight(items, res)) return;
+  }
+  let jobs;
+  try { jobs=queueManager.enqueueBatch(items); } catch(err) { return res.status(409).json({error:err.message}); }
+  res.json({ jobs, count: jobs.length, concurrency: queueManager.getConcurrencyStatus() });
 });
 
 app.post('/api/generate/chain', async (req, res) => {
-  if (!(await ensureComfyConnectedForRender(res))) return;
   const steps = Array.isArray(req.body?.steps) ? req.body.steps : [];
   if (!steps.length) return res.status(400).json({ error: '串行链路为空，请至少选中 1 个图片或视频节点' });
-  if(!await localPreflight(steps,res))return;
-  const { chainId, jobs } = queueManager.enqueueChain(steps);
-  res.json({ chainId, jobs, count: jobs.length });
+  if (!validateExternalApiSpecs(steps, res)) return;
+  const needsComfy = steps.some((step) => !isExternalApiPreset(step?.modelPreset));
+  if (needsComfy) {
+    if (!(await ensureComfyConnectedForRender(res))) return;
+    if (!await localPreflight(steps, res)) return;
+  }
+  let chainId, jobs;
+  try { ({chainId,jobs}=queueManager.enqueueChain(steps)); } catch(err) { return res.status(409).json({error:err.message}); }
+  res.json({ chainId, jobs, count: jobs.length, concurrency: queueManager.getConcurrencyStatus() });
 });
 
 app.get('/api/queue', (_req, res) => {
-  res.json({ jobs: queueManager.list() });
+  res.json({ jobs: queueManager.list(), concurrency: queueManager.getConcurrencyStatus() });
 });
 
 app.post('/api/estimate-vram', (req, res) => {
@@ -917,15 +1028,21 @@ app.post('/api/upload', upload.single('file'), async (req, res) => {
       peaks = await computeWaveformPeaks(req.file.path, 140);
     }
 
+    // Browser multipart filenames arrive as UTF-8 bytes decoded as Latin-1.
+    const raw = req.file.originalname;
+    const decoded = Buffer.from(raw, 'latin1').toString('utf8');
+    const filename = /[^\x00-\xff]/.test(raw) || decoded.includes('\uFFFD') ? raw : decoded;
     const asset = assetStore.addAsset({
-      name: req.file.originalname,
+      ...mediaOwner(req),
+      name: filename,
       type,
       url,
       source: 'upload',
-      projectName: req.body?.projectName || undefined,
       duration: meta?.duration || 0,
       resolution: meta?.width ? `${meta.width}×${meta.height}` : undefined,
       hasAudio: meta?.hasAudio,
+      sampleRate: meta?.audioSampleRate || undefined,
+      channels: meta?.audioChannels || undefined,
       peaks,
     });
     res.json({ asset, meta, peaks });
@@ -944,6 +1061,7 @@ app.post('/api/media/data-url', (req, res) => {
     const dest = path.join(assetStore.mediaDir, filename);
     fs.writeFileSync(dest, Buffer.from(m[2], 'base64'));
     const asset = assetStore.addAsset({
+      ...mediaOwner(req),
       name,
       type: 'image',
       url: `/media/${filename}`,
@@ -963,13 +1081,14 @@ app.post('/api/audio/extract', async (req, res) => {
     const out = await extractAudio32kHz(src, assetStore.mediaDir);
     const url = `/media/${out.filename}`;
     const asset = assetStore.addAsset({
+      ...mediaOwner(req),
       name: req.body?.name || `原生32kHz立体声 · ${out.filename}`,
       type: 'audio',
       url,
       source: 'h3-native-audio',
       duration: out.meta.duration,
-      sampleRate: out.meta.audioSampleRate || 32000,
-      channels: out.meta.audioChannels || 2,
+      sampleRate: out.meta.audioSampleRate || undefined,
+      channels: out.meta.audioChannels || undefined,
       peaks: out.peaks,
     });
     res.json({ asset, peaks: out.peaks, meta: out.meta });
@@ -989,18 +1108,32 @@ app.post('/api/audio/trim', async (req, res) => {
     });
     const url = `/media/${out.filename}`;
     const asset = assetStore.addAsset({
+      ...mediaOwner(req),
       name: req.body?.name || `裁剪音频 · ${out.filename}`,
       type: 'audio',
       url,
       source: 'audio-trim',
       duration: out.meta.duration,
-      sampleRate: out.meta.audioSampleRate || 32000,
+      sampleRate: out.meta.audioSampleRate || undefined,
+      channels: out.meta.audioChannels || undefined,
       peaks: out.peaks,
     });
     res.json({ asset, peaks: out.peaks, meta: out.meta });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
+});
+
+app.post('/api/video/source-info', async (req,res)=>{
+  try {
+    const file=assetStore.resolveMediaPath(req.body?.videoUrl);
+    if(!file || !fs.existsSync(file))return res.status(404).json({error:'找不到源视频，请重新连接或上传'});
+    const meta=await probeMedia(file);
+    if(!meta.width || !meta.videoDuration)throw Error('缺少可读取的视频轨');
+    const [num,den]=meta.averageFps.split('/').map(Number);
+    res.json({width:meta.displayWidth,height:meta.displayHeight,duration:meta.videoDuration,
+      fps:den?num/den:0,hasAudio:meta.hasAudio});
+  } catch {res.status(400).json({error:'无法读取原片信息，请检查视频和 FFprobe'})}
 });
 
 app.post('/api/video/last-frame', async (req, res) => {
@@ -1010,6 +1143,7 @@ app.post('/api/video/last-frame', async (req, res) => {
     const out = await extractLastFrame(src, assetStore.mediaDir);
     const url = `/media/${out.filename}`;
     const asset = assetStore.addAsset({
+      ...mediaOwner(req),
       name: `尾帧锚点 · ${out.filename}`,
       type: 'image',
       url,
@@ -1029,6 +1163,7 @@ app.post('/api/video/trim', async (req, res) => {
     const out = await trimVideoClip(src, assetStore.mediaDir, { startSec, endSec });
     const url = `/media/${out.filename}`;
     const asset = assetStore.addAsset({
+      ...mediaOwner(req),
       name: name || `片段截取 (${out.meta.duration.toFixed(1)}s)`,
       type: 'video',
       url,
@@ -1051,6 +1186,7 @@ app.post('/api/video/crop', async (req, res) => {
     const out = await cropVideoAspect(src, assetStore.mediaDir, aspect, position);
     const url = `/media/${out.filename}`;
     const asset = assetStore.addAsset({
+      ...mediaOwner(req),
       name: name || `画面裁切 ${aspect} · ${out.meta.width}×${out.meta.height}`,
       type: 'video',
       url,
@@ -1087,13 +1223,14 @@ app.post('/api/audio/tts', async (req, res) => {
     const out = await synthesizeVoiceover({ text, voice, rate, pitch, fx, outDir: assetStore.mediaDir });
     const url = `/media/${out.filename}`;
     const asset = assetStore.addAsset({
+      ...mediaOwner(req),
       name: name || `AI配音 · ${String(text).trim().slice(0, 14)}`,
       type: 'audio',
       url,
       source: 'tts',
       duration: out.meta.duration,
-      sampleRate: 32000,
-      channels: 2,
+      sampleRate: out.meta.audioSampleRate || undefined,
+      channels: out.meta.audioChannels || undefined,
       peaks: out.peaks,
     });
     res.json({ asset, peaks: out.peaks, meta: out.meta, provider: out.provider });
@@ -1108,13 +1245,14 @@ app.post('/api/audio/tts/batch', async (req, res) => {
     const out = await synthesizeBatchVoiceover({ lines, voice, rate, pitch, fx, gapSec, outDir: assetStore.mediaDir });
     const url = `/media/${out.filename}`;
     const asset = assetStore.addAsset({
+      ...mediaOwner(req),
       name: name || `批量AI配音 (${out.subtitles.length}句 · ${out.meta.duration.toFixed(1)}s)`,
       type: 'audio',
       url,
       source: 'tts-batch',
       duration: out.meta.duration,
-      sampleRate: 32000,
-      channels: 2,
+      sampleRate: out.meta.audioSampleRate || undefined,
+      channels: out.meta.audioChannels || undefined,
       peaks: out.peaks,
     });
     res.json({ asset, peaks: out.peaks, meta: out.meta, subtitles: out.subtitles, provider: out.provider });
@@ -1140,6 +1278,7 @@ app.post('/api/editor/export', async (req, res) => {
     });
     const url = `/exports/${out.filename}`;
     const asset = assetStore.addAsset({
+      ...mediaOwner(req),
       name: `成片导出 · ${title} (${Math.round(out.meta.duration)}s)`,
       type: 'video',
       url,
@@ -1178,7 +1317,7 @@ app.post('/api/script/breakdown', async (req, res) => {
     const result = await breakdownScript({
       ...(req.body || {}),
       characters: assetStore.listCharacters(),
-      storyboardSkill: resolveStoryboardSkill(req.body?.storyboardSkillId),
+      storyboardSkill: directStoryboard(resolveStoryboardSkill(req.body?.storyboardSkillId),req.body),
       llmConfig: assetStore.getLlmConfig(),
       activeSkills: getActiveAgentSkills(),
     });
@@ -1202,7 +1341,7 @@ app.post('/api/script/agent', async (req, res) => {
     const result = await runStoryboardAgent({
       ...(req.body || {}),
       characters: assetStore.listCharacters(),
-      storyboardSkill: resolveStoryboardSkill(req.body?.storyboardSkillId),
+      storyboardSkill: directStoryboard(resolveStoryboardSkill(req.body?.storyboardSkillId),req.body),
       llmConfig: assetStore.getLlmConfig(),
       activeSkills: getActiveAgentSkills(),
     });
@@ -1238,7 +1377,7 @@ app.post('/api/script/agent/stream', async (req, res) => {
       {
         ...(req.body || {}),
         characters: assetStore.listCharacters(),
-        storyboardSkill: resolveStoryboardSkill(req.body?.storyboardSkillId),
+        storyboardSkill: directStoryboard(resolveStoryboardSkill(req.body?.storyboardSkillId),req.body),
         llmConfig: assetStore.getLlmConfig(),
         activeSkills: getActiveAgentSkills(),
       },
@@ -1330,6 +1469,7 @@ app.post('/api/script/export-doc', async (req, res) => {
     };
     const safeTitle = title.replace(/[<>:"/\\|?*]/g, '_').slice(0, 48);
     const filename = `${safeTitle}.${fmt}`;
+    if (req.get('X-Qiyu-Download') === 'save') return res.json(await app.locals.downloads.save(filename, buf));
     res.setHeader('Content-Type', mimeMap[fmt]);
     res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`);
     res.send(buf);
@@ -1458,7 +1598,13 @@ with zipfile.ZipFile(sys.argv[2], 'w', compression=zipfile.ZIP_STORED) as zf:
     await execFileAsync(PYTHON_EXE, ['-c', pyZip, manifestPath, zipPath], { timeout: 1800000 });
     fs.rmSync(manifestPath, { force: true });
 
-    res.download(zipPath, `libtv_h3_full_archive_${Date.now()}.zip`, () => {
+    const filename = `libtv_h3_full_archive_${Date.now()}.zip`;
+    if (_req.get('X-Qiyu-Download') === 'save') {
+      const entry = await app.locals.downloads.save(filename, zipPath);
+      fs.rmSync(zipPath, { force: true });
+      return res.json(entry);
+    }
+    res.download(zipPath, filename, () => {
       fs.rmSync(zipPath, { force: true });
     });
   } catch (err) {
@@ -1472,6 +1618,10 @@ app.post('/api/backup/import-zip', zipUpload.single('file'), async (req, res) =>
   if (!req.file) return res.status(400).json({ error: '请选择 .zip 完整工程归档包' });
   const zipPath = req.file.path;
   try {
+    const targetId=req.body?.targetId || assetStore.currentProjectId();
+    if(targetId!==assetStore.currentProjectId()) throw Error('项目已切换，请重新导入');
+    const expectedRevision=req.body?.expectedRevision ?? assetStore.getProject()?.saveRevision ?? '';
+    assetStore.checkRevision(expectedRevision);
     const pyUnzip = `
 import filecmp, json, os, shutil, sys, tempfile, zipfile
 zip_path, media_dir, exports_dir = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -1532,19 +1682,7 @@ sys.stdout.buffer.write(json.dumps({'restoredMedia': restored_media, 'backup': b
     });
     const parsed = JSON.parse(stdout.trim());
     const bundle = parsed.backup || {};
-    if (bundle.project) assetStore.saveProject({...bundle.project,projectId:assetStore.currentProjectId()});
-    if (Array.isArray(bundle.characters)) {
-      for (const c of bundle.characters) assetStore.upsertCharacter(c);
-    }
-    if (Array.isArray(bundle.workflowSkills)) {
-      for (const sk of bundle.workflowSkills) assetStore.upsertSkill(sk);
-    }
-    if (Array.isArray(bundle.promptSkills)) {
-      for (const ps of bundle.promptSkills) {
-        if (ps.content) skillManager.saveSkillFile({ filename: ps.filename, name: ps.name, content: ps.content });
-      }
-    }
-    assetStore.importAssets(bundle.assets);
+    restoreBundle(assetStore,skillManager,bundle,targetId,expectedRevision);
     res.json({ ok: true, restoredMedia: parsed.restoredMedia || 0, project: assetStore.getProject() });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1559,19 +1697,8 @@ app.post('/api/backup/import', (req, res) => {
     if (!bundle.project || (!Array.isArray(bundle.project.nodes) && !Array.isArray(bundle.project.canvases))) {
       return res.status(400).json({error:'文件中没有可恢复的画布工程'});
     }
-    assetStore.saveProject({...bundle.project,projectId:assetStore.currentProjectId()});
-    assetStore.importAssets(bundle.assets);
-    if (Array.isArray(bundle.characters)) {
-      for (const c of bundle.characters) assetStore.upsertCharacter(c);
-    }
-    if (Array.isArray(bundle.workflowSkills)) {
-      for (const sk of bundle.workflowSkills) assetStore.upsertSkill(sk);
-    }
-    if (Array.isArray(bundle.promptSkills)) {
-      for (const ps of bundle.promptSkills) {
-        if (ps.content) skillManager.saveSkillFile({ filename: ps.filename, name: ps.name, content: ps.content });
-      }
-    }
+    restoreBundle(assetStore,skillManager,bundle,bundle.targetId||assetStore.currentProjectId(),
+      bundle.expectedRevision??assetStore.getProject()?.saveRevision??'');
     res.json({ ok: true, project: assetStore.getProject() });
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -1743,8 +1870,10 @@ app.post('/api/mcp/servers', async (req, res) => {
 });
 
 app.delete('/api/mcp/servers/:id', (req, res) => {
-  const removed = mcpManager.deleteServer(req.params.id);
-  res.json({ ok: removed, servers: mcpManager.listPublicServers() });
+  try {
+    const removed = mcpManager.deleteServer(req.params.id);
+    res.json({ ok: removed, servers: mcpManager.listPublicServers() });
+  } catch (error) { res.status(409).json({error:error.message}); }
 });
 
 app.post('/api/mcp/servers/:id/connect', async (req, res) => {
@@ -1773,15 +1902,12 @@ app.post('/api/mcp/tools/call', async (req, res) => {
 });
 
 // Built-in Streamable HTTP MCP Server exposing Qiyu Studio tools to external MCP clients (Cursor / Claude / Antigravity)
+const canvasControl = installCanvasControl(app,wss,{store:assetStore,queue:queueManager,port:PORT});
 const QIYU_MCP_TOOLS = [
+  ...canvasTools,
   {
     name: 'qiyu_get_status',
     description: 'Get Qiyu Studio real-time local CPU/RAM/GPU telemetry, ComfyUI connection status, and render queue count.',
-    inputSchema: { type: 'object', properties: {} },
-  },
-  {
-    name: 'qiyu_list_canvas_nodes',
-    description: 'List saved canvas nodes and edges in the current Qiyu Studio project.',
     inputSchema: { type: 'object', properties: {} },
   },
   {
@@ -1818,22 +1944,33 @@ app.post('/api/mcp/endpoint', async (req, res) => {
   const fail = (code, message) => res.json({ jsonrpc, id: id ?? null, error: { code, message } });
 
   try {
+    if (id === undefined && typeof method === 'string' && method.startsWith('notifications/')) return res.status(202).end();
     if (method === 'initialize') {
       return reply({
-        protocolVersion: '2025-03-26',
+        protocolVersion: ['2025-03-26','2025-06-18','2025-11-25'].includes(params?.protocolVersion) ? params.protocolVersion : '2025-03-26',
         capabilities: { tools: {} },
-        serverInfo: { name: 'Qiyu Studio MCP Server', version: '1.1.0' },
+        serverInfo: { name: 'Qiyu Studio MCP Server', version: releaseVersion },
       });
     }
     if (method === 'notifications/initialized' || method === 'ping') {
       return reply({});
     }
     if (method === 'tools/list') {
-      return reply({ tools: QIYU_MCP_TOOLS });
+      return reply({ tools: QIYU_MCP_TOOLS.filter(t=>canvasControl.allowed(t.name)) });
     }
     if (method === 'tools/call') {
       const toolName = String(params?.name || '');
-      const args = params?.arguments || {};
+      const args = params?.arguments ?? {};
+      if (!QIYU_MCP_TOOLS.some(t=>t.name===toolName)) return fail(-32602, '未知工具 '+toolName);
+      const toolError = text => reply({isError:true,content:[{type:'text',text}]});
+      if (!canvasControl.allowed(toolName)) return toolError('当前仅可读取，请在设置 → MCP 与 CLI 中开启允许编辑');
+      const tool = canvasTools.find(t=>t.name===toolName);
+      if (tool) {
+        try {
+          const data = await canvasControl.call(tool,args);
+          return reply({content:[{type:'text',text:JSON.stringify(data)}]});
+        } catch (err) { return toolError(err.message); }
+      }
       if (toolName === 'qiyu_get_status') {
         const hw = await getHardwareTelemetry();
         const jobs = queueManager.list();
@@ -1858,26 +1995,13 @@ app.post('/api/mcp/endpoint', async (req, res) => {
           ],
         });
       }
-      if (toolName === 'qiyu_list_canvas_nodes') {
-        const proj = assetStore.getProject() || {};
-        const nodes = Array.isArray(proj.nodes)
-          ? proj.nodes.map((n) => ({ id: n.id, kind: n.kind, title: n.title, status: n.status, prompt: (n.prompt || n.text || '').slice(0, 240) }))
-          : [];
-        return reply({
-          content: [{ type: 'text', text: JSON.stringify({ projectName: proj.projectName || '未命名项目', nodeCount: nodes.length, nodes }, null, 2) }],
-        });
-      }
       if (toolName === 'qiyu_audit_storyboard') {
         const report = auditStoryboardForH3({ shots: Array.isArray(args.shots) ? args.shots : [], bible: args.bible || null });
         return reply({ content: [{ type: 'text', text: JSON.stringify(report, null, 2) }] });
       }
       if (toolName === 'qiyu_free_vram') {
-        const ok = await comfyBridge.freeVram({ unloadModels: Boolean(args.unloadModels), freeMemory: true });
-        await localVlm.unload().catch(() => {});
-        const hw = await getHardwareTelemetry().catch(() => null);
-        return reply({
-          content: [{ type: 'text', text: JSON.stringify({ ok, vramFreeMB: hw?.gpu?.vramFreeMB || 0, vramTotalMB: hw?.gpu?.vramTotalMB || 0 }, null, 2) }],
-        });
+        const {ok,vramFreeMB,vramTotalMB} = await requestCacheClear(Boolean(args.unloadModels));
+        return reply({content:[{type:'text',text:JSON.stringify({ok,vramFreeMB,vramTotalMB},null,2)}]});
       }
       if (toolName === 'qiyu_list_skills') {
         const list = skillManager.listSkills().map((s) => ({ id: s.id, name: s.name, targets: s.targets, description: s.description }));
@@ -1930,35 +2054,101 @@ app.get('/api/llm/config', (_req, res) => {
 });
 
 app.post('/api/llm/config', (req, res) => {
-  assetStore.saveLlmConfig(req.body || {});
-  res.json({ config: assetStore.getPublicLlmConfig() });
+  try {
+    assetStore.saveLlmConfig(req.body || {});
+    res.json({ config: assetStore.getPublicLlmConfig() });
+  } catch (error) { res.status(400).json({error:error.message}); }
 });
 
-app.post('/api/llm/test', async (req, res) => {
-  const stored = assetStore.getLlmConfig();
-  const body = req.body && Object.keys(req.body).length > 0 ? req.body : {};
-  const merged = {
-    ...stored,
-    ...body,
-    apiKey: typeof body.apiKey === 'string' && body.apiKey.trim() ? body.apiKey.trim() : stored.apiKey,
-  };
-  res.json(await testLlmConnection(merged));
+for (const [route, call] of [['test',testLlmConnection],['models',fetchLlmModels]]) {
+  app.post('/api/llm/' + route, async (req,res) => {
+    try {
+      const stored = assetStore.getLlmConfig();
+      const body = req.body || {};
+      const changed = guardProviderChange(stored,body);
+      const apiKey = body.clearApiKey ? '' : body.apiKey?.trim() || (changed ? '' : stored.apiKey);
+      res.json(await call({...stored,...body,apiKey}));
+    } catch (error) {res.status(400).json({error:error.message});}
+  });
+}
+
+// ---- External Commercial Image/Video Generation APIs + Multi-Concurrency ----
+app.get('/api/media-api/config', (_req, res) => {
+  res.json({
+    config: assetStore.getPublicMediaApiConfig(),
+    protocols: MEDIA_API_PROTOCOLS,
+    presets: MEDIA_API_PRESETS,
+    concurrency: queueManager.getConcurrencyStatus(),
+  });
 });
 
-app.post('/api/llm/models', async (req, res) => {
-  const stored = assetStore.getLlmConfig();
-  const body = req.body && Object.keys(req.body).length > 0 ? req.body : {};
-  const merged = {
-    ...stored,
+app.post('/api/media-api/concurrency', (req, res) => {
+  const config = assetStore.setMediaApiConcurrency(req.body?.concurrency);
+  queueManager.pump();
+  queueManager.broadcastQueue('queue_update');
+  res.json({ config, concurrency: queueManager.getConcurrencyStatus() });
+});
+
+app.post('/api/media-api/providers', (req, res) => {
+  try {
+    const out = assetStore.upsertMediaApiProvider(req.body || {});
+    res.json({ ...out, concurrency: queueManager.getConcurrencyStatus() });
+  } catch (err) {
+    res.status(400).json({ error: err?.message || '保存商业 API 渠道失败' });
+  }
+});
+
+app.delete('/api/media-api/providers/:id', (req, res) => {
+  const config = assetStore.deleteMediaApiProvider(req.params.id);
+  res.json({ ok: true, config });
+});
+
+function probeProvider(body) {
+  const stored = body.id ? assetStore.getMediaApiConfig().providers.find((p) => p.id === body.id) : null;
+  const changed = guardProviderChange(stored,body);
+  return {
+    ...(stored || {}),
     ...body,
-    apiKey: typeof body.apiKey === 'string' && body.apiKey.trim() ? body.apiKey.trim() : stored.apiKey,
+    apiKey: typeof body.apiKey === 'string' && body.apiKey.trim() ? body.apiKey.trim() : changed ? '' : stored?.apiKey || '',
+    secretKey: typeof body.secretKey === 'string' && body.secretKey.trim() ? body.secretKey.trim() : changed ? '' : stored?.secretKey || '',
+    relayStyle: changed ? undefined : body.relayStyle ?? stored?.relayStyle,
+    extraHeaders: changed ? {} : stored?.extraHeaders,
   };
-  res.json(await fetchLlmModels(merged));
+}
+
+app.post('/api/media-api/providers/test', async (req, res) => {
+  try { res.json(await testMediaApiProvider(probeProvider(req.body || {}))); }
+  catch(err){ res.status(400).json({ok:false,error:err.message}); }
+});
+
+app.post('/api/media-api/providers/models', async (req, res) => {
+  try {
+    res.json(await fetchMediaApiModels(probeProvider(req.body || {})));
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err?.message || '拉取模型列表失败' });
+  }
 });
 
 // ---- Persistent Assets, Characters, Skills & Canvas Project ----
 app.get('/api/assets', (req, res) => {
   res.json({ assets: assetStore.listAssets(req.query.type) });
+});
+
+app.post('/api/assets/save-many', (req,res) => {
+  const {ids, saved}=req.body || {};
+  if (!Array.isArray(ids) || !ids.length || typeof saved !== 'boolean') return res.status(400).json({error:'请重新选择资产'});
+  const selected=new Set(ids);
+  const old=assetStore.db.assets;
+  let count=0;
+  const next=old.map(a=>{
+    if (!selected.has(a.id)) return a;
+    count++;
+    return {...a,saved};
+  });
+  if(count!==selected.size)return res.status(409).json({error:'资产列表已变化，请刷新后重试'});
+  assetStore.db.assets=next;
+  try { assetStore.save(); res.json({count}); }
+  catch(error){ assetStore.db.assets=old; res.status(500).json({error:error.message}); }
 });
 
 app.post('/api/assets/:id/save', (req, res) => {
@@ -2012,9 +2202,29 @@ app.delete('/api/characters/:id', (req, res) => {
   res.json({ ok: true });
 });
 
-app.get('/api/projects', (_req,res)=>res.json({projects:assetStore.listProjects()}));
+import {installCanvasBin} from './canvasBin.js';
+installCanvasBin(app,DATA_DIR);
+app.get('/api/projects', (_req,res)=>res.json({
+  projects: assetStore.listProjects(),
+  trash: (assetStore.db.projectTrash || []).map(p => projectCard(p))
+}));
+app.get('/api/projects/:id/covers', (req,res)=>{
+  const item = req.params.id === assetStore.currentProjectId()
+    ? assetStore.db.project || {}
+    : (assetStore.db.otherProjects || []).find(p => p.projectId === req.params.id);
+  if (!item) return res.status(404).json({error:'项目不存在'});
+  res.json({covers:coverOptions(item)});
+});
+app.get('/api/assets/:id/locations', (req,res)=>{
+  try { res.json({ locations: assetLocations(assetStore, req.params.id) }); }
+  catch (error) { res.status(404).json({error:error.message}); }
+});
 app.post('/api/projects', (req,res)=>{
-  try{assetStore.changeProject(req.body||{});res.json({ok:true})}
+  try{
+    assetStore.checkRevision(req.body?.expectedRevision);
+    const active=assetStore.changeProject(req.body||{});
+    res.json({ok:true,activeId:active.projectId,saveRevision:active.saveRevision||''})
+  }
   catch(err){res.status(409).json({error:err.message})}
 });
 
@@ -2023,8 +2233,17 @@ app.get('/api/project', (_req, res) => {
 });
 
 app.post('/api/project', (req, res) => {
-  try{res.json({ project: assetStore.saveProject(req.body || {}) })}
-  catch(err){res.status(409).json({error:err.message})}
+  const {closingWindow,...project}=req.body||{};
+  try {
+    res.json({project:assetStore.saveProject(project)});
+  } catch(err) {
+    // A closing tab cannot consume a conflict response. Save its draft separately.
+    if(closingWindow && Array.isArray(project.canvases) && /其他窗口保存|项目已切换/.test(err.message)){
+      try { assetStore.createAutosaveSnapshot(project,'manual',true,true); }
+      catch { return res.status(503).json({error:'冲突副本保存失败，请检查磁盘空间'}); }
+    }
+    res.status(409).json({error:err.message});
+  }
 });
 
 // Configurable Timed Auto-Save Settings + Rolling 5-File Snapshots + Native Folder Picker
@@ -2183,7 +2402,7 @@ app.post('/api/autosave/snapshot', (req, res) => {
 app.post('/api/autosave/restore', (req, res) => {
   try {
     const { filename } = req.body || {};
-    const result = assetStore.restoreAutosaveSnapshot(filename);
+    const result = assetStore.restoreAutosaveSnapshot(filename,req.body.current);
     res.json({
       ok: true,
       ...result,

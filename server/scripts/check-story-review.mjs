@@ -1,0 +1,81 @@
+import assert from 'node:assert/strict';
+import {mkdtempSync,readFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {breakdownScript,runStoryboardAgent} from '../src/scriptEngine.js';
+import {auditStoryboardForH3} from '../src/storyboardAudit.js';
+import {localVlm} from '../src/localVlmService.js';
+import {QueueManager} from '../src/queueManager.js';
+import {patchShot,splitForModel,sourceScript,voiceLines} from '../../web/src/data/storyboard.ts';
+
+global.fetch=async()=>{throw Error('offline fixture')};
+localVlm.chatText=async()=>null;
+const story='场景：旧车站·夜\n钟声响了。小满把湿透的车票塞进父亲手里。\n父亲（低声）：你妈还等你回去吃饭。\n小满：末班车已经走了。\n场景：厨房·夜\n母亲把第三双筷子放到桌上。';
+const options={story,shotCount:6,targetDurationSec:30};
+const board=await breakdownScript(options);
+assert.equal(board.shots.length,6);
+assert.equal(board.totalDurationSec,30);
+assert.deepEqual(new Set(board.bible.characters.map(c=>c.name)),new Set(['小满','父亲','母亲']));
+assert.equal(board.shots.at(-1).location,'厨房·夜');
+assert.equal(voiceLines(board.shots[0]).length,0);
+const father=board.shots.find(s=>s.dialogueAudio.includes('你妈'));
+const changed=patchShot(father,{dialogueAudio:'父亲（低声）：我就在这里等你。\n音效：关门声'},board.bible);
+assert.ok(board.bible.characters.every(c=>!c.anchorPrompt.includes('你妈')));
+const report=auditStoryboardForH3({...board,story,shots:board.shots.map(s=>s===father?changed:s)});
+assert.deepEqual(report.issues.find(i=>i.rule==='coverage').shotNumbers,[father.shotNumber]);
+assert.match(changed.h3Prompt,/我就在这里等你/);
+assert.doesNotMatch(changed.h3Prompt,/你妈/);
+assert.deepEqual(voiceLines(changed),[{actor:'父亲',text:'我就在这里等你。'}]);
+assert.equal(patchShot({...father,manualPrompt:true},{camera:'推近'}).h3Prompt,father.h3Prompt);
+const ad=await breakdownScript({...options,inputMode:'ad',story:'产品：咖啡机\n卖点：自加热\n画面：杯中冒出热气。\n旁白：只需按一次。'});
+assert.equal(ad.bible.characters.length,0);
+const idea=await breakdownScript({...options,inputMode:'idea',story:'橘猫进便利店叼鱼干跑了'});
+assert.equal(new Set(idea.shots.map(s=>s.visual)).size,6);
+const cross=await breakdownScript({...options,story:'场景：车站\n父亲：快走。\n场景：家里\n母亲：回来。\n场景：山上\n小满：好。',shotCount:2});
+assert.equal(cross.shots.length,3);
+assert.ok(cross.shots.every(s=>!s.visual.includes('反打')));
+const local=await breakdownScript({...options,shotCount:4,targetDurationSec:120});
+assert.equal(local.shots.length,8);
+assert.equal(local.totalDurationSec,120);
+assert.ok(local.shots.every(s=>s.duration<=15));
+const a={...father,duration:45};
+const b={...changed,id:'second',duration:8};
+const split=splitForModel([a,b],15);
+assert.deepEqual(split.map(s=>s.duration),[15,15,15,8]);
+assert.deepEqual(split.slice(0,3).flatMap(voiceLines),voiceLines(father));
+assert.equal(new Set(split.map(s=>s.id)).size,4);
+assert.equal(splitForModel([a,b],45)[0].duration,45);
+const sentence='你下车后记得给我打个电话。'.repeat(12);
+const long={...a,dialogueAudio:'父亲：'+sentence};
+const lines=splitForModel([long],15).flatMap(voiceLines);
+assert.equal(lines.map(l=>l.text).join(''),sentence);
+assert.ok(lines.every(l=>l.actor==='父亲'));
+const scripts=['a','b'].map(id=>({id,scriptData:{shots:[a]}}));
+assert.equal(sourceScript(scripts,{scriptOwner:'b'},[]).id,'b');
+assert.equal(sourceScript(scripts,{id:'editor'},[]),undefined);
+assert.equal(sourceScript([scripts[0]],{scriptOwner:'b'},[]),undefined);
+const llmConfig={enabled:true,baseUrl:'https://example.invalid/v1',apiKey:'fixture',model:'fixture'};
+const reply=payload=>async()=>Response.json({choices:[{message:{content:JSON.stringify(payload)}}]});
+for(const count of [5,6]){
+ global.fetch=reply({shots:Array.from({length:count},(_,i)=>({visual:'示例'+i,duration:12}))});
+ const result=await breakdownScript({...options,llmConfig});
+ assert.equal(result.totalDurationSec,30);
+ assert.equal(result.shots.length,6);
+ assert.equal(result.shots.filter(s=>s.repairNeeded).length,6-count);
+ assert.equal(result.shots[count-1].visual,'示例'+(count-1));
+}
+global.fetch=reply({operation:'patch_shots',patches:[{shotNumber:1,duration:45}],reply:'修改时长'});
+for(const maxSeconds of [15,45]){
+ const result=await runStoryboardAgent({message:'调整第一镜时长',llmConfig,shots:[a],maxSeconds});
+ assert.equal(result.patches[0].duration,maxSeconds);
+}
+const persistPath=join(mkdtempSync(join(tmpdir(),'qiyu-story-test-')),'queue.json');
+const q=Object.assign(Object.create(QueueManager.prototype),{persistPath,
+ jobs:[{id:'next',chainId:'chain',status:'failed',spec:{dependsOnNodeIds:['done']}}],
+ chainOutputs:new Map([['chain:done',{kind:'image',url:'ref.png'}]]),serializeJob:j=>j});
+q.saveState();
+assert.equal(JSON.parse(readFileSync(persistPath)).chainOutputs['chain:done'].url,'ref.png');
+q.jobs[0].status='completed';
+q.saveState();
+assert.equal(q.chainOutputs.size,0);
+console.log('Story review regression passed');

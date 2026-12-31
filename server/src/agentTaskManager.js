@@ -39,9 +39,9 @@ export class AgentTaskManager {
     try {
       if (!fs.existsSync(this.persistPath)) return;
       const raw = JSON.parse(fs.readFileSync(this.persistPath, 'utf8'));
-      if (!Array.isArray(raw?.tasks)) return;
+      if (!Array.isArray(raw?.tasks) || raw.tasks.some(t => !t || typeof t.id !== 'string')) throw Error('invalid tasks');
       const now = Date.now();
-      this.tasks = raw.tasks.slice(0, MAX_STORED_TASKS).map((t) => {
+      this.tasks = raw.tasks.filter((t,i) => i < MAX_STORED_TASKS || t.status === 'running').map((t) => {
         if (t && t.status === 'running') {
           return {
             ...t,
@@ -55,10 +55,12 @@ export class AgentTaskManager {
       });
     } catch {
       this.tasks = [];
+      this.journalError = '创作Agent任务记录损坏，已保留原文件，请先恢复任务记录';
     }
   }
 
-  saveDisk() {
+  saveDisk(required = false) {
+    if (this.journalError) throw Error(this.journalError);
     try {
       fs.mkdirSync(this.dataDir, { recursive: true });
       const snapshot = {
@@ -68,8 +70,9 @@ export class AgentTaskManager {
       const tmp = `${this.persistPath}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(snapshot, null, 2), 'utf8');
       fs.renameSync(tmp, this.persistPath);
-    } catch {
-      // non-fatal
+    } catch (error) {
+      if (required) throw Error('创作Agent任务未提交，请检查磁盘空间及任务记录写入权限', { cause:error });
+      console.warn('[Agent] 任务状态仅在本次运行中可用，写入记录失败', error.code || '');
     }
   }
 
@@ -120,6 +123,10 @@ export class AgentTaskManager {
   }
 
   startTask({ sessionId = '', userMessageId = '', promptPreview = '', runner }) {
+    if (sessionId && userMessageId) {
+      const existing = this.tasks.find(t => t.status === 'running' && t.sessionId === String(sessionId) && t.userMessageId === String(userMessageId));
+      if (existing) return serializeTask(existing);
+    }
     const now = Date.now();
     const task = {
       id: `agt-${uuidv4().slice(0, 8)}`,
@@ -138,15 +145,18 @@ export class AgentTaskManager {
       finishedAt: null,
     };
 
-    this.tasks.unshift(task);
+    const previous = this.tasks;
+    this.tasks = [task,...previous];
     if (this.tasks.length > MAX_STORED_TASKS) {
       this.tasks = this.tasks.filter((t,i)=>i<MAX_STORED_TASKS||t.status==='running');
     }
 
+    try { this.saveDisk(true); }
+    catch (error) { this.tasks = previous; throw error; }
+
     const controller = new AbortController();
     this.controllers.set(task.id, controller);
     this.subscribers.set(task.id, new Set());
-    this.saveDisk();
 
     const onEvent = (ev) => {
       if (!ev || typeof ev !== 'object') return;
@@ -158,7 +168,7 @@ export class AgentTaskManager {
         this.broadcast(task.id, { type: 'status', taskId: task.id, text: ev.text });
       } else if (ev.type === 'thinking_delta' && typeof ev.delta === 'string') {
         if (task.thinking.length < MAX_THINKING_CHARS) {
-          task.thinking += ev.delta;
+          task.thinking += ev.delta.slice(0, MAX_THINKING_CHARS - task.thinking.length);
         }
         this.broadcast(task.id, { type: 'thinking_delta', taskId: task.id, delta: ev.delta });
       } else if (ev.type === 'progress') {

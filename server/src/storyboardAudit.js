@@ -52,7 +52,8 @@ function extractVisualSection(h3Prompt = '') {
   return body.replace(/integrated_multimodal_description\s*:/i, '').trim();
 }
 
-export function auditStoryboardForH3({ shots = [], bible = null } = {}) {
+import {storyUnits,speaker} from './storyBeats.js';
+export function auditStoryboardForH3({ shots = [], bible = null, story='' } = {}) {
   const list = Array.isArray(shots) ? shots : [];
   if (list.length === 0) {
     return {
@@ -175,7 +176,9 @@ export function auditStoryboardForH3({ shots = [], bible = null } = {}) {
     const matchedBibleChar = bibleChars.find(
       (c) => c?.name && String(c.name).trim().length >= 1 && shotCharText.includes(String(c.name).trim().toLowerCase())
     );
-    const needsAnchor = mode === 'ref2va' || Boolean(matchedBibleChar);
+    const hasExplicitChar = Boolean(String(shot?.character || '').trim());
+    const isSceneOnly = !hasExplicitChar && !matchedBibleChar && Boolean(String(shot?.location || '').trim());
+    const needsAnchor = (mode === 'ref2va' && !isSceneOnly) || Boolean(matchedBibleChar);
     if (needsAnchor && picTags.length === 0) {
       const expectedSlot = matchedBibleChar?.slot ? `<Picture ${matchedBibleChar.slot}>` : '<Picture 1>';
       pushIssue({
@@ -270,6 +273,50 @@ export function auditStoryboardForH3({ shots = [], bible = null } = {}) {
   });
   flushRun(list.length);
 
+  const clean=s=>String(s||'').replace(/[\s，、。！？，,.!？“”:：]/gu,'');
+  const visuals=new Map();
+  const dialogueByActor=new Map();
+  for(const shot of list){
+    for(const line of String(shot?.dialogueAudio||'').split(/\n|[；;](?=[^：:；;]{1,12}[：:])/)){
+      const actor=speaker(line);
+      if(actor)dialogueByActor.set(actor,(dialogueByActor.get(actor)||'')+clean(line.replace(/^[^:：]+[:：]/,'')));
+    }
+  }
+  list.forEach((s,i)=>{
+    if(!s)return;
+    const n=s.shotNumber||i+1;
+    const warn=(rule,title,detail,suggestion,penalty=8)=>pushIssue({shotNumber:n,rule,title,detail,suggestion,severity:'warn',penalty});
+    const v=clean(s.visual);
+    if(v&&visuals.has(v))warn('duplicate','画面重复','与第 '+visuals.get(v)+' 镜相同','改为听者反应、道具或后续动作');
+    if(v)visuals.set(v,n);
+    if(s.repairNeeded)warn('repair','待复核补镜','模型未提供此镜','单独精修或确认补镜');
+    if(s.suggestion&&i&&s.sourceText===list[i-1].sourceText)warn('added','导演补写','与上一镜来自同一句原文','确认是否保留补充动作',3);
+    const lines=String(s.dialogueAudio||'').split(/\n/);
+    const words=lines.filter(t=>speaker(t)||/^(旁白|解说|口播)[：:]/.test(t)).map(t=>t.replace(/^[^:：]+[:：]/,'')).join('');
+    if(clean(words).length>5*s.duration)warn('speech','对白可能说不完','按每秒约 5 字估算需 '+Math.ceil(clean(words).length/5)+' 秒','试读后拆句或延长镜头');
+    for(const role of new Set(lines.map(speaker).filter(Boolean))){
+      if(!s.character?.includes(role)||!bibleChars.some(c=>c.name===role))warn('speaker','核对说话人',role+' 未绑定到本镜和角色表','检查角色或标明画外音');
+    }
+    if(s.location?.includes('→'))warn('scene','同镜跨场','镜头包含多个地点','按场次拆分');
+  });
+  if(typeof story==='string'&&story.trim()){
+    for(const u of storyUnits(story)){
+      const actor=speaker(u.text);
+      if(!actor)continue;
+      const text=clean(u.text.replace(/^[^:：]+[:：]/,''));
+      const spoken=dialogueByActor.get(actor)||'';
+      const pos=spoken.indexOf(text);
+      if(pos>=0){
+        dialogueByActor.set(actor,spoken.slice(0,pos)+'\n'+spoken.slice(pos+text.length));
+        continue;
+      }
+      const matches=list.filter(s=>s&&(s.sourceLine===u.lineNo||s.sourceText?.includes(u.text)));
+      const shot=matches.find(s=>String(s.dialogueAudio||'').includes(actor))||matches[0]||
+        list.find(s=>s?.character?.includes(actor)&&(!u.scene||s.location===u.scene));
+      pushIssue({shotNumbers:shot?[shot.shotNumber||list.indexOf(shot)+1]:[],rule:'coverage',severity:'warn',penalty:12,
+        title:'原文对白待核对',detail:'原文第 '+u.lineNo+' 行未原样匹配 · '+u.text.slice(0,60),suggestion:'对照原文补回或确认改写'});
+    }
+  }
   // Score calculation
   const totalPenalty = issues.reduce((acc, it) => acc + (Number(it.penalty) || 0), 0);
   const score = Math.max(0, Math.min(100, Math.round(100 - totalPenalty)));

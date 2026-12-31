@@ -1,3 +1,5 @@
+import {RenderDetails,taskPercent} from './RenderDetails';
+import { openHub } from '../services/workflowHub';
 import {previewUrl} from './PreviewTile'
 import { PreviewFrame } from './LocalStudio';
 import React, { useEffect, useRef, useState } from 'react';
@@ -30,13 +32,15 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import type { CanvasNode } from '../types/canvas';
-import { useStudioStore } from '../store/studioStore';
+import { useStudioStore,assertSameNode } from '../store/studioStore';
+import { audioFormat,previewPeaks } from '../utils/audioInfo';
 import { NewBadge } from './NewBadge';
 import { api } from '../services/api';
 import { formatElapsedClock, formatElapsedZh } from '../utils/timeFormat';
 
-interface Props {
+export interface NodeCardProps {
   node: CanvasNode;
+  zoom: number;
   selected: boolean;
   isConnectSource: boolean;
   isWireDragging?: boolean;
@@ -59,8 +63,9 @@ const TITLE_ICONS: Record<string, React.ComponentType<{ className?: string }>> =
   lora: Sliders,
 };
 
-export const NodeCard: React.FC<Props> = ({
+export const NodeCard: React.FC<NodeCardProps> = ({
   node,
+  zoom,
   selected,
   isConnectSource,
   isWireDragging = false,
@@ -87,9 +92,23 @@ export const NodeCard: React.FC<Props> = ({
   const agentPickMode = useStudioStore((s) => s.agentPickMode);
   const isPickedForAgent = useStudioStore((s) => s.agentAttachedNodeIds.includes(node.id));
   const hardware = useStudioStore((s) => s.hardware);
+  const customWorkflows = useStudioStore((s) => s.customWorkflows);
+  const mediaApiConfig = useStudioStore((s) => s.mediaApiConfig);
   const refreshComfy = useStudioStore((s) => s.refreshComfy);
   const pushToast = useStudioStore((s) => s.pushToast);
   const [reversingPrompt, setReversingPrompt] = useState(false);
+
+  const customWf = node.modelPreset?.startsWith('custom:')
+    ? customWorkflows.find((w) => w.presetId === node.modelPreset)
+    : undefined;
+  const apiModelLabel = React.useMemo(() => {
+    if (!node.modelPreset?.startsWith('api:')) return '';
+    const [, providerId, ...rest] = node.modelPreset.split(':');
+    const modelId = rest.join(':');
+    const prov = mediaApiConfig?.providers?.find((p) => p.id === providerId);
+    const list = node.kind === 'video' ? prov?.videoModels : prov?.imageModels;
+    return list?.find((m) => m.id === modelId)?.label || modelId || '商业 API 模型';
+  }, [node.modelPreset, node.kind, mediaApiConfig]);
   const [uploadingLora, setUploadingLora] = useState(false);
   const [hovered, setHovered] = useState(false);
   const [editingTitle, setEditingTitle] = useState(false);
@@ -100,6 +119,10 @@ export const NodeCard: React.FC<Props> = ({
   const [videoFullscreen, setVideoFullscreen] = useState(false);
   const [videoTime, setVideoTime] = useState(0);
   const [videoDuration, setVideoDuration] = useState(node.duration || 0);
+  const progressJob = useStudioStore(s=>node.status==='running' && node.activeJobId ?
+    s.queueJobs.find(j=>j.id===node.activeJobId && j.status==='running' &&
+      (!j.projectId||j.projectId===s.projectId)&&(!j.canvasId||j.canvasId===s.activeCanvasId)&&(!j.nodeId||j.nodeId===node.id)) : undefined);
+  const percentLabel = taskPercent(progressJob,node.progress,node.indeterminate);
   const [runElapsedSec, setRunElapsedSec] = useState(0);
   const runStartFallbackRef = useRef<number | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -130,6 +153,7 @@ export const NodeCard: React.FC<Props> = ({
   }, [node.status, node.renderStartedAt]);
 
   useEffect(() => {
+    if (node.kind!=='video'||!node.mediaUrl)return;
     const syncFullscreen = () => {
       const fsEl =
         document.fullscreenElement ||
@@ -151,7 +175,9 @@ export const NodeCard: React.FC<Props> = ({
       document.removeEventListener('fullscreenchange', syncFullscreen);
       document.removeEventListener('webkitfullscreenchange', syncFullscreen);
     };
-  }, []);
+  }, [node.kind,node.mediaUrl]);
+
+  useEffect(()=>()=>{if(hoverTimerRef.current!==null)window.clearTimeout(hoverTimerRef.current)},[]);
 
   const enterHover = () => {
     if (hoverTimerRef.current) {
@@ -212,6 +238,7 @@ export const NodeCard: React.FC<Props> = ({
     setReversingPrompt(true);
     try {
       const res = await api.reversePromptImage(imageUrl);
+      assertSameNode(node);
       const textOut = res.prompt || '';
       if (targetTextNodeId) {
         updateNode(targetTextNodeId, { text: textOut });
@@ -279,7 +306,7 @@ export const NodeCard: React.FC<Props> = ({
         {node.status === 'running' && (
           <span className="flex items-center gap-1 text-[10.5px] tabular-nums text-sky-300">
             <Loader2 className="h-3 w-3 animate-spin" />
-            {node.progress || 0}% · {formatElapsedClock(runElapsedSec)}
+            {percentLabel} · {formatElapsedClock(runElapsedSec)}
           </span>
         )}
         {node.status === 'completed' && (
@@ -508,6 +535,17 @@ export const NodeCard: React.FC<Props> = ({
                 <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-2xl border border-white/[0.06] bg-white/[0.03] text-zinc-500">
                   <Play className="h-4 w-4" />
                 </div>
+                {node.videoMode?.startsWith('upscale_') ? (
+                  <div className="space-y-1">
+                    <div className="text-sm text-zinc-200">视频超分 · {node.videoMode==='upscale_relayvsr'?2:node.advanced?.upscaleScale||2}×</div>
+                    <div className="text-xs text-zinc-400">处理完整原片，自动分段合并</div>
+                  </div>
+                ) : <>
+                {customWf && (
+                  <div className="mb-1.5 rounded-full border border-sky-400/25 bg-sky-500/10 px-2.5 py-0.5 text-[11px] text-sky-200">
+                    自定义工作流 · {customWf.label}
+                  </div>
+                )}
                 <div className="text-[11.5px] text-zinc-500">试试：</div>
                 <div className="mt-2 flex flex-wrap items-center justify-center gap-1.5">
                   <button
@@ -540,6 +578,7 @@ export const NodeCard: React.FC<Props> = ({
                     {node.prompt}
                   </div>
                 )}
+                </>}
               </div>
             )}
           </div>
@@ -620,6 +659,7 @@ export const NodeCard: React.FC<Props> = ({
                       <Columns2 className="h-2.5 w-2.5" /> 对比原图
                     </button>
                   )}
+                  {/\.png(?:$|[?#])/i.test(node.mediaUrl)&&<button type="button" title="提取 PNG 工作流并创建新节点" onClick={e=>{e.stopPropagation();openHub({url:node.mediaUrl,label:node.title})}} className="rounded-md border border-white/15 bg-black/70 px-2 py-0.5 text-[10px] text-zinc-200 hover:text-sky-300">工作流</button>}
                   <button
                     type="button"
                     disabled={reversingPrompt}
@@ -671,10 +711,39 @@ export const NodeCard: React.FC<Props> = ({
                   <ImageIcon className="h-4 w-4" />
                 </div>
                 <div className="text-[12px] text-zinc-300">
-                  {node.imageMode?.startsWith('upscale_') ? '图片超分' : node.modelPreset?.startsWith('moss') ? 'MOSS Image 生图节点' : 'MiniMax H3 Image 锚点图'}
+                  {node.imageMode?.startsWith('upscale_')
+                    ? '图片超分'
+                    : customWf
+                      ? customWf.label
+                      : node.modelPreset?.startsWith('custom:')
+                        ? node.title || '自定义图片工作流'
+                        : node.modelPreset?.startsWith('api:')
+                          ? apiModelLabel
+                          : node.modelPreset === 'qwen-image'
+                            ? 'Qwen-Image 官方生图'
+                            : node.modelPreset === 'z-image'
+                              ? 'Z-Image 官方极速生图'
+                              : node.modelPreset === 'anima'
+                                ? 'Anima 官方动漫生图'
+                                : node.modelPreset?.startsWith('moss')
+                                  ? 'MOSS Image 官方生图'
+                                  : 'MiniMax H3 Image 官方生图'}
                 </div>
                 <div className="mt-1 line-clamp-2 text-[11px] text-zinc-500">
-                  {node.imageMode?.startsWith('upscale_') ? '连接源图，选择 2× 或 4× 后开始超分' : node.prompt || '支持 MOSS / H3 Image 文生图与图生图编辑'}
+                  {node.imageMode?.startsWith('upscale_')
+                    ? '连接源图，选择 2× 或 4× 后开始超分'
+                    : node.prompt ||
+                      (customWf || node.modelPreset?.startsWith('custom:')
+                        ? customWf?.desc || '自定义 ComfyUI 生图工作流 · 在下方输入提示词生成'
+                        : node.modelPreset?.startsWith('api:')
+                          ? '商业 API 生图节点 · 在下方输入提示词或连接参考图'
+                          : node.modelPreset === 'qwen-image'
+                            ? '官方 Qwen-Image 2512 · 精准中文文字渲染与高写实构图'
+                            : node.modelPreset === 'z-image'
+                              ? '官方 Z-Image Turbo · 8 步极速高画质出图'
+                              : node.modelPreset === 'anima'
+                                ? '官方 Anima Base v1.0 · 二次元动漫与插画生图'
+                                : '支持 MOSS / H3 / Qwen-Image / Z-Image / Anima 官方生图')}
                 </div>
               </div>
             )}
@@ -1086,13 +1155,14 @@ export const NodeCard: React.FC<Props> = ({
                 onClick={() => setExpandedPanelNode(node.id)}
                 className="shrink-0 rounded-md bg-white/[0.07] px-2 py-0.5 text-[10.5px] text-zinc-200 hover:bg-white/[0.14]"
               >
-                波形/裁剪
+                配音与裁剪
               </button>
             </div>
 
             {/* Mini waveform */}
             <div className="my-2 flex h-12 items-end gap-[2px] rounded-lg bg-black/30 px-2 py-1.5">
-              {(node.audioData?.peaks?.length ? node.audioData.peaks.slice(0, 48) : Array.from({ length: 48 }, (_, i) => 0.16 + 0.45 * Math.abs(Math.sin(i * 0.35)))).map((p, idx) => (
+              {!node.audioData?.peaks?.length&&<span className="m-auto text-[11px] text-zinc-500">{node.audioData?.url?'波形暂不可用':'等待音频'}</span>}
+              {previewPeaks(node.audioData?.peaks).map((p, idx) => (
                 <div
                   key={idx}
                   style={{ height: `${Math.max(12, Math.round(p * 100))}%` }}
@@ -1102,7 +1172,7 @@ export const NodeCard: React.FC<Props> = ({
             </div>
 
             <div className="flex items-center justify-between text-[10.5px] text-zinc-500">
-              <span>{node.audioData?.sampleRate || 32000} Hz · Stereo</span>
+              <span>{audioFormat(node.audioData)}</span>
               <span>{node.audioData?.duration ? `${node.audioData.duration.toFixed(1)}s` : '支持 H3 提取 / 上传'}</span>
             </div>
           </div>
@@ -1122,6 +1192,7 @@ export const NodeCard: React.FC<Props> = ({
                 try {
                   const { skill } = await api.uploadPromptSkill(f);
                   await refreshPromptSkills();
+                  assertSameNode(node);
                   updateNode(node.id, {
                     title: `Skill · ${skill.name.slice(0, 14)}`,
                     skillData: {
@@ -1275,6 +1346,7 @@ export const NodeCard: React.FC<Props> = ({
                     pushToast(`正在导入 LoRA「${f.name}」至本地 ComfyUI LoRA 目录…`, 'info');
                     const res = await api.uploadLora(f);
                     await refreshComfy();
+                    assertSameNode(node);
                     const shortName = fmtLabel(res.loraName).slice(0, 16);
                     updateNode(node.id, {
                       title: `LoRA · ${shortName}`,
@@ -1446,17 +1518,18 @@ export const NodeCard: React.FC<Props> = ({
         {/* Live Running Overlay with Stage Status & Interrupt Button */}
         {(node.status === 'running' || node.status === 'queued') && (
           <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-black/[0.68] px-4 text-center backdrop-blur-[3px]">
-            {node.status==="running"&&<PreviewFrame id={node.id}/>}
-            <Sparkles className="mb-2 h-5 w-5 animate-pulse text-sky-400" />
-            <div className="text-[12px] font-medium text-white">{node.statusMessage || '本地渲染中…'}</div>
+            {progressJob?.engineType==='comfy'&&<PreviewFrame key={progressJob.id} id={node.id} jobId={progressJob.id}/>}
+            {node.height>=190 && <Sparkles className="mb-2 h-5 w-5 animate-pulse text-sky-400" />}
+            <div className="max-w-full truncate text-[12px] font-medium text-white" title={node.statusMessage}>{node.statusMessage || (node.status==='queued'?'排队中…':'等待引擎回报…')}</div>
             {node.status === 'running' && (
               <div className="mt-1 text-[11px] font-mono tabular-nums text-sky-300/95">
-                {node.progress || 0}% · 已耗时 {formatElapsedClock(runElapsedSec)}
+                {percentLabel} · 已耗时 {formatElapsedClock(runElapsedSec)}
               </div>
             )}
-            <div className="mt-2 h-1.5 w-44 overflow-hidden rounded-full bg-white/15">
+            {node.height>=145 && <RenderDetails job={progressJob}/>}
+            <div className="mt-2 h-1.5 w-44 max-w-full shrink-0 overflow-hidden rounded-full bg-white/15">
               <div
-                style={{ width: `${Math.max(8, node.progress || 10)}%` }}
+                style={{ opacity:node.indeterminate || node.status==='queued' ? 0 : 1, width: `${node.progress || 0}%` }}
                 className="h-full rounded-full bg-gradient-to-r from-sky-400 to-white transition-all duration-300"
               />
             </div>
@@ -1475,69 +1548,53 @@ export const NodeCard: React.FC<Props> = ({
         )}
       </div>
 
-      {/* Seamless Hover-Bridge Corridor + External Left `+` Port (Zero Dead-Zone!) */}
-      <div
-        onMouseEnter={enterHover}
-        onMouseLeave={leaveHover}
-        style={{ top: 24, height: node.height }}
-        className={`absolute -left-11 flex w-11 items-center justify-start pl-1.5 ${
-          showPorts ? 'pointer-events-auto' : 'pointer-events-none'
-        }`}
-      >
-        <button
-          type="button"
-          title="点击添加上游上下文，或拖拽连线"
-          onMouseDown={(e) => {
-            e.stopPropagation();
-            onStartDragPort(e, node, 'left');
-          }}
-          onClick={(e) => {
-            e.stopPropagation();
-            onClickPort(e, node, 'left');
-          }}
-          className={`flex h-7 w-7 items-center justify-center rounded-full border shadow-lg transition-all hover:scale-110 hover:border-sky-400/80 hover:bg-[#2a2d36] hover:text-white ${
-            isWireDragging
-              ? 'border-sky-400/70 bg-sky-500/20 text-sky-200 scale-105 opacity-100'
-              : showPorts
-                ? 'border-white/[0.18] bg-[#222225] text-zinc-300 opacity-100 scale-100'
-                : 'border-white/[0.16] bg-[#222225] text-zinc-300 opacity-0 scale-90 pointer-events-none'
-          }`}
-        >
-          <Plus className="h-3.5 w-3.5 stroke-[2]" />
-        </button>
-      </div>
-
-      {/* Seamless Hover-Bridge Corridor + External Right `+` Port (Zero Dead-Zone!) */}
-      <div
-        onMouseEnter={enterHover}
-        onMouseLeave={leaveHover}
-        style={{ top: 24, height: node.height }}
-        className={`absolute -right-11 flex w-11 items-center justify-end pr-1.5 ${
-          showPorts ? 'pointer-events-auto' : 'pointer-events-none'
-        }`}
-      >
-        <button
-          type="button"
-          title="点击创建下游节点，或拖拽连线至目标节点"
-          onMouseDown={(e) => {
-            e.stopPropagation();
-            onStartDragPort(e, node, 'right');
-          }}
-          onClick={(e) => {
-            e.stopPropagation();
-            onClickPort(e, node, 'right');
-          }}
-          className={`flex h-7 w-7 items-center justify-center rounded-full border shadow-lg transition-all hover:scale-110 hover:border-sky-400/80 hover:bg-[#2a2d36] hover:text-white ${
-            isWireDragging
-              ? 'border-sky-400/70 bg-sky-500/20 text-sky-200 scale-105 opacity-100'
-              : showPorts
-                ? 'border-white/[0.18] bg-[#222225] text-zinc-300 opacity-100 scale-100'
-                : 'border-white/[0.16] bg-[#222225] text-zinc-300 opacity-0 scale-90 pointer-events-none'
-          }`}
-        >
-          <Plus className="h-3.5 w-3.5 stroke-[2]" />
-        </button>
-      </div>
+      <NodePorts node={node} zoom={zoom} visible={showPorts} isWireDragging={isWireDragging}
+        onStartDragPort={onStartDragPort} onClickPort={onClickPort} />
     </div>
   );
 };
+
+type PortProps = Pick<NodeCardProps, 'node' | 'zoom' | 'isWireDragging' | 'onStartDragPort' | 'onClickPort'> & { visible: boolean };
+
+export function NodePorts({ node, zoom, visible, isWireDragging, onStartDragPort, onClickPort }: PortProps) {
+  // Preserve a usable screen-space target even in the zoomed-out overview.
+  const size = Math.max(28, 24 / zoom);
+  const gap = Math.max(10, 5 / zoom);
+  return <>{(['left', 'right'] as const).map(side => (
+    <div
+      key={side}
+      className={`absolute z-10 flex items-center ${side === 'left' ? 'justify-start' : 'justify-end'} ${visible ? '' : 'pointer-events-none'}`}
+      style={{
+        // Include the gap in the hover area. Align the button with the wire, not the thumbnail title.
+        top: 24 + node.height / 2, transform: 'translateY(-50%)',
+        height: Math.max(size, node.height - 48), width: size + gap + 1,
+        [side === 'left' ? 'right' : 'left']: 'calc(100% - 1px)',
+      }}
+    >
+      <button
+        type="button"
+        title={side === 'left' ? '点击添加上游上下文，或拖拽连线' : '点击创建下游节点，或拖拽连线至目标节点'}
+        aria-label={side === 'left' ? '添加上游节点' : '添加下游节点'}
+        style={{ width: size, height: size }}
+        onMouseDown={e => {
+          e.stopPropagation();
+          if (e.button === 0) onStartDragPort(e, node, side);
+        }}
+        onClick={e => {
+          e.stopPropagation();
+          onClickPort(e, node, side);
+        }}
+        onDoubleClick={e => e.stopPropagation()}
+        className={`flex shrink-0 items-center justify-center rounded-full border shadow-lg transition-all hover:scale-110 hover:border-sky-400/80 hover:bg-[#2a2d36] hover:text-white ${
+          isWireDragging
+            ? 'border-sky-400/70 bg-sky-500/20 text-sky-200 scale-105'
+            : visible
+              ? 'border-white/[0.18] bg-[#222225] text-zinc-300'
+              : 'border-white/[0.16] bg-[#222225] text-zinc-300 opacity-0 scale-90 pointer-events-none focus-visible:opacity-100'
+        }`}
+      >
+        <Plus size={size / 2} />
+      </button>
+    </div>
+  ))}</>;
+}

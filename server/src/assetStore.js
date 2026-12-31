@@ -1,6 +1,19 @@
+import { advertisedLimit, videoEntry, videoCapabilities, imageCapabilities } from './modelDuration.js';
+import { projectCard, updateProject } from './projectCatalog.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { v4 as uuidv4 } from 'uuid';
+
+// Never reuse a saved channel's credentials or custom headers on another origin.
+export function guardProviderChange(prev, input) {
+  if (!prev?.baseUrl || input.baseUrl == null) return false;
+  const value = String(input.baseUrl).trim();
+  if (value===prev.baseUrl) return false;
+  if (!URL.canParse(value)) throw Error('请填写完整的 API 地址');
+  if (URL.canParse(prev.baseUrl) && new URL(prev.baseUrl).origin === new URL(value).origin) return false;
+  if (prev.apiKey && !input.clearApiKey && !input.apiKey?.trim()) throw Error('渠道地址已更换，请填写新站的 API Key，不会沿用旧站密钥');
+  return true;
+}
 
 export class AssetStore {
   constructor(dataDir) {
@@ -10,6 +23,7 @@ export class AssetStore {
     this.autosavesDir = path.join(dataDir, 'autosaves');
     this.dbPath = path.join(dataDir, 'db.json');
     this.autosaveSeq = 0;
+    this.snapshotMeta = new Map();
 
     fs.mkdirSync(this.mediaDir, { recursive: true });
     fs.mkdirSync(this.exportsDir, { recursive: true });
@@ -24,7 +38,11 @@ export class AssetStore {
   load() {
     if (fs.existsSync(this.dbPath)) {
       try {
-        return JSON.parse(fs.readFileSync(this.dbPath, 'utf8').replace(/^\uFEFF/, ''));
+        const db = JSON.parse(fs.readFileSync(this.dbPath, 'utf8').replace(/^\uFEFF/, ''));
+        if (!db || Array.isArray(db) || typeof db !== 'object' ||
+            ['assets','characters','skills','otherProjects','projectTrash','assetTrash','deletedSampleUrls']
+              .some(key => db[key] != null && !Array.isArray(db[key]))) throw Error('工程数据库结构不完整');
+        return { assets: [], characters: [], ...db };
       } catch {
         throw new Error('无法读取工程数据库，已停止写入以保留原文件：' + this.dbPath);
       }
@@ -57,8 +75,21 @@ export class AssetStore {
 
   save() {
     const tmp = this.dbPath + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(this.db, null, 2), 'utf8');
-    fs.renameSync(tmp, this.dbPath);
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(this.db, null, 2), 'utf8');
+      fs.renameSync(tmp, this.dbPath);
+    } catch (error) {
+      if (error.code === 'ENOSPC') throw Error('磁盘空间不足，未保存更改', {cause:error});
+      throw error;
+    }
+  }
+
+  // Use copy-on-write for every changed field, including nested collections.
+  commitFields(patch) {
+    const previous = this.db;
+    this.db = {...previous, ...patch};
+    try { this.save(); }
+    catch (error) { this.db = previous; throw error; }
   }
 
   seedExistingMiniMaxSamples() {
@@ -134,16 +165,24 @@ export class AssetStore {
   }
 
   addAsset(asset) {
-    const entry = {
-      id: asset.id || `asset-${uuidv4().slice(0, 8)}`,
-      createdAt: new Date().toISOString(),
-      ...asset,
-      projectId:asset.projectId||this.currentProjectId(),
-      projectName: asset.projectName || this.db.project?.projectName || this.db.project?.name || '未命名项目',
-    };
-    this.db.assets.unshift(entry);
-    this.save();
-    return entry;
+    return this.addAssets([asset])[0];
+  }
+
+  addAssets(assets) {
+    const entries = assets.map(asset => {
+      const projectId = asset.projectId || this.currentProjectId();
+      const owner = projectId === this.currentProjectId() ? this.db.project :
+        this.db.otherProjects?.find(p => p.projectId === projectId) || this.db.projectTrash?.find(p => p.projectId === projectId);
+      return {
+        createdAt: new Date().toISOString(),
+        ...asset,
+        id: asset.id || 'asset-' + uuidv4().slice(0, 8),
+        projectId,
+        projectName: asset.projectName || owner?.projectName || owner?.name || '未命名项目',
+      };
+    });
+    if (entries.length) this.commitFields({assets:[...entries].reverse().concat(this.db.assets)});
+    return entries;
   }
 
   listAssets(type) {
@@ -157,24 +196,30 @@ export class AssetStore {
   toggleAssetSaved(id, saved) {
     const item = this.db.assets.find((a) => a.id === id);
     if (!item) return null;
-    item.saved = saved !== undefined ? Boolean(saved) : !item.saved;
-    this.save();
-    return item;
+    const updated = {...item, saved: saved !== undefined ? Boolean(saved) : !item.saved};
+    this.commitFields({assets: this.db.assets.map(a => a === item ? updated : a)});
+    return updated;
   }
 
   deleteAsset(id) {
-    const idx = this.db.assets.findIndex((a) => a.id === id);
-    if (idx < 0) return null;
-    const [removed] = this.db.assets.splice(idx, 1);
-    this.db.assetTrash=[removed,...(this.db.assetTrash||[])].slice(0,500);
-    if (removed.url && removed.url.startsWith('/media/sample_')) {
-      if (!Array.isArray(this.db.deletedSampleUrls)) this.db.deletedSampleUrls = [];
-      if (!this.db.deletedSampleUrls.includes(removed.url)) {
-        this.db.deletedSampleUrls.push(removed.url);
-      }
-    }
-    this.save();
-    // Canvases and snapshots may still reference this file after removing its library entry.
+    if (!this.db.assets.some(a => a.id === id)) return null;
+    return this.deleteAssets([id])[0];
+  }
+
+  deleteAssets(ids) {
+    if (!Array.isArray(ids) || !ids.length || ids.some(id => typeof id !== 'string' || !id))
+      throw Error('请重新选择资产');
+    const selected = new Set(ids);
+    const removed = this.db.assets.filter(a => selected.has(a.id));
+    if (removed.length !== selected.size) throw Error('资产列表已变化，请刷新后重试');
+    const deleted = new Set(this.db.deletedSampleUrls || []);
+    for (const a of removed) if (a.url?.startsWith('/media/sample_')) deleted.add(a.url);
+    this.commitFields({
+      assets: this.db.assets.filter(a => !selected.has(a.id)),
+      assetTrash: removed.concat(this.db.assetTrash || []).slice(0,500),
+      deletedSampleUrls: [...deleted],
+    });
+    // Keep files referenced by other projects and autosaves.
     return removed;
   }
 
@@ -191,8 +236,7 @@ export class AssetStore {
       ids.add(id);
     }
     if (additions.length) {
-      this.db.assets = [...additions, ...this.db.assets];
-      this.save();
+      this.commitFields({assets: [...additions, ...this.db.assets]});
     }
   }
 
@@ -201,7 +245,6 @@ export class AssetStore {
   }
 
   upsertSkill(skill) {
-    if (!Array.isArray(this.db.skills)) this.db.skills = [];
     const id = skill.id || `skill-${uuidv4().slice(0, 8)}`;
     const entry = {
       id,
@@ -212,15 +255,15 @@ export class AssetStore {
       createdAt: skill.createdAt || new Date().toISOString(),
     };
     const idx = this.db.skills.findIndex((s) => s.id === id);
-    if (idx >= 0) this.db.skills[idx] = entry;
-    else this.db.skills.unshift(entry);
-    this.save();
+    const next = this.db.skills.slice();
+    if (idx >= 0) next[idx] = entry;
+    else next.unshift(entry);
+    this.commitFields({skills:next});
     return entry;
   }
 
   deleteSkill(id) {
-    this.db.skills = (this.db.skills || []).filter((s) => s.id !== id);
-    this.save();
+    this.commitFields({skills:this.db.skills.filter((s) => s.id !== id)});
   }
 
   listCharacters() {
@@ -231,19 +274,19 @@ export class AssetStore {
     const id = char.id || `char-${uuidv4().slice(0, 8)}`;
     const entry = { ...char, id };
     const idx = this.db.characters.findIndex((c) => c.id === id);
-    if (idx >= 0) this.db.characters[idx] = entry;
-    else this.db.characters.unshift(entry);
-    this.save();
+    const next = this.db.characters.slice();
+    if (idx >= 0) next[idx] = entry;
+    else next.unshift(entry);
+    this.commitFields({characters:next});
     return entry;
   }
 
   deleteCharacter(id) {
-    this.db.characters = this.db.characters.filter((c) => c.id !== id);
-    this.save();
+    this.commitFields({characters:this.db.characters.filter((c) => c.id !== id)});
   }
 
   getProject() {
-    return this.db.project;
+    return this.db.project ? {saveRevision:'',...this.db.project} : null;
   }
 
   currentProjectId() {
@@ -251,35 +294,11 @@ export class AssetStore {
   }
 
   listProjects() {
-    const current=this.db.project || {};
-    return [current,...(this.db.otherProjects || [])].map((p,i)=>({
-      id:i===0?this.currentProjectId():p.projectId,
-      name:p.projectName || '未命名项目',
-      count:p.canvases?.length || 1,
-      updatedAt:p.updatedAt,
-      active:i===0
-    }));
+    return [projectCard(this.db.project || {}, true), ...(this.db.otherProjects || []).map(p => projectCard(p))];
   }
 
-  changeProject({action,id,name,currentId}) {
-    if(currentId!==this.currentProjectId()) throw Error('当前项目已改变，请刷新页面');
-    const others=[...(this.db.otherProjects||[])];
-    const active={...(this.db.project||{nodes:[],edges:[],groups:[]}),projectId:currentId};
-    let next;
-    if(action==='create'){
-      const title=String(name||'').trim();
-      if(!title || title.length>80) throw Error('请输入 1 到 80 字项目名');
-      if(this.listProjects().some(p=>p.name===title)) throw Error('已有同名项目，请换一个名称');
-      next=this.emptyProject(title);
-    }else if(action==='switch'){
-      const index=others.findIndex(p=>p.projectId===id);
-      if(index<0) throw Error('没有找到该项目');
-      next=others.splice(index,1)[0];
-    }else if(action==='delete'){
-      next=others.shift() || this.emptyProject('未命名项目');
-    }else throw Error('无效的项目操作');
-    if(action!=='delete')others.unshift(active);
-    return this.commitProject(next,others,action==='delete'?[active,...(this.db.projectTrash||[])].slice(0,10):this.db.projectTrash);
+  changeProject(options) {
+    return updateProject(this, options);
   }
 
   emptyProject(projectName){
@@ -295,9 +314,32 @@ export class AssetStore {
     return this.db.project;
   }
 
+  checkRevision(expected) {
+    // A missing token is a legacy caller. The empty string denotes the first unsaved version.
+    if (expected !== undefined && expected !== (this.db.project?.saveRevision || ''))
+      throw Error('项目已在其他窗口保存，本窗口的修改仍保留。请先导出本窗口的画布 JSON，再刷新核对。');
+  }
+
+  validateGraph(project) {
+    const objects = items => Array.isArray(items) && items.every(x => x && typeof x === 'object' && !Array.isArray(x));
+    const page = p => objects(p.nodes) && ['edges','groups'].every(k => p[k] === undefined || objects(p[k]));
+    if (!project || (project.nodes !== undefined && !page(project)) ||
+        (project.canvases !== undefined && (!objects(project.canvases) || !project.canvases.every(page))) ||
+        (!project.canvases?.length && !Array.isArray(project.nodes))) {
+      throw Error('工程画布或节点结构不完整，已保留原项目');
+    }
+  }
+
+  prepareProject(project) {
+    const {expectedRevision, ...data} = project;
+    if (data.projectId && data.projectId !== this.currentProjectId()) throw Error('项目已切换，请刷新页面后再保存');
+    this.checkRevision(expectedRevision ?? data.saveRevision);
+    this.validateGraph(data);
+    return {...data,projectCover:this.db.project?.projectCover,projectId:this.currentProjectId(),saveRevision:uuidv4()};
+  }
+
   saveProject(project) {
-    if(project.projectId && project.projectId!==this.currentProjectId()) throw Error('项目已切换，请刷新页面后再保存');
-    return this.commitProject({...project,projectId:this.currentProjectId()});
+    return this.commitProject(this.prepareProject(project));
   }
 
   getAutosavesDir() {
@@ -358,13 +400,12 @@ export class AssetStore {
         nextCustomDir = resolved === path.resolve(this.autosavesDir) ? '' : resolved;
       }
     }
-    this.db.autosaveSettings = {
+    this.commitFields({autosaveSettings:{
       enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : cur.enabled,
       intervalMinutes,
       maxFiles,
       customDir: nextCustomDir,
-    };
-    this.save();
+    }});
     this.pruneAutosaveSnapshots(maxFiles);
     return this.getAutosaveSettings();
   }
@@ -383,7 +424,7 @@ export class AssetStore {
         } catch {
           return null;
         }
-        return { filename, abs, mtimeMs: stat.mtimeMs, sizeBytes: stat.size };
+        return { filename, abs, mtimeMs: stat.mtimeMs, sizeBytes: stat.size, stamp: [stat.ino,stat.size,stat.mtimeMs,stat.ctimeMs].join(':') };
       })
       .filter(Boolean);
     // Sort strictly oldest -> newest by filename (contains sortable UTC/local timestamp + seq), tie-breaking by mtimeMs
@@ -410,12 +451,21 @@ export class AssetStore {
 
   listAutosaveSnapshots() {
     const files = this._listAutosaveFilesAsc().reverse(); // newest first for UI
+    const cache = this.snapshotMeta;
+    const active = new Set(files.map(f => f.abs));
+    for (const name of cache.keys()) if (!active.has(name)) cache.delete(name);
     return files.map((f) => {
+      const hit = cache.get(f.abs);
+      if (hit?.stamp === f.stamp) return structuredClone(hit.meta);
       let meta = {};
       try {
         const parsed = JSON.parse(fs.readFileSync(f.abs, 'utf8'));
         meta = {
           createdAt: parsed.createdAt || new Date(f.mtimeMs).toISOString(),
+          pages:(parsed.project?.canvases||[]).slice(0,20).map(c=>{
+            const n=c.nodes?.find(n=>n.mediaUrl?.startsWith?.('/media/')&&['image','video'].includes(n.kind));
+            return {name:c.name,count:c.nodes?.length||0,cover:n?.mediaUrl,video:n?.kind==='video'};
+          }),
           reason: parsed.reason || 'auto',
           projectName: parsed.projectName || parsed.project?.projectName || '未命名项目',
           canvasCount:
@@ -431,6 +481,7 @@ export class AssetStore {
                 ? parsed.project.nodes.length
                 : 0,
         };
+        if (cache.size < 64 || cache.has(f.abs)) cache.set(f.abs,{stamp:f.stamp,meta:structuredClone({filename:f.filename,sizeKB:Number((f.sizeBytes/1024).toFixed(1)),...meta})});
       } catch {
         meta = {
           createdAt: new Date(f.mtimeMs).toISOString(),
@@ -448,10 +499,10 @@ export class AssetStore {
     });
   }
 
-  createAutosaveSnapshot(project, reason = 'auto') {
+  createAutosaveSnapshot(project, reason = 'auto', preserveHistory=false, conflictCopy=false) {
     const targetDir = this.getAutosavesDir();
     fs.mkdirSync(targetDir, { recursive: true });
-    const savedProject = this.saveProject(project || {});
+    const savedProject = conflictCopy ? {...project,expectedRevision:undefined,saveRevision:undefined} : this.prepareProject(project || {});
     const now = new Date();
     const pad = (n, len = 2) => String(n).padStart(len, '0');
     this.autosaveSeq = (this.autosaveSeq + 1) % 10000;
@@ -472,15 +523,17 @@ export class AssetStore {
       filename,
       createdAt: now.toISOString(),
       reason: reason === 'manual' ? 'manual' : 'auto',
-      projectName: savedProject.projectName || '未命名项目',
+      projectName: (conflictCopy?'未合并 · ':'')+(savedProject.projectName || '未命名项目'),
       canvasCount: canvases.length || 1,
       nodeCount: totalNodes,
       project: savedProject,
     };
-    fs.writeFileSync(abs, JSON.stringify(payload, null, 2), 'utf8');
+    // An unwritable backup directory must not advance the window's revision.
+    fs.writeFileSync(abs, JSON.stringify(payload, null, 2), {encoding:'utf8',flag:'wx'});
+    if (!conflictCopy) this.commitProject(savedProject);
 
     const settings = this.getAutosaveSettings();
-    const deleted = this.pruneAutosaveSnapshots(settings.maxFiles);
+    const deleted = preserveHistory?[]:this.pruneAutosaveSnapshots(settings.maxFiles);
     const snapshots = this.listAutosaveSnapshots();
     const snapshot = snapshots.find((s) => s.filename === filename) || {
       filename,
@@ -493,6 +546,7 @@ export class AssetStore {
     };
     return {
       snapshot,
+      saveRevision: savedProject.saveRevision,
       deleted,
       snapshots,
       settings,
@@ -500,7 +554,7 @@ export class AssetStore {
     };
   }
 
-  restoreAutosaveSnapshot(filename) {
+  restoreAutosaveSnapshot(filename,current) {
     const clean = path.basename(String(filename || ''));
     if (!/^autosave_[a-zA-Z0-9_.-]+\.json$/.test(clean)) {
       throw new Error('无效的自动保存文件名');
@@ -513,7 +567,13 @@ export class AssetStore {
     if (!parsed?.project || typeof parsed.project !== 'object') {
       throw new Error('备份文件内容损坏');
     }
-    const restored = this.saveProject({...parsed.project,projectId:this.currentProjectId()});
+    if(!Array.isArray(parsed.project.canvases)&&!Array.isArray(parsed.project.nodes))throw Error('快照中没有画布数据');
+    this.validateGraph(parsed.project);
+    if(current){
+      if(!current.projectId||current.projectId!==this.currentProjectId()||!Array.isArray(current.canvases))throw Error('当前项目已变化，恢复已取消');
+      this.createAutosaveSnapshot(current,'manual',true);
+    }
+    const restored = this.saveProject({...parsed.project,projectId:this.currentProjectId(),expectedRevision:this.getProject()?.saveRevision||''});
     return {
       project: restored,
       snapshot: {
@@ -546,13 +606,12 @@ export class AssetStore {
 
   saveCacheSettings(patch = {}) {
     const cur = this.getCacheSettings();
-    this.db.cacheSettings = {
+    this.commitFields({cacheSettings:{
       autoClearAfterVideo:
         patch.autoClearAfterVideo !== undefined ? Boolean(patch.autoClearAfterVideo) : cur.autoClearAfterVideo,
       unloadModelsOnClear:
         patch.unloadModelsOnClear !== undefined ? Boolean(patch.unloadModelsOnClear) : cur.unloadModelsOnClear,
-    };
-    this.save();
+    }});
     return this.db.cacheSettings;
   }
 
@@ -589,6 +648,7 @@ export class AssetStore {
 
   saveLlmConfig(patch = {}) {
     const cur = this.getLlmConfig();
+    guardProviderChange(cur,patch);
     const nextPatch = { ...patch };
     const shouldClearKey = Boolean(nextPatch.clearApiKey);
     delete nextPatch.clearApiKey;
@@ -602,12 +662,134 @@ export class AssetStore {
     } else {
       nextPatch.apiKey = nextPatch.apiKey.trim();
     }
-    this.db.llmConfig = {
+    this.commitFields({llmConfig:{
       ...cur,
       ...nextPatch,
       updatedAt: new Date().toISOString(),
-    };
-    this.save();
+    }});
     return this.db.llmConfig;
+  }
+
+  getMediaApiConfig() {
+    const raw = this.db.mediaApiConfig || {};
+    const concurrency = Math.max(1, Math.min(8, Math.round(Number(raw.concurrency || 3))));
+    const providers = Array.isArray(raw.providers) ? raw.providers : [];
+    return { concurrency, providers };
+  }
+
+  getPublicMediaApiConfig() {
+    const cfg = this.getMediaApiConfig();
+    const maskSecret = (rawVal) => {
+      const s = String(rawVal || '').trim();
+      if (!s) return '';
+      if (s.length >= 10) return `${s.slice(0, 4)}••••${s.slice(-4)}`;
+      return '••••••••';
+    };
+    return {
+      concurrency: cfg.concurrency,
+      providers: cfg.providers.map((p) => {
+        const rawKey = String(p.apiKey || '').trim();
+        const rawSecret = String(p.secretKey || '').trim();
+        return {
+          ...p,
+          extraHeaders: undefined,
+          apiKey: '',
+          secretKey: '',
+          videoModels: (p.videoModels || []).map(videoEntry),
+          hasApiKey: rawKey.length > 0,
+          apiKeyPreview: maskSecret(rawKey),
+          hasSecretKey: rawSecret.length > 0,
+          secretKeyPreview: maskSecret(rawSecret),
+        };
+      }),
+    };
+  }
+
+  setMediaApiConcurrency(value) {
+    const cur = this.getMediaApiConfig();
+    const concurrency = Math.max(1, Math.min(8, Math.round(Number(value || 3))));
+    this.commitFields({mediaApiConfig:{ ...cur, concurrency, updatedAt: new Date().toISOString() }});
+    return this.getPublicMediaApiConfig();
+  }
+
+  upsertMediaApiProvider(input = {}) {
+    const cur = this.getMediaApiConfig();
+    const providers = [...cur.providers];
+    const existingIdx = input.id ? providers.findIndex((p) => p.id === input.id) : -1;
+    const prev = existingIdx >= 0 ? providers[existingIdx] : null;
+    const id = prev?.id || (input.id && String(input.id).trim()) || `prov-${uuidv4().slice(0, 8)}`;
+
+    const changedOrigin = guardProviderChange(prev,input);
+    const nextKey = input.clearApiKey
+      ? ''
+      : typeof input.apiKey === 'string' && input.apiKey.trim()
+        ? input.apiKey.trim()
+        : prev?.apiKey || '';
+    const nextSecret = input.clearSecretKey
+      ? ''
+      : typeof input.secretKey === 'string' && input.secretKey.trim()
+        ? input.secretKey.trim()
+        : changedOrigin ? '' : prev?.secretKey || '';
+
+    const normalizeModels = (arr) =>
+      (Array.isArray(arr) ? arr : [])
+        .map((m) =>
+          typeof m === 'string'
+            ? { id: m.trim(), label: m.trim() }
+            : { id: String(m?.id || '').trim(), label: String(m?.label || m?.id || '').trim() }
+        )
+        .filter((m) => m.id);
+
+    const resetFormat = changedOrigin || (input.protocol != null && input.protocol !== prev?.protocol);
+    const rawVideoFormat = input.videoFormat ?? (resetFormat ? undefined : prev?.videoFormat);
+    const legacyHappyWan = (input.happyWanFormat ?? (resetFormat ? 'auto' : prev?.happyWanFormat)) === 'images' ? 'images' : 'auto';
+    const videoFormat = ['multipart', 'json_images', 'images', 'legacy_frames'].includes(rawVideoFormat)
+      ? rawVideoFormat
+      : 'auto';
+    const rawRelayStyle = input.relayStyle !== undefined ? input.relayStyle : (resetFormat ? undefined : prev?.relayStyle);
+    const relayStyle = ['newapi', 'tokengo'].includes(rawRelayStyle) ? rawRelayStyle : undefined;
+
+    const entriesById = arr => new Map((Array.isArray(arr) ? arr : []).map(m => [m?.id?.trim?.(), m]));
+    const imageInfo = entriesById(input.imageModels);
+    const videoInfo = entriesById(input.videoModels);
+    const record = {
+      id,
+      name: String(input.name || prev?.name || '未命名商业 API').trim(),
+      protocol: String(input.protocol || prev?.protocol || 'openai_compat').trim(),
+      enabled: input.enabled !== undefined ? Boolean(input.enabled) : prev?.enabled ?? true,
+      baseUrl: String(input.baseUrl ?? prev?.baseUrl ?? '').trim().replace(/\/+$/, ''),
+      happyWanFormat: videoFormat === 'images' ? 'images' : videoFormat === 'auto' ? legacyHappyWan : 'auto',
+      videoFormat,
+      ...(relayStyle ? { relayStyle } : {}),
+      apiKey: nextKey,
+      secretKey: nextSecret,
+      imageModels: input.imageModels !== undefined ? normalizeModels(input.imageModels).map(model => {
+        const entry = imageInfo.get(model.id);
+        return { ...model, ...imageCapabilities(entry) };
+      }) : prev?.imageModels || [],
+      videoModels: input.videoModels !== undefined ? normalizeModels(input.videoModels).map(model => {
+        const entry = videoInfo.get(model.id);
+        const maxDurationSec = advertisedLimit(entry);
+        return {...model,...videoCapabilities(entry),...(maxDurationSec?{maxDurationSec}:{})};
+      }) : prev?.videoModels || [],
+      extraHeaders:
+        input.extraHeaders && typeof input.extraHeaders === 'object' && !Array.isArray(input.extraHeaders)
+          ? input.extraHeaders
+          : changedOrigin ? {} : prev?.extraHeaders || {},
+      updatedAt: new Date().toISOString(),
+    };
+
+    if (existingIdx >= 0) providers[existingIdx] = record;
+    else providers.push(record);
+
+    this.commitFields({mediaApiConfig:{ ...cur, providers, updatedAt: new Date().toISOString() }});
+    return { provider: this.getPublicMediaApiConfig().providers.find((p) => p.id === id), config: this.getPublicMediaApiConfig() };
+  }
+
+  deleteMediaApiProvider(id) {
+    const cur = this.getMediaApiConfig();
+    const providers = cur.providers.filter((p) => p.id !== id);
+    this.commitFields({mediaApiConfig:{ ...cur, providers, updatedAt: new Date().toISOString() }});
+    return this.getPublicMediaApiConfig();
   }
 }

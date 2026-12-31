@@ -3,6 +3,7 @@
  * Loads `<project_root>/.env` into `process.env` (without overriding existing OS env vars)
  * and resolves ComfyUI, Python, Models, FFmpeg, and Local VLM paths portably across OSes.
  */
+import { applyProfiles } from './localProfiles.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -101,3 +102,4 @@ export const STUDIO_CONFIG = {
   localVlmDir: process.env.LOCAL_VLM_DIR || '',
   localVlmModel: process.env.LOCAL_VLM_MODEL || process.env.QIYU_LOCAL_VLM_MODEL || 'Qwen/Qwen2.5-VL-3B-Instruct',
 };
+applyProfiles(STUDIO_CONFIG);

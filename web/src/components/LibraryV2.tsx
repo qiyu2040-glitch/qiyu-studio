@@ -1,3 +1,4 @@
+import { saveLink } from '../services/downloads';
 import { previewUrl } from './PreviewTile';
 import { useState } from 'react';
 import type { AssetItem } from '../types/canvas';
@@ -160,11 +161,13 @@ export function AssetTools({
 }
 
 export function Portable() {
+  const [withEnvironment,setWithEnvironment]=useState(false);
   const s = useS(),
     { busy, run, status } = useTask();
   return (
     <details>
       <summary>单项目迁移 · ZIP</summary>
+      <label><input type="checkbox" checked={withEnvironment} onChange={e=>setWithEnvironment(e.target.checked)}/> 附带自定义工作流运行清单（不打包插件和模型文件）</label>
       <p>
         导出全部画布、本项目资产（旧资产按唯一项目名匹配）、直接引用的本地媒体、生成配方及关联自定义工作流。模型和插件需在目标电脑安装。导入会创建独立副本。上限
         2 GB。
@@ -179,15 +182,12 @@ export function Portable() {
                 .filter((a) => a.projectId === s.projectId || (!a.projectId && a.projectName === s.projectName))
                 .map((a) => [a.id, [localStorage.getItem('tag:' + a.id), localStorage.getItem('fav:' + a.id)]]),
             );
-            const r = await v2('pack', {
+            const r = await v2('pack', { withEnvironment,
               id: s.projectId,
               brief: localStorage.getItem('brief:' + s.projectId),
               tags,
             });
-            const link = document.createElement('a');
-            link.href = '/api/v2/download/' + r.key;
-            link.download = 'Qiyu-project.zip';
-            link.click();
+            await saveLink('/api/v2/download/' + r.key, 'Qiyu-project.zip');
             return (
               '已打包 ' +
               r.count +

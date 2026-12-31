@@ -80,30 +80,20 @@ def publish(file):
     res.raise_for_status()
     assert res.json()['digest'] == 'sha256:' + digest
 
-gallery = base / 'Qiyu-Gallery.zip'
-gallery_digest = 'c4b358213ccad1fd5aaa7dfdbe4832179b04f326ef0143903534fc2a00949821'
-if draft and gallery.name not in remote:
-    chunks = sorted((int(x[1]), int(x[2] or 0), x[0]) for n in remote
-                    if (x := re.fullmatch(r'(?:Gallery\.|Partial-)(\d{3})(?:-(\d+))?',n)))
-    def fetch(part):
-        name = part[2]
-        return download(assets / name, remote[name]['digest'][7:])
-    from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(6) as pool, gallery.open('wb') as out:
-        for part in pool.map(fetch, chunks):
-            with part.open('rb') as f:
-                shutil.copyfileobj(f,out)
-download(gallery, gallery_digest)
+# Reuse only the published, digest-pinned data and Windows runtime from 2.1.
+# Program files and frontend bundles are always built from the current checkout.
+previous = f'https://github.com/{repo}/releases/download/v2.1.0/'
+gallery = download(base / 'Qiyu-Gallery.zip',
+                   'c4b358213ccad1fd5aaa7dfdbe4832179b04f326ef0143903534fc2a00949821',
+                   previous + 'Qiyu-Gallery.zip')
+expr = download(assets / 'Qiyu-Expr-Pack.zip',
+                '021a5ab6669103f2e718a157849d71f129fb4950fa8182933e5e8a152fb47c0f',
+                previous + 'Qiyu-Expr-Pack.zip')
+runtime = download(base / 'windows-runtime-source.zip',
+                   '12a1b422a9428eeb713d79846c24d5c9ab0bb8e4f3d540885a7ee72d2b60bacf',
+                   previous + 'Qiyu-Studio-Windows.zip')
 publish(gallery)
-expr = download(assets/'Qiyu-Expr-Pack.zip','021a5ab6669103f2e718a157849d71f129fb4950fa8182933e5e8a152fb47c0f')
-deps = download(assets/'Qiyu-Dependencies.zip','d912c5d89bdd21ddb9ef343d67da2fb4f41b5e76a845cc709096c39fd2783ac5')
-py = download(assets/'Qiyu-Python.zip','3b69ae51be8c436aee2f695d4668eaf7eff4d432ba77794ccf9843722eb0d58d')
-ff = download(base/'ffmpeg.zip','b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd',
-              'https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.1-essentials_build.zip')
-node = download(base/'node.exe','b3094d0b49f9ad602262a9921551737bb97637c05dd357a06ae98188d7290aa3',
-                'https://nodejs.org/dist/v24.16.0/win-x64/node.exe')
-license_file = download(base/'node-LICENSE.txt','4573185d56580da2b890ba34a85a409257640f1c5632eade4300137266194d18',
-                        None if 'node-LICENSE.txt' in remote else 'https://raw.githubusercontent.com/nodejs/node/v24.16.0/LICENSE')
+publish(expr)
 
 def add(z, name, data, compress=True):
     from zipfile import ZipInfo
@@ -131,20 +121,16 @@ with ZipFile(core,'w') as z:
         digest = add(z, name, Path(name).read_bytes())
         if not name.startswith(('workflows/','skills/','.git')):
             files[name] = digest
-    for file, dest in [(node,'node.exe'),(license_file,'node-LICENSE.txt'),(deps,'dependencies.zip')]:
-        name = 'runtime/' + dest
-        files[name] = add(z,name,file.read_bytes())
-    with ZipFile(py) as p:
-        for member in sorted(p.namelist()):
-            if member.endswith('/'):
-                continue
-            name = 'runtime/python/' + member
-            files[name] = add(z,name,p.read(member))
-    with ZipFile(ff) as f:
-        for member in ['bin/ffmpeg.exe','bin/ffprobe.exe','LICENSE','README.txt']:
-            name = 'runtime/ffmpeg/' + member
-            files[name] = add(z,name,f.read('ffmpeg-9.1-essentials_build/' + member))
-    add(z,'runtime/release.json',json.dumps(dict(version=version,sha256=sha(deps),files=files)).encode())
+    with ZipFile(runtime) as source:
+        for name in sorted(source.namelist()):
+            if name in ('runtime/node.exe','runtime/node-LICENSE.txt','runtime/dependencies.zip') or name.startswith(('runtime/python/','runtime/ffmpeg/')):
+                if name.endswith('/') or '..' in name.split('/'):
+                    raise ValueError(name)
+                files[name] = add(z,name,source.read(name))
+    for name in ('node.exe','node-LICENSE.txt','python/python.exe','ffmpeg/bin/ffmpeg.exe','ffmpeg/bin/ffprobe.exe'):
+        assert 'runtime/' + name in files, name
+    deps_sha = files['runtime/dependencies.zip']
+    add(z,'runtime/release.json',json.dumps(dict(version=version,sha256=deps_sha,files=files)).encode())
 publish(core)
 full = base/('Qiyu-Studio-v'+version+'-Win-x64-Full.zip')
 shutil.copyfile(core,full)

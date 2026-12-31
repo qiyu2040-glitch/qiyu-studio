@@ -122,7 +122,7 @@ export const BottomToolbar: React.FC<Props> = ({ onFitView }) => {
 
         <button
           type="button"
-          onClick={groupSelected}
+          onClick={() => groupSelected(true)}
           title="节点打组 (Ctrl+G)"
           className="flex h-8 w-8 items-center justify-center rounded-[10px] text-zinc-400 transition-colors hover:bg-white/[0.07] hover:text-zinc-100"
         >

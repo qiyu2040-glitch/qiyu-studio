@@ -33,7 +33,7 @@ export function estimate(jobs:Job[],now:number,paused=false,resumeAt?:number|nul
   const pending=jobs.filter(j=>j.status==='queued'||j.status==='running')
   if(!pending.length)return ''
   if(paused&&!resumeAt)return '已暂停派发 · 恢复后重新估时'
-  const key=(j:Job)=>JSON.stringify([j.kind,j.modelPreset,j.renderMode,j.workload])
+  const key=(j:Job)=>JSON.stringify([j.engineType,j.kind,j.modelPreset,j.renderMode,j.workload])
   const history=new Map<string,number[]>()
   const ratiosByKey=new Map<string,number[]>()
   for(const j of jobs){
@@ -58,7 +58,8 @@ export function estimate(jobs:Job[],now:number,paused=false,resumeAt?:number|nul
     const median=medianOf(samples)
     const keyRatios=ratiosByKey.get(k)||[]
     const bias=keyRatios.length?Math.max(0.75,Math.min(1.35,medianOf(keyRatios))):1
-    const rawProjected=j.progress>15&&j.progress<100&&age>5?age*100/j.progress:0
+    // A single node's sampling percentage is not an end-to-end completion ratio.
+    const rawProjected=active&&!j.live&&!j.indeterminate&&j.progress>15&&j.progress<100&&age>5?age*100/j.progress:0
     const projected=rawProjected?rawProjected*(0.5+0.5*bias):0
     const duration=median>age&&projected?median*.4+projected*.6:projected||median
     if(!Number.isFinite(duration)||duration<=age){unknown++;continue}

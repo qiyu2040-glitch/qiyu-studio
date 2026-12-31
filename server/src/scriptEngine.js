@@ -1,4 +1,4 @@
-import {storyUnits,timedBeats} from './storyBeats.js'
+import {storyUnits,timedBeats,scenes,actors,allocate,castForBeat,shortName} from './storyBeats.js'
 import { direct, framePrompt } from './director.js';
 /**
  * Script breakdown, prompt enhancement, ZH<->EN optimization, and Creation Agent action engine.
@@ -626,7 +626,7 @@ function normalizeBible(rawBible, existingBible = null, fallbackCharacters = [])
       : [];
   const cleanLocs = rawLocs
     .filter((l) => l && (l.name || l.lighting || l.atmosphere))
-    .slice(0, 8)
+    .slice(0, 120)
     .map((l, idx) => ({
       name: String(l.name || `场景${idx + 1}`).trim(),
       lighting: String(l.lighting || '').trim(),
@@ -642,8 +642,8 @@ function normalizeBible(rawBible, existingBible = null, fallbackCharacters = [])
   };
 }
 
-function normalizeShotItem(rawShot, idx, fallbackDuration, fallbackChar) {
-  const dur = Math.max(3, Math.min(15, Math.round(Number(rawShot?.duration) || fallbackDuration || 5)));
+function normalizeShotItem(rawShot, idx, fallbackDuration, fallbackChar, limit=15) {
+  const dur = Math.max(Math.min(3,limit), Math.min(limit, Math.round(Number(rawShot?.duration) || fallbackDuration || 5)));
   const modeRaw = String(rawShot?.recommendedMode || '').toLowerCase();
   const mode = ['t2v', 'i2v', 'flf2v', 'ref2va'].includes(modeRaw)
     ? modeRaw
@@ -696,7 +696,30 @@ function formatBibleForPrompt(bible) {
   return lines.length ? lines.join('\n') : '（制作圣经内容为空，请补全）';
 }
 
-export async function breakdownScript({
+export async function breakdownScript(options={}) {
+  const limit=Math.min(60,Math.max(1,Math.round(+options.maxSeconds||15)));
+  const target=Math.max(1,Math.min(7200,Math.round(+options.targetDurationSec||60)));
+  const units=storyUnits(String(options.story||''));
+  const requested=Math.max(1,Math.min(120,Math.round(+options.shotCount||target/5)));
+  const count=Math.max(requested,scenes(units).length,Math.ceil(target/limit));
+  if(count>target)throw Error('场次或镜头数超过总秒数，请增加时长，每镜至少 1 秒');
+  if(count>120)throw Error('需要超过 120 镜，请按章节分别拆镜');
+  const result=await planScript({...options,targetDurationSec:target,shotCount:count,limit});
+  const durations=allocate(result.shots.map(s=>s.duration),target,Math.min(limit,Math.max(1,Math.min(3,Math.floor(target/result.shots.length)))),limit);
+  const beats=timedBeats(units,result.shots.length,target,limit);
+  const source=String(options.story||'').split(/\r?\n/);
+  const shots=result.shots.map((s,i)=>{
+    const original=s.sourceText?.split('\n')[0];
+    const expected=beats[i]?.sourceLine;
+    const matched=original&&source[expected-1]?.includes(original)?expected:original?source.findIndex(t=>t.includes(original))+1:0;
+    return {...s,duration:durations[i],sourceText:s.sourceText||beats[i]?.sourceText,sourceLine:matched||expected,estimatedSource:!s.sourceText||!matched};
+  });
+  const bible=result.bible;
+  if(bible)for(const u of units)if(u.scene&&!bible.locations.some(l=>l.name===u.scene))bible.locations.push({name:u.scene,lighting:'',atmosphere:''});
+  return {...result,shots,totalDurationSec:durations.reduce((a,b)=>a+b,0),audit:auditStoryboardForH3({shots,bible,story:options.story})};
+}
+async function planScript({
+  limit=15, inputMode='script', previousShot='', castOnly=false,
   story = '',
   targetDurationSec = 60,
   shotCount,
@@ -707,13 +730,20 @@ export async function breakdownScript({
   activeSkills = [],
 }) {
   const rawInput = story.trim() || '雨夜霓虹下的都市，主角在黎明前完成一场关键抉择。';
-  characters = characters.filter(c => c.name && rawInput.includes(c.name));
+  // Explicit selection overrides library order and partial name matches.
+  if (castOnly === true) {
+    if(!Array.isArray(bible?.characters)||!bible.characters.length||bible.characters.length>8)
+      throw Error('请选定 1 到 8 位出场角色');
+    characters = bible.characters.map(c=>({name:c.name,description:c.appearanceLock,prompt:c.anchorPrompt,slot:c.slot}));
+  } else {
+    characters = characters.filter(c => c.name && rawInput.includes(c.name));
+  }
   const theme = rawInput
     .replace(/^(请|帮我|给我|我想|需要)?(写|生成|做|创作)?(一个|一部|一段)?(\d+\s*(分钟|分|秒))?(的)?/g, '')
     .replace(/(长视频|短片|微电影)?(剧本|分镜)?(并|然后)?(搭建|搭|生成)?(画布)?(流水线|工作流)?$/g, '')
     .trim() || '原创短片';
 
-  const resolvedCount = Math.max(2, Math.min(120, Math.round(Number(shotCount)) || Math.round(Number(targetDurationSec || 60) / 5)));
+  const resolvedCount=shotCount;
   // Split on sentence boundaries and carry the production bible across requests.
   const units=storyUnits(rawInput);
   if (resolvedCount>12 && units.length>=Math.ceil(resolvedCount/12)) {
@@ -726,7 +756,8 @@ export async function breakdownScript({
       const start=Math.floor(sentences.length*i/batches);
       const section=sentences.slice(start,start+take(sentences.length)).map((u,j,a)=>(u.scene&&u.scene!==a[j-1]?.scene?'场景：'+u.scene+'\n':'')+u.text).join('\n');
       const count=take(resolvedCount);
-      const part=await breakdownScript({story:section,shotCount:count,targetDurationSec:Math.round((targetDurationSec||resolvedCount*5)*(shots.length+count)/resolvedCount)-Math.round((targetDurationSec||resolvedCount*5)*shots.length/resolvedCount),characters,bible:shared,storyboardSkill,llmConfig,activeSkills});
+      const last=shots.at(-1);
+      const part=await planScript({story:section,limit,inputMode,castOnly,previousShot:last?[last.location,last.character,last.visual,last.transitionNote].join(' / '):'',shotCount:Math.max(count,scenes(storyUnits(section)).length),targetDurationSec:Math.round((targetDurationSec||resolvedCount*5)*(shots.length+count)/resolvedCount)-Math.round((targetDurationSec||resolvedCount*5)*shots.length/resolvedCount),characters,bible:shared,storyboardSkill,llmConfig,activeSkills});
       parts.push(part);
       const cast=[...(shared?.characters||[])];
       const slots=new Map();
@@ -747,14 +778,15 @@ export async function breakdownScript({
       }
     }
     const offline=parts.find(p=>p.usedFallback);
+    if(shared)shared.locations=[...new Map(parts.flatMap(p=>p.bible?.locations||[]).map(l=>[l.name,l])).values()];
     return {...parts[0],shots,bible:shared,shotCount:shots.length,totalDurationSec:shots.reduce((n,v)=>n+v.duration,0),
       audit:auditStoryboardForH3({shots,bible:shared}),usedFallback:Boolean(offline),fallbackReason:offline?.fallbackReason||null,
       provider:[...new Set(parts.map(p=>p.provider))].join(' / ')};
   }
-  const perShotSec = Math.max(3, Math.min(15, Math.round(Number(targetDurationSec || resolvedCount * 5) / resolvedCount)));
+  const perShotSec = Math.max(1, Math.min(limit, Math.round(targetDurationSec/resolvedCount)));
 
   const charListText = (characters || []).length
-    ? characters.map((c, i) => `<Picture ${i + 1}> ${c.name}: ${c.description || c.prompt || ''}`).join('\n')
+    ? characters.map((c, i) => `<Picture ${castOnly === true ? c.slot : i + 1}> ${c.name}: ${c.description || c.prompt || ''}`).join('\n')
     : '（角色库暂无固定角色，请根据故事在 bible.characters 中设计角色外观锚点并分配 <Picture 1>, <Picture 2>...）';
 
   const primarySkillBlock = storyboardSkill
@@ -768,7 +800,7 @@ export async function breakdownScript({
 
   // 1. REAL LLM Film Director Storyboard Breakdown (with Production Bible + explicit reasoning + structured JSON)
   const sysPrompt = `你是顶级电影导演兼 AI 视频分镜总监（精通 MiniMax H3 音画同步工作流）。
-逐镜提取原文事件，禁止加入无关角色。对白逐字归属说话人；把抽象心理转为停顿、视线和动作结果。连续对话维持轴线，给出听者反应，切换地点先交代空间。根据对白字数和动作节奏分配3到15秒，不要机械等分；短镜只做一个动作。请先在脑中建立整片的「制作圣经 (bible)」（固定全片画风、色调、声音基调、每位出场角色的 <Picture N> 不可变外观锚点与主要场景光影），再严格按用户故事拆解出 ${resolvedCount} 个连贯镜头（总时长约 ${targetDurationSec} 秒，单镜建议 3–8 秒，100% 紧扣用户故事）。${primarySkillBlock}
+逐镜提取原文事件，禁止加入无关角色。对白逐字归属说话人；把抽象心理转为停顿、视线和动作结果。连续对话维持轴线，给出听者反应，切换地点先交代空间。根据对白字数和动作节奏分配1到${limit}秒，不要机械等分；短镜只做一个动作。请先在脑中建立整片的「制作圣经 (bible)」（固定全片画风、色调、声音基调、每位出场角色的 <Picture N> 不可变外观锚点与主要场景光影），再严格按用户故事拆解出 ${resolvedCount} 个连贯镜头（总时长约 ${targetDurationSec} 秒，每镜最长 ${limit} 秒，紧扣用户故事）。${primarySkillBlock}
 
 MiniMax H3 硬性防崩规范（后续将由自动质检引擎逐条打分）：
 1. **绝对禁止否定词（CFG=1）**：h3Prompt 中严禁出现“不要/禁止/切勿/避免/没有/无水印/no/without/don't/never/avoid”；无配乐仅在 \`non_diegetic_music:\` 填 \`N/A\`。
@@ -816,7 +848,9 @@ MiniMax H3 硬性防崩规范（后续将由自动质检引擎逐条打分）：
   ]
 }`;
 
-  const userPrompt = `【用户故事 / 创意需求】
+  const userPrompt = `【输入类型】${({idea:'将一句话展开为起因、行动、结果，给出可拍的视听细节，补写标注为导演建议',ad:'广告片。锁定产品形状和颜色，按需求、操作、卖点证据、使用结果和口播拆解。禁止虚构参数。产品和卖点不是人物。',table:'按原表顺序保留镜号、时长和对白，不改写台词。'})[inputMode]||'完整剧本。不得改词、合并场次、虚构新剧情。'}
+每镜另返回 suggestion 布尔值标明补写，sourceText 字段逐字摘录对应原句。对白仅放说话人和原句，音效另写进提示词。上段收尾状态：${previousShot||'开场'}。
+【用户故事 / 创意需求】
 ${rawInput}
 
 【目标参数】
@@ -838,12 +872,21 @@ ${charListText}${extraSkillsText ? `\n\n【附加外部 Skill 规范】\n${extra
     { timeoutMs: 150000, maxTokens: Math.min(16384,2048+resolvedCount*500), localMaxTokens: Math.min(8192,1024+resolvedCount*350) }
   );
 
-  if (llmRes.text) {
-    const parsed = extractJsonObject(llmRes.text);
-    if (parsed && Array.isArray(parsed.shots) && parsed.shots.length === resolvedCount && parsed.shots.every(shot=>shot&&[shot.h3Prompt,shot.visual].some(t=>typeof t==='string'&&t.trim()))) {
+  const parsed=llmRes.text?extractJsonObject(llmRes.text):null;
+  const valid=s=>s&&[s.h3Prompt,s.visual].some(t=>typeof t==='string'&&t.trim());
+  const partial=new Map();
+  if(Array.isArray(parsed?.shots)){
+    parsed.shots.forEach((s,i)=>{
+      const n=Number(s?.shotNumber)||i+1;
+      if(valid(s)&&Number.isInteger(n)&&n>=1&&n<=resolvedCount&&!partial.has(n))partial.set(n,s);
+    });
+    if(partial.size===resolvedCount){
       const normalizedBible = normalizeBible(parsed.bible, bible, characters);
       const defaultChar = normalizedBible?.characters?.[0]?.name || characters[0]?.name || '主角';
-      const normalizedShots = parsed.shots.map((s, idx) => normalizeShotItem(s, idx, perShotSec, defaultChar));
+      const normalizedShots=Array.from({length:resolvedCount},(_,idx)=>{
+        const s=partial.get(idx+1);
+        return {...normalizeShotItem(s,idx,perShotSec,defaultChar,limit),suggestion:s.suggestion===true||inputMode==='idea',sourceText:typeof s.sourceText==='string'&&rawInput.includes(s.sourceText)?s.sourceText:''};
+      });
       const combinedThinking = [llmRes.reasoning, parsed.thinking].filter(Boolean).join('\n\n').trim();
       const audit = auditStoryboardForH3({ shots: normalizedShots, bible: normalizedBible });
       return {
@@ -863,7 +906,7 @@ ${charListText}${extraSkillsText ? `\n\n【附加外部 Skill 规范】\n${extra
   }
 
   // 2. Honest Offline Fallback (only when no LLM API / Ollama is configured or call failed)
-  const fallbackReason = llmRes.apiError
+  let fallbackReason = llmRes.apiError
     ? llmRes.apiError
     : !llmConfig?.enabled || !llmConfig?.apiKey
       ? '尚未配置大模型 API（且未检测到本机 Ollama），当前使用离线基础模板拆解'
@@ -872,8 +915,13 @@ ${charListText}${extraSkillsText ? `\n\n【附加外部 Skill 规范】\n${extra
   const isGuofeng = /古风|仙侠|水墨|江湖|剑|武侠|长安|东方/i.test(rawInput);
   const isScifi = /科幻|太空|星际|飞船|火星|机甲/i.test(rawInput);
 
-  const mainLoc = units[0].scene || bible?.locations?.[0]?.name || '原剧本场景';
-  const speakers = [...new Set(Array.from(rawInput.matchAll(/(?:^|[。！？\s])([一-龥]{1,5})[：:]/g),m=>m[1]))].filter(name=>!['旁白','音效','场景','时间','地点','画面'].includes(name));
+  const mainLoc = units[0].scene || bible?.locations?.[0]?.name || '';
+  const lockedNames=[...new Set([...(bible?.characters||[]),...characters].map(c=>c.name))];
+  const speakers=actors(units).filter(n=>!lockedNames.some(k=>shortName(k)===n));
+  const portrait=(name,description)=>[name,description,
+    isGuofeng?'东方古装写实摄影':isScifi?'科幻电影写实摄影':'写实电影摄影',
+    '单人定妆照，正面半身，视线平齐，面部和服装细节清晰，柔和侧光，素色背景'].filter(Boolean).join('，');
+  if(partial.size&&parsed.bible)bible=normalizeBible(parsed.bible,bible,characters);
   const fallbackBible = normalizeBible(
     bible || {
       visualStyle: isGuofeng
@@ -883,45 +931,101 @@ ${charListText}${extraSkillsText ? `\n\n【附加外部 Skill 规范】\n${extra
           : '35mm 变形宽银幕实拍电影质感，浅景深自然胶片颗粒',
       colorPalette: isGuofeng ? '青黛墨绿配暖金灯火与朱红点缀' : isScifi ? '深空冷青蓝配控制台琥珀警报光' : '电影青橙冷暖高质感对比',
       audioTone: '32kHz 立体声真实空间底噪、清晰材质拟音与克制电影配乐',
-      characters: [...new Set([...speakers,...characters.map(c=>c.name)])].slice(0,4).map((name,i)=>{
+      characters: [...new Set([...speakers,...characters.map(c=>c.name)])].slice(0,8).map((name,i)=>{
         const match=characters.find(c=>c.name===name);
-        return {slot:i+1,name,appearanceLock:match?.description||'',anchorPrompt:match?.prompt||name+'，根据剧本语境设计角色定妆照。'+rawInput.slice(0,120)};
+        return {slot:i+1,name,appearanceLock:match?.description||'',anchorPrompt:match?.prompt||portrait(name,match?.description)};
       }),
-      locations: [
+      locations: mainLoc ? [
         {
           name: mainLoc,
           lighting: isGuofeng ? '晨雾漫射天光叠加灯笼暖点光源' : isScifi ? '冷白舱顶柔光叠加仪表盘微光' : '自然主光叠加环境轮廓反光',
           atmosphere: isGuofeng ? '薄雾轻绕、青石板湿润反光' : isScifi ? '金属舱壁、微粒浮尘与玻璃倒影' : '真实空间纵深与空气微粒质感',
         },
-      ],
+      ] : [],
     },
     null,
     characters
   );
 
-  if (fallbackBible && bible) {
+  if (fallbackBible && bible && castOnly !== true) {
     for (const name of [...speakers,...characters.map(c=>c.name)]) {
       const cast=fallbackBible.characters;
-      if(cast.length>=4 || cast.some(c=>c.name===name))continue;
-      const slot=[1,2,3,4].find(n=>!cast.some(c=>Number(c.slot)===n));
-      cast.push({slot,name,appearanceLock:'',anchorPrompt:name+'，'+fallbackBible.visualStyle+'，角色定妆照',voiceHint:''});
+      if(cast.length>=8 || cast.some(c=>c.name===name))continue;
+      const slot=[1,2,3,4,5,6,7,8].find(n=>!cast.some(c=>Number(c.slot)===n));
+      cast.push({slot,name,appearanceLock:'',anchorPrompt:portrait(name,fallbackBible.visualStyle),voiceHint:''});
     }
   }
-  const userBeats=timedBeats(units,resolvedCount,targetDurationSec||resolvedCount*5);
+  if (fallbackBible) {
+    const locs = fallbackBible.locations || (fallbackBible.locations = []);
+    const seenLocs = new Set(locs.map(l => String(l.name || '').trim()).filter(Boolean));
+    for (const u of units) {
+      const loc = String(u.scene || '').trim();
+      if (!loc || loc === '原剧本场景' || seenLocs.has(loc)) continue;
+      seenLocs.add(loc);
+      locs.push({
+        name: loc,
+        lighting: isGuofeng ? '晨雾漫射天光叠加灯笼暖点光源' : isScifi ? '冷白舱顶柔光叠加仪表盘微光' : '自然主光叠加环境轮廓反光',
+        atmosphere: isGuofeng ? '薄雾轻绕、青石板湿润反光' : isScifi ? '金属舱壁、微粒浮尘与玻璃倒影' : '真实空间纵深与空气微粒质感',
+      });
+    }
+  }
+  // With no model and only a cast, offer a clearly labeled, editable sample story.
+  // Creative instructions must never become shot descriptions.
+  let offlineUnits=units;
+  if(castOnly===true && !partial.size && units.length===1 &&
+      units[0].text===characters.map(c=>c.name).join('、')) {
+    const [lead,...others]=characters.map(c=>c.name);
+    const witness=others.join('、');
+    const steps=witness ? [
+      lead+'攥着一封旧信停下脚步。', witness+'认出信封上的字迹。', lead+'伸手递过信封。',
+      others[0]+'迟疑片刻才伸出右手。', others[0]+'接过信封。', lead+'松开手转身离开。'
+    ] : [
+      lead+'从衣袋里拿出一封旧信。', lead+'低头辨认信封上的字迹。', lead+'的手指停在封口处。',
+      lead+'沿封口小心拆开信封。',lead+'取出一张空白信纸。',lead+'望着白纸缓缓笑了。'
+    ];
+    offlineUnits=steps.map(text=>({...units[0],text}));
+    fallbackReason='已用「旧信」示例展示选角与调度。可返回填写自己的剧情。'+fallbackReason;
+  }
+  const userBeats=timedBeats(offlineUnits,resolvedCount,targetDurationSec||resolvedCount*5,limit);
   const arcLabels = ['开场定调', '人物登场', '细节特写', '节奏推进', '冲突揭示', '情绪对峙', '高潮转折', '余韵收束'];
 
   const shots = [];
+  let recentCast=[];
   for (let i = 0; i < resolvedCount; i++) {
     const {beat,location,cut,visual,audio,spoken:dialogue,reaction,duration}=userBeats[i];
+    if(partial.has(i+1)){
+      const raw=partial.get(i+1);
+      shots.push({...normalizeShotItem(raw,i,perShotSec,'',limit),suggestion:raw.suggestion===true||inputMode==='idea',
+        sourceText:typeof raw.sourceText==='string'&&rawInput.includes(raw.sourceText)?raw.sourceText:''});
+      continue;
+    }
     const arc = arcLabels[Math.min(arcLabels.length - 1, Math.floor((i / resolvedCount) * arcLabels.length))];
-    const cast = (fallbackBible?.characters || []).filter(c=>beat.includes(c.name));
+    const people=fallbackBible?.characters||[];
+    const action=userBeats[i].castText;
+    if(cut)recentCast=[];
+    let cast=castForBeat(action,people);
+    // Only resolve collective pronouns when the pair is unambiguous in this scene.
+    if(/(?:两人|二人|两位|他俩|她俩|他们俩|她们俩)/.test(action)){
+      const pair=recentCast.length===2?recentCast:people.length===2?people:[];
+      if(pair.length&&cast.every(c=>pair.includes(c)))cast=pair;
+    }else if(!cut && /^(?:把|将|递给|交给|送给|交还给|还给)/.test(action.trim()) &&
+      userBeats[i-1]?.sourceLine===userBeats[i].sourceLine && userBeats[i-1]?.sourceText===userBeats[i].sourceText){
+      // A split clause can name only the receiver. Keep the unambiguous subject of this same sentence.
+      const previous=castForBeat(shots.at(-1)?.character||'',people);
+      if(previous.length===1)cast=[...new Set([...previous,...cast])];
+    }else if(!cast.length&&!cut&&(/^(她|他)(?!们)/.test(action.trim())||
+      userBeats[i-1]?.sourceLine===userBeats[i].sourceLine&&userBeats[i-1]?.sourceText===userBeats[i].sourceText)){
+      cast=castForBeat(shots.at(-1)?.character||'',people);
+    }
+    if(cast.length)recentCast=[...new Set([...recentCast,...cast])];
     const boundChar = cast.map(c=>c.name).join('、') || '';
     const motion = /奔跑|疾驰|坠|追逐|冲出/.test(beat);
     const scale = motion?'全景':dialogue?(cast.length>1?'双人中景':'近景'):SHOT_SCALES[i % SHOT_SCALES.length];
     const camera = motion?'跟随主体运动，保留前方空间':dialogue?'保持视线轴线，焦点跟随说话者':CAMERA_MOVES[i % CAMERA_MOVES.length];
-    const mode = cast.length?'ref2va':cut?'t2v':'i2v';
+    const resolvedLocation = location || mainLoc;
+    const mode = (cast.length || resolvedLocation) ? 'ref2va' : cut ? 't2v' : 'i2v';
     const transitionNote = mode==='i2v'?'承接上镜尾帧':'建立人物和空间关系';
-    const visualPrompt = [location,visual,dialogue&&!reaction?(boundChar||'说话者')+'，'+(cast.length>1?'视线相接，交替说话，听者在话音落下后回应':'说话时神态随语气变化，句末停顿'):''].filter(Boolean).join('。') || '保持场景构图';
+    const visualPrompt=[location&&!visual.includes(location)?location:'',visual].filter(Boolean).join('。')||'保持场景构图';
     const audioDesc = audio||'与画面动作同步的现场环境声';
     const fullH3Prompt = framePrompt([cast.map(c=>'<Picture '+c.slot+'> '+c.name).join('，'),scale,camera,visualPrompt].filter(Boolean).join('。'),audioDesc);
 
@@ -929,14 +1033,14 @@ ${charListText}${extraSkillsText ? `\n\n【附加外部 Skill 规范】\n${extra
       id: `shot-${i + 1}`,
       shotNumber: i + 1,
       arc,
-      location: location||mainLoc,
+      location: resolvedLocation,
       scale,
       camera,
       duration,
       character: boundChar,
       recommendedMode: mode,
       transitionNote,
-      visual: visualPrompt,
+      visual: visualPrompt, sourceText:userBeats[i].sourceText, sourceLine:userBeats[i].sourceLine, suggestion:reaction||inputMode==="idea", repairNeeded:!!partial.size,
       dialogueAudio: audioDesc,
       h3Prompt: fullH3Prompt,
     });
@@ -950,9 +1054,9 @@ ${charListText}${extraSkillsText ? `\n\n【附加外部 Skill 规范】\n${extra
     skillUsed: storyboardSkill ? { id: storyboardSkill.id, name: storyboardSkill.name } : null,
     totalDurationSec: shots.reduce((acc, s) => acc + s.duration, 0),
     shotCount: shots.length,
-    provider: '离线规则模板（配置大模型 API 解锁真实导演拆镜）',
+    provider: partial.size ? llmRes.provider+' + 离线补镜' : '离线规则模板',
     usedFallback: true,
-    fallbackReason,
+    fallbackReason:partial.size?'已保留 '+partial.size+' 镜，离线补齐 '+(resolvedCount-partial.size)+' 镜，请复核补镜':fallbackReason,
     shots,
   };
 }
@@ -1354,7 +1458,7 @@ function finalizeCreationAgentResponse({ llmRes, text, characters = [] }) {
               ...(u.prompt ? { prompt: String(u.prompt).trim() } : {}),
               ...(u.text ? { text: String(u.text).trim() } : {}),
               ...(u.reason ? { reason: String(u.reason).trim() } : {}),
-              ...(typeof u.clipDuration === 'number' ? { clipDuration: Math.max(1, Math.min(15, Math.round(u.clipDuration))) } : {}),
+              ...(typeof u.clipDuration === 'number' ? { clipDuration: Math.max(1, Math.min(60, Math.round(u.clipDuration))) } : {}),
             }));
           if (!validUpdates.length) return null;
           return {
@@ -1821,7 +1925,7 @@ function buildStoryboardAgentMessages({
   bible = null,
   targetDurationSec = 60,
   resolvedCount = 6,
-  perShotSec = 5,
+  perShotSec = 5, maxSeconds = 15,
   characters = [],
   storyboardSkill = null,
   activeSkills = [],
@@ -1835,7 +1939,7 @@ function buildStoryboardAgentMessages({
 
   const shotsContext = existingShots.length
     ? existingShots
-        .slice(0, 28)
+        .slice(0, 120)
         .map(
           (s, i) =>
             `#${s.shotNumber || i + 1} [${s.arc || '镜头'} | 场景=${s.location || '未标'} | ${s.scale || ''} | ${s.camera || ''} | ${s.duration || 5}s | 模式=${s.recommendedMode || 'flf2v'} | 角色=${s.character || ''}]${s.transitionNote ? `\n  转场衔接：${String(s.transitionNote).slice(0, 140)}` : ''}\n  画面/H3提示词：${String(s.h3Prompt || s.visual || '').replace(/\s+/g, ' ').slice(0, 340)}\n  对白与音效：${String(s.dialogueAudio || '').replace(/\s+/g, ' ').slice(0, 160)}`
@@ -1862,7 +1966,7 @@ function buildStoryboardAgentMessages({
   const systemPrompt = `你是 Qiyu Studio 剧本分镜工作台的工业级「AI 分镜导演 Agent」（精通电影视听语言、生产级制作圣经、以及 MiniMax H3 音画同步工作流）。${primarySkillBlock}
 
 【当前剧本与分镜实时状态】
-- 目标总时长：约 ${targetDurationSec} 秒 | 目标镜头数：${resolvedCount} 镜（单镜建议 3–8 秒）
+- 目标总时长：约 ${targetDurationSec} 秒 | 目标镜头数：${resolvedCount} 镜（每镜 1 到 ${maxSeconds} 秒）
 - 当前制作圣经 (Production Bible)：
 ${formatBibleForPrompt(bible)}
 
@@ -1941,7 +2045,7 @@ ${charContext}${extraSkillContext ? `\n\n- 附加外部 Skill 规则：\n${extra
       if (!h || !h.text) continue;
       messages.push({
         role: h.role === 'assistant' ? 'assistant' : 'user',
-        content: String(h.text).slice(0, 1800),
+        content: String(h.text).slice(0, storyboardSkill?.id==='storyboard_cinematic_screenwriter'?8000:1800),
       });
     }
   }
@@ -1959,7 +2063,7 @@ function applyShotPatchesPreview(existingShots, patches) {
   });
 }
 
-function finalizeStoryboardAgentResponse({ llmRes, existingShots, existingBible, perShotSec, defaultChar, characters, storyboardSkill }) {
+function finalizeStoryboardAgentResponse({ llmRes, existingShots, existingBible, perShotSec, maxSeconds, defaultChar, characters, storyboardSkill }) {
   if (!llmRes?.text) return null;
 
   const parsed = extractJsonObject(llmRes.text);
@@ -1982,11 +2086,11 @@ function finalizeStoryboardAgentResponse({ llmRes, existingShots, existingBible,
     let normalizedPatches = [];
 
     if (op === 'replace_all' && Array.isArray(parsed.shots) && parsed.shots.length > 0) {
-      normalizedShots = parsed.shots.map((s, idx) => normalizeShotItem(s, idx, perShotSec, defaultChar));
+      normalizedShots = parsed.shots.map((s, idx) => normalizeShotItem(s, idx, perShotSec, defaultChar,maxSeconds));
     } else if (op === 'append_shots' && Array.isArray(parsed.shots) && parsed.shots.length > 0) {
       const offset = existingShots.length;
       normalizedShots = parsed.shots.map((s, idx) => {
-        const item = normalizeShotItem(s, offset + idx, perShotSec, defaultChar);
+        const item = normalizeShotItem(s, offset + idx, perShotSec, defaultChar,maxSeconds);
         return { ...item, id: `shot-${Date.now()}-${idx + 1}`, shotNumber: offset + idx + 1 };
       });
     } else if (op === 'patch_shots' && Array.isArray(parsed.patches) && parsed.patches.length > 0) {
@@ -1998,7 +2102,7 @@ function finalizeStoryboardAgentResponse({ llmRes, existingShots, existingBible,
           ...(p.location !== undefined ? { location: String(p.location || '').trim() } : {}),
           ...(p.scale ? { scale: String(p.scale).trim() } : {}),
           ...(p.camera ? { camera: String(p.camera).trim() } : {}),
-          ...(p.duration ? { duration: Math.max(1, Math.min(15, Math.round(Number(p.duration)))) } : {}),
+          ...(p.duration ? { duration: Math.max(1, Math.min(maxSeconds, Math.round(Number(p.duration)))) } : {}),
           ...(p.character ? { character: String(p.character).trim() } : {}),
           ...(p.recommendedMode && ['t2v', 'i2v', 'flf2v', 'ref2va'].includes(String(p.recommendedMode).toLowerCase())
             ? { recommendedMode: String(p.recommendedMode).toLowerCase() }
@@ -2060,7 +2164,7 @@ async function buildStoryboardFallbackResponse({
   text,
   story,
   targetDurationSec,
-  resolvedCount,
+  resolvedCount, maxSeconds,
   characters,
   bible,
   storyboardSkill,
@@ -2075,11 +2179,11 @@ async function buildStoryboardFallbackResponse({
       : '大模型 API 暂未返回有效结果，请检查 API 地址、Key 或模型名后重试';
 
   const wantsBreakdown = /拆|分镜|重写|生成镜头|镜头表|全套|帮我写/.test(text);
-  if (wantsBreakdown) {
+  if (wantsBreakdown && !text.includes("patch_shots")) {
     const bd = await breakdownScript({
       story: story?.trim() || text,
       targetDurationSec,
-      shotCount: resolvedCount,
+      shotCount: resolvedCount, maxSeconds,
       characters,
       bible,
       storyboardSkill,
@@ -2125,7 +2229,7 @@ export async function runStoryboardAgent({
   shots = [],
   bible = null,
   targetDurationSec = 60,
-  shotCount = 6,
+  shotCount = 6, maxSeconds = 15,
   characters = [],
   storyboardSkill = null,
   llmConfig = null,
@@ -2133,8 +2237,9 @@ export async function runStoryboardAgent({
 }) {
   const text = String(message || '').trim();
   const existingShots = Array.isArray(shots) ? shots : [];
-  const resolvedCount = Math.max(2, Math.min(24, Number(shotCount) || Math.max(4, existingShots.length || 6)));
-  const perShotSec = Math.max(2, Math.min(15, Math.round(Number(targetDurationSec || resolvedCount * 5) / resolvedCount)));
+  maxSeconds = Math.min(60,Math.max(1,Math.round(Number(maxSeconds)||15)));
+  const resolvedCount = Math.max(1, Math.min(120, Math.round(Number(shotCount)) || existingShots.length || 6));
+  const perShotSec = Math.max(1, Math.min(maxSeconds, Math.round(Number(targetDurationSec || resolvedCount * 5) / resolvedCount)));
   const defaultChar = bible?.characters?.[0]?.name || characters?.[0]?.name || '主角';
 
   if (!text) {
@@ -2162,7 +2267,7 @@ export async function runStoryboardAgent({
     bible,
     targetDurationSec,
     resolvedCount,
-    perShotSec,
+    perShotSec, maxSeconds,
     characters,
     storyboardSkill,
     activeSkills,
@@ -2178,7 +2283,7 @@ export async function runStoryboardAgent({
     llmRes,
     existingShots,
     existingBible: bible,
-    perShotSec,
+    perShotSec, maxSeconds,
     defaultChar,
     characters,
     storyboardSkill,
@@ -2189,7 +2294,7 @@ export async function runStoryboardAgent({
     text,
     story,
     targetDurationSec,
-    resolvedCount,
+    resolvedCount, maxSeconds,
     characters,
     bible,
     storyboardSkill,
@@ -2207,7 +2312,7 @@ export async function runStoryboardAgentStream(
     shots = [],
     bible = null,
     targetDurationSec = 60,
-    shotCount = 6,
+    shotCount = 6, maxSeconds = 15,
     characters = [],
     storyboardSkill = null,
     llmConfig = null,
@@ -2217,8 +2322,9 @@ export async function runStoryboardAgentStream(
 ) {
   const text = String(message || '').trim();
   const existingShots = Array.isArray(shots) ? shots : [];
-  const resolvedCount = Math.max(2, Math.min(24, Number(shotCount) || Math.max(4, existingShots.length || 6)));
-  const perShotSec = Math.max(2, Math.min(15, Math.round(Number(targetDurationSec || resolvedCount * 5) / resolvedCount)));
+  maxSeconds = Math.min(60,Math.max(1,Math.round(Number(maxSeconds)||15)));
+  const resolvedCount = Math.max(1, Math.min(120, Math.round(Number(shotCount)) || existingShots.length || 6));
+  const perShotSec = Math.max(1, Math.min(maxSeconds, Math.round(Number(targetDurationSec || resolvedCount * 5) / resolvedCount)));
   const defaultChar = bible?.characters?.[0]?.name || characters?.[0]?.name || '主角';
 
   if (!text) {
@@ -2253,7 +2359,7 @@ export async function runStoryboardAgentStream(
     bible,
     targetDurationSec,
     resolvedCount,
-    perShotSec,
+    perShotSec, maxSeconds,
     characters,
     storyboardSkill,
     activeSkills,
@@ -2286,7 +2392,7 @@ export async function runStoryboardAgentStream(
     llmRes,
     existingShots,
     existingBible: bible,
-    perShotSec,
+    perShotSec, maxSeconds,
     defaultChar,
     characters,
     storyboardSkill,
@@ -2300,7 +2406,7 @@ export async function runStoryboardAgentStream(
     text,
     story,
     targetDurationSec,
-    resolvedCount,
+    resolvedCount, maxSeconds,
     characters,
     bible,
     storyboardSkill,

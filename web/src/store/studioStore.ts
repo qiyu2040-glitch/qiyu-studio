@@ -1,4 +1,6 @@
+import {allowH3,hardCutPrompt,planStoryRefs,storyKey,shotInputMode,storyboardInput,type StoryAnchor} from '../data/storyRefs';
 import {clearFixed} from '../geometry'
+import { handleCanvasCommand } from './canvasControl';
 import { create } from 'zustand';
 import type {
   AssetItem,
@@ -12,38 +14,91 @@ import type {
   CustomWorkflowItem,
   HardwareInfo,
   LlmConfig,
+  MediaApiConfig,
+  MediaApiPreset,
+  MediaApiProtocolMeta,
+  MediaApiProvider,
   NodeGroup,
   NodeKind,
   PromptSkillItem,
+  QueueConcurrencyStatus,
   QueueJobItem,
   ScriptBible,
   ScriptShot,
   SkillTemplate,
 } from '../types/canvas';
-import { NODE_DEFAULTS, generationSettings, VIDEO_MODEL_PRESETS, IMAGE_MODEL_PRESETS, composeStudioPrompt } from '../data/presets';
-import { api } from '../services/api';
+import {shotTags} from '../data/shotTags';
+import { modelInfo,videoPolicy,videoLimit, videoSeconds, qutuNotice, qutuVideo, qutuKling, klingReferenceNotice, videoMinimum, isCompatVideoPreset } from '../data/videoDuration';
+import { NODE_DEFAULTS, generationSettings, VIDEO_MODEL_PRESETS, IMAGE_MODEL_PRESETS, DEFAULT_IMAGE_MODEL, composeStudioPrompt } from '../data/presets';
+import {modelDefault,modelItems} from '../data/modelDefaults';
+import { api, bindMediaContext } from '../services/api';
+import { openHub, queueMissingModelDownloads } from '../services/workflowHub';
 import { formatElapsedZh } from '../utils/timeFormat';
+
+import { readDeletedPage, refreshCanvasBin, deletedCanvases, forgetDeletedCanvas, putDeletedCanvas, type DeletedCanvas } from './canvasTrash';
 
 let idSeq = 1;
 const uid = (prefix: string) => `${prefix}-${Date.now().toString(36)}-${idSeq++}`;
 
+export function findOpenCanvasSpot(
+  nodes: Array<{ x: number; y: number; width: number; height: number }>,
+  baseX: number,
+  baseY: number,
+  width = 340,
+  height = 250,
+  gap = 42,
+): [number, number] {
+  const overlaps = (x: number, y: number) =>
+    nodes.some(
+      (n) =>
+        x < n.x + (n.width || 320) + gap &&
+        x + width + gap > n.x &&
+        y < n.y + (n.height || 230) + gap &&
+        y + height + gap > n.y,
+    );
+  if (!overlaps(baseX, baseY)) return [Math.round(baseX), Math.round(baseY)];
+  const stepX = width + gap;
+  const stepY = height + gap;
+  for (let ring = 1; ring <= 8; ring++) {
+    const candidates: Array<[number, number]> = [
+      [baseX + ring * stepX, baseY],
+      [baseX, baseY + ring * stepY],
+      [baseX + ring * stepX, baseY + stepY],
+      [baseX - ring * stepX, baseY],
+      [baseX, baseY - ring * stepY],
+    ];
+    for (const [cx, cy] of candidates) {
+      if (!overlaps(cx, cy)) return [Math.round(cx), Math.round(cy)];
+    }
+  }
+  return [Math.round(baseX + nodes.length * 48), Math.round(baseY + (nodes.length % 4) * 48)];
+}
+
 export type ToolMode = 'select' | 'connect';
-export type SidebarTab = null | 'nodes' | 'plaza' | 'assets' | 'add' | 'tools' | 'workflows' | 'cloud';
+export type SidebarTab = null | 'nodes' | 'plaza' | 'assets' | 'add' | 'tools' | 'workflows' | 'cloud' | 'apis';
+
+export interface ToastAction {
+  label: string;
+  onClick: () => void;
+}
 
 interface ToastMsg {
   id: string;
   text: string;
   tone?: 'info' | 'success' | 'error';
+  action?: ToastAction;
+  secondaryAction?: ToastAction;
 }
 
-interface HistorySnapshot {
+export interface HistorySnapshot {
   nodes: CanvasNode[];
   edges: CanvasEdge[];
   groups: NodeGroup[];
 }
 
-interface StudioState {
+export interface StudioState {
   projectId: string;
+  saveRevision: string;
   projectName: string;
   canvases: CanvasTabPage[];
   activeCanvasId: string;
@@ -51,7 +106,7 @@ interface StudioState {
   edges: CanvasEdge[];
   groups: NodeGroup[];
   selectedNodeIds: string[];
-  selectedEdgeId: string | null;
+  selectedEdgeIds: string[];
   historyPast: HistorySnapshot[];
   historyFuture: HistorySnapshot[];
   canvasHistories: Record<string, { past: HistorySnapshot[]; future: HistorySnapshot[] }>;
@@ -73,6 +128,8 @@ interface StudioState {
   activeSidebarTab: SidebarTab;
   sidebarExpanded: boolean;
   editorDockOpen: boolean;
+  editorTargetId?:string;
+  editorTransfer?:{ids:string[];canvas:string;open:boolean;target?:string};
   queueDrawerOpen: boolean;
   minimapOpen: boolean;
   videoToolsModal: { open: boolean; initialTab: 'keyframes' | 'trim' | 'crop'; videoUrl?: string };
@@ -99,11 +156,20 @@ interface StudioState {
   customWorkflows: CustomWorkflowItem[];
   skillsDir: string;
   llmConfig: LlmConfig | null;
+  mediaApiConfig: MediaApiConfig;
+  mediaApiPresets: MediaApiPreset[];
+  mediaApiProtocols: MediaApiProtocolMeta[];
+  queueConcurrency: QueueConcurrencyStatus;
   queueJobs: QueueJobItem[];
   toasts: ToastMsg[];
 
   // Actions
-  pushToast: (text: string, tone?: 'info' | 'success' | 'error') => void;
+  pushToast: (
+    text: string,
+    tone?: 'info' | 'success' | 'error',
+    opts?: { action?: ToastAction; secondaryAction?: ToastAction; durationMs?: number },
+  ) => void;
+  dismissToast: (id: string) => void;
   bootstrap: (replaceProject?: boolean) => Promise<void>;
   refreshHardware: () => Promise<void>;
   refreshComfy: () => Promise<void>;
@@ -114,11 +180,17 @@ interface StudioState {
   refreshCustomWorkflows: () => Promise<void>;
   refreshQueue: () => Promise<void>;
   saveLlmConfig: (patch: Partial<LlmConfig>) => Promise<void>;
+  refreshMediaApiConfig: () => Promise<void>;
+  setMediaApiConcurrency: (concurrency: number) => Promise<void>;
+  saveMediaApiProvider: (provider: Partial<MediaApiProvider>) => Promise<MediaApiProvider>;
+  deleteMediaApiProvider: (id: string) => Promise<void>;
 
   setProjectName: (name: string) => void;
+  acceptProjectName: (name: string, saveRevision: string) => void;
   switchCanvas: (canvasId: string) => void;
   createCanvas: () => void;
   deleteCanvas: (canvasId: string) => void;
+  restoreCanvas: (projectId: string, item: DeletedCanvas) => Promise<string>;
   pushHistory: () => void;
   batchEdit: (edit: () => void) => void;
   undo: () => void;
@@ -145,17 +217,20 @@ interface StudioState {
   addNode: (kind: NodeKind, x: number, y: number, overrides?: Partial<CanvasNode>) => CanvasNode;
   updateNode: (id: string, patch: Partial<CanvasNode>) => void;
   moveNodes: (ids: string[], dx: number, dy: number) => void;
-  duplicateNodes: (ids: string[]) => void;
+  duplicateNodes: (ids: string[], options?: { source?: HistorySnapshot; offset?: {x:number; y:number}; drag?: boolean }) => void;
   alignSelected: (mode: 'left' | 'top' | 'centerX' | 'row' | 'grid') => void;
   deleteSelected: () => void;
   deleteNodeById: (id: string) => void;
   selectNodes: (ids: string[]) => void;
-  selectEdge: (id: string | null) => void;
+  selectEdges: (ids: string[]) => void;
   addEdge: (sourceId: string, targetId: string, role?: CanvasEdge['role'], label?: string) => void;
   deleteEdge: (id: string) => void;
+  deleteEdges: (ids: string[]) => void;
   reorderIncomingEdge: (targetId: string, edgeId: string, direction: -1 | 1) => void;
   moveIncomingEdge: (targetId: string, fromEdgeId: string, toEdgeId: string) => void;
-  groupSelected: () => void;
+  groupSelected: (promptForName?: boolean) => void;
+  groupNameEdit: { id: string; fresh: boolean } | null;
+  renameGroup: (id: string, title: string) => void;
   ungroupSelected: () => void;
   autoLayout: () => void;
 
@@ -165,11 +240,11 @@ interface StudioState {
   attachAssetToAgent: (asset: AssetItem) => void;
   removeAttachedAsset: (id: string) => void;
   clearAgentAttachments: () => void;
-  sendSelectedToEditor: (ids: string[], openFull?: boolean) => void;
+  sendSelectedToEditor: (ids: string[], openFull?: boolean,targetId?:string,policy?:'replace'|'keep'|'append') => void;
   saveSelectionAsSkill: (name: string, ids: string[]) => Promise<void>;
   instantiateSkill: (skill: SkillTemplate) => void;
 
-  spawnStoryboardPipeline: (story: string, shots: ScriptShot[], originNodeId?: string, bible?: ScriptBible | null) => void;
+  spawnStoryboardPipeline: (story: string, shots: ScriptShot[], originNodeId?: string, bible?: ScriptBible | null, settings?:CanvasNode['scriptData']) => string | undefined;
   setExpandedPanelNode: (id: string | null) => void;
   setAgentOpen: (open: boolean) => void;
   setAgentRunning: (running: boolean) => void;
@@ -193,7 +268,8 @@ function createInitialNode(
   y: number,
   existingNodes: CanvasNode[],
   overrides?: Partial<CanvasNode>,
-  vramTotalMB = 0
+  vramTotalMB = 0,
+  defaults?: ReturnType<typeof modelDefault>
 ): CanvasNode {
   const def = NODE_DEFAULTS[kind];
   const sameCount = existingNodes.filter((n) => n.kind === kind).length + 1;
@@ -239,14 +315,15 @@ function createInitialNode(
     base.prompt = '';
     base.advanced!.steps = 8;
   } else if (kind === 'image') {
-    base.modelPreset = 'moss-sft-int8';
+    base.modelPreset = overrides?.modelPreset || DEFAULT_IMAGE_MODEL.id;
+    const matchedImagePreset = IMAGE_MODEL_PRESETS.find((m) => m.id === base.modelPreset);
     base.imageMode = 't2i';
     base.aspect = '16:9';
     base.resolutionTier = smallGpu?'384P':'1K';
     base.batchCount = 1;
     base.prompt = '';
-    base.advanced!.steps = 24;
-    base.advanced!.cfg = 3.0;
+    base.advanced!.steps = matchedImagePreset?.steps ?? DEFAULT_IMAGE_MODEL.steps;
+    base.advanced!.cfg = base.modelPreset === 'qwen-image' || base.modelPreset === 'anima' ? 4.0 : base.modelPreset === 'z-image' || base.modelPreset === 'h3-image-int8' ? 1.0 : 2.5;
     base.advanced!.loraName = '';
   } else if (kind === 'text') {
     base.text = '';
@@ -305,8 +382,8 @@ function createInitialNode(
       url: '',
       name: '未加载音轨',
       duration: 0,
-      sampleRate: 32000,
-      channels: 2,
+      sampleRate: 0,
+      channels: 0,
       peaks: [],
       trimStart: 0,
       trimEnd: 0,
@@ -314,13 +391,24 @@ function createInitialNode(
     };
   }
 
-  if((kind==='video'||kind==='image')&&!overrides?.modelPreset&&!overrides?.mediaUrl){
-    try{
-      const key='desk.presets.'+kind
-      const chosen=localStorage.getItem(key+'.default')
-      const preset=chosen&&JSON.parse(localStorage.getItem(key)||'{}')[chosen]
-      if(preset?.modelPreset)return {...base,...preset,...overrides}
-    }catch{}
+  if(defaults){
+    const {model,preset}=defaults;
+    base.modelPreset=model.id;
+    base.advanced!.steps=model.steps;
+    if(!model.isApi&&!model.isCustom)base.advanced!.cfg=model.id.startsWith('moss')?3:1;
+    if(model.resolution)base.resolutionTier=model.resolution;
+    if(kind==='video'){
+      if(!model.isApi&&!model.isCustom&&model.id.includes('ref2va'))base.videoMode='ref2va';
+      if(model.modes?.length&&!model.modes.includes('t2v')){
+        const supported=model.modes.find(m=>['i2v','ref2va','flf2v','controlnet_union'].includes(m));
+        if(supported)base.videoMode=supported as CanvasNode['videoMode'];
+      }
+    }
+    if(preset)return {...base,...preset,...overrides};
+  }
+  if(overrides?.modelPreset && !overrides.advanced && (kind==='video'||kind==='image')){
+    const preset=(kind==='video'?VIDEO_MODEL_PRESETS:IMAGE_MODEL_PRESETS).find(m=>m.id===overrides.modelPreset);
+    if(preset)base.advanced!.steps=preset.steps;
   }
   return { ...base, ...overrides };
 }
@@ -342,7 +430,7 @@ function relabelIncomingVisualEdges(edges: CanvasEdge[], nodes: CanvasNode[], ta
   const dstNode = nodeMap.get(targetId);
   if (!dstNode || (dstNode.kind !== 'video' && dstNode.kind !== 'image')) return edges;
 
-  const visualIncoming = edges.filter((e) => e.targetId === targetId && isVisualUpstreamNode(nodeMap.get(e.sourceId)));
+  const visualIncoming = edges.filter((e) => e.targetId === targetId && e.storyLink!=='h3_context' && storyboardInput(e,nodeMap.get(targetId)) && isVisualUpstreamNode(nodeMap.get(e.sourceId)));
   if (visualIncoming.length === 0) return edges;
 
   // Preserve explicit first/last frame labels in flf2v mode
@@ -378,6 +466,74 @@ let isBootstrapped = false;
 let snapshotDirty = false;
 let applyingProject = false;
 let revision = 0;
+let saveConflict = false;
+let loadSequence = 0;
+let queueReadSequence = 0;
+// Missing entries count only on successful full polls. A transient disconnect is not a cancellation.
+const missingSince = new WeakMap<CanvasNode,number>();
+const resetCanvasBindings = ():Partial<StudioState> => ({
+  agentAttachedNodeIds:[], agentPickMode:false, expandedPanelNodeId:null,
+  editorTransfer:undefined,editorTargetId:undefined,groupNameEdit:null,
+  assetModalOpen:false,assetModalCallbackNodeId:null,
+  videoToolsModal:{open:false,initialTab:'keyframes'},compareModal:null,imagePreviewModal:null,
+});
+
+export async function requireSavedProject() {
+  const s=useStudioStore.getState();
+  if (!isBootstrapped || writing || (s.saveStatus!=='saved' && !(await s.saveToServer(true))))
+    throw Error('当前项目未保存，操作已取消。请检查保存状态。');
+  const current=useStudioStore.getState();
+  if (s.projectId!==current.projectId || current.saveStatus!=='saved')
+    throw Error('项目已变化，请重新操作。');
+  return current;
+}
+
+// Check the edit snapshot taken before the server-side switch, not just the later reload.
+export async function reloadChangedProject(saved:StudioState) {
+  const current=useStudioStore.getState();
+  if(current.saveStatus!=='saved'||current.projectId!==saved.projectId||current.saveRevision!==saved.saveRevision||
+    current.nodes!==saved.nodes||current.canvases!==saved.canvases||current.edges!==saved.edges||current.groups!==saved.groups)
+    throw Error('切换期间画布已变更，本窗口的编辑已保留。请先备份，再刷新核对项目。');
+  await current.bootstrap(true);
+}
+
+export function isSubmitting(origin:SubmissionOrigin,id:string){
+  return pendingSubmitNodeIds.has(submissionKey(origin.projectId,origin.canvasId,id));
+}
+
+export function assertSameNode(original:CanvasNode){
+  if(useStudioStore.getState().nodes.find(n=>n.id===original.id)!==original)
+    throw Error('节点已变化，未覆盖当前内容。请核对原项目与资产库。');
+}
+
+// No placeholder siblings or orders if another click won, or payload inputs changed during preflight.
+export function canSubmitFrom(origin:StudioState,targets:CanvasNode[]){
+  const current=useStudioStore.getState();
+  if(current.projectId!==origin.projectId || current.activeCanvasId!==origin.activeCanvasId ||
+     current.mediaApiConfig!==origin.mediaApiConfig)return false;
+  const scope={projectId:origin.projectId,canvasId:origin.activeCanvasId};
+  const byId=new Map(current.nodes.map(n=>[n.id,n]));
+  const ids=new Set(targets.map(n=>n.id));
+  if(targets.some(n=>byId.get(n.id)!==n||n.lockedGeneration||n.activeJobId||n.status==='queued'||
+      n.status==='running'||isSubmitting(scope,n.id)))return false;
+  const relevant=(edge:CanvasEdge)=>ids.has(edge.targetId);
+  const before=origin.edges.filter(relevant),after=current.edges.filter(relevant);
+  if(before.length!==after.length||before.some((e,i)=>e!==after[i]))return false;
+  const upstream=new Set(before.map(e=>e.sourceId));
+  return !origin.nodes.some(n=>upstream.has(n.id)&&byId.get(n.id)!==n);
+}
+function protectUnsavedEdits(err:unknown,manual:boolean) {
+  if (!/其他窗口保存|项目已切换/.test((err as Error)?.message||'')) return;
+  saveConflict=true;
+  if(!manual || typeof window==='undefined' || !window.confirm('服务器上的项目已更新，已拦截覆盖。下载本窗口的工程 JSON 留存修改？不包含媒体文件。'))return;
+  const {expectedRevision,...project}=buildCurrentProjectPayload(useStudioStore.getState()).payload;
+  const url=URL.createObjectURL(new Blob([JSON.stringify({project})],{type:'application/json'}));
+  const link=document.createElement('a');
+  link.href=url;
+  link.download='弃淤画布-未合并修改-'+Date.now()+'.json';
+  link.click();
+  window.setTimeout(()=>URL.revokeObjectURL(url),30000);
+}
 let writing = false;
 const pendingSubmitNodeIds = new Set<string>();
 
@@ -391,6 +547,7 @@ function buildCurrentProjectPayload(s: StudioState) {
     syncedCanvases,
     payload: {
       projectId:s.projectId,
+      expectedRevision:s.saveRevision,
       projectName: s.projectName,
       activeCanvasId: s.activeCanvasId,
       canvases: syncedCanvases,
@@ -417,11 +574,47 @@ function scheduleAutosaveInterval() {
   }, intervalMs);
 }
 
-export function setNodesSubmitting(ids: string[], submitting: boolean) {
-  for (const id of ids) {
-    if (submitting) pendingSubmitNodeIds.add(id);
-    else pendingSubmitNodeIds.delete(id);
-  }
+type SubmissionOrigin = {projectId:string; canvasId:string};
+const submissionKey=(projectId:string,canvasId:string,id:string)=>JSON.stringify([projectId,canvasId,id]);
+
+// Keep the original destination even when the user switches tabs during HTTP submission.
+export function beginSubmission(origin:SubmissionOrigin,ids:string[]) {
+  const keys=ids.map(id=>submissionKey(origin.projectId,origin.canvasId,id));
+  if(keys.some(k=>pendingSubmitNodeIds.has(k))) return null;
+  keys.forEach(k=>pendingSubmitNodeIds.add(k));
+  const previous=new Set(useStudioStore.getState().queueJobs.map(j=>j.id));
+  let settled=false;
+  return (jobs:QueueJobItem[],error?:string)=>{
+    if(settled)return false;
+    settled=true;
+    keys.forEach(k=>pendingSubmitNodeIds.delete(k));
+    const belongs=(j:QueueJobItem)=>j?.id&&(!j.projectId||j.projectId===origin.projectId)&&(!j.canvasId||j.canvasId===origin.canvasId);
+    const byNode=new Map(jobs.filter(belongs).map(j=>[j.nodeId,j]));
+    const liveJobs=useStudioStore.getState().queueJobs;
+    // A WebSocket acknowledgement can arrive before a lost/rejected POST response.
+    for(const id of ids){
+      if(byNode.has(id))continue;
+      const matches=liveJobs.filter(j=>j.nodeId===id&&j.projectId===origin.projectId&&j.canvasId===origin.canvasId&&!previous.has(j.id));
+      if(matches.length===1)byNode.set(id,matches[0]);
+    }
+    const targets=new Set(ids);
+    const apply=(list:CanvasNode[])=>list.map((n):CanvasNode=>{
+      if(!targets.has(n.id))return n;
+      const job=byNode.get(n.id);
+      if(job?.id){
+        const latest=liveJobs.find(j=>j.id===job.id && j.nodeId===n.id && belongs(j));
+        const attached={...n,activeJobId:job.id};
+        return latest?reconcileNodeList(origin.projectId,origin.canvasId,[attached],[latest]).nodes[0]:attached;
+      }
+      return {...n,status:'failed',progress:0,indeterminate:false,renderStartedAt:null,statusMessage:error||'未收到任务编号，请先核对队列',activeJobId:null};
+    });
+    useStudioStore.setState(s=>{
+      if(s.projectId!==origin.projectId)return s;
+      if(s.activeCanvasId===origin.canvasId)return {nodes:apply(s.nodes)};
+      return {canvases:s.canvases.map(c=>c.id===origin.canvasId?{...c,nodes:apply(c.nodes)}:c)};
+    });
+    return ids.every(id=>byNode.has(id));
+  };
 }
 
 function applyCompletedJobToNode(n: CanvasNode, job: QueueJobItem): CanvasNode {
@@ -442,6 +635,7 @@ function applyCompletedJobToNode(n: CanvasNode, job: QueueJobItem): CanvasNode {
     status: 'completed',
     progress: 100,
     statusMessage: doneMsg,
+    indeterminate:false,
     activeJobId: null,
     renderStartedAt: null,
     lastElapsedSec: elapsedSec,
@@ -462,11 +656,13 @@ function applyCompletedJobToNode(n: CanvasNode, job: QueueJobItem): CanvasNode {
 }
 
 function reconcileNodeList(
+  projectId:string, canvasId:string,
   nodes: CanvasNode[],
   jobs: QueueJobItem[],
-  forceJob?: QueueJobItem | null
+  forceJob?: QueueJobItem | null,
+  authoritative = false
 ): { nodes: CanvasNode[]; changed: boolean; newlyCompleted: number } {
-  if (!nodes.length || (!jobs.length && !forceJob)) {
+  if (!nodes.length || (!jobs.length && !forceJob && !authoritative)) {
     return { nodes, changed: false, newlyCompleted: 0 };
   }
 
@@ -490,28 +686,39 @@ function reconcileNodeList(
   let newlyCompleted = 0;
 
   const nextNodes: CanvasNode[] = nodes.map((n): CanvasNode => {
-    if (pendingSubmitNodeIds.has(n.id)) return n;
+    if (pendingSubmitNodeIds.has(submissionKey(projectId,canvasId,n.id))) return n;
 
     const isPendingOnCanvas = n.status === 'queued' || n.status === 'running' || Boolean(n.activeJobId);
-    const isForcedTarget = Boolean(forceJob && forceJob.nodeId === n.id);
-    if (!isPendingOnCanvas && !isForcedTarget) return n;
+    const newest = latestJobByNodeId.get(n.id);
+    const isForcedTarget = !!forceJob && forceJob.nodeId===n.id &&
+      (forceJob.id===n.activeJobId || (newest?.id===forceJob.id && (!n.activeJobId || !jobById.has(n.activeJobId))));
+    const canResume = newest?.projectId === projectId && newest.canvasId === canvasId &&
+      (newest.status==='running' || newest.status==='queued' || newest.status==='paused_recovery');
+    if (!isPendingOnCanvas && !isForcedTarget && !canResume) return n;
 
     let job: QueueJobItem | undefined;
     if (isForcedTarget && forceJob) {
       job = forceJob;
     } else if (n.activeJobId) {
-      const exact = jobById.get(n.activeJobId);
-      const latest = latestJobByNodeId.get(n.id);
-      if (exact && latest && latest.id !== exact.id && (latest.createdAt || '') > (exact.createdAt || '')) {
-        job = latest;
-      } else {
-        job = exact || latest;
-      }
+      job = jobById.get(n.activeJobId);
+      if(job?.nodeId && job.nodeId!==n.id)job=undefined;
+      if (!job && newest && (newest.status==='running'||newest.status==='queued')) job=newest;
     } else {
       job = latestJobByNodeId.get(n.id);
     }
 
-    if (!job) return n;
+    if (!job) {
+      if (!authoritative || !isPendingOnCanvas) return n;
+      const missing = missingSince.get(n);
+      if (missing===undefined) missingSince.set(n,Date.now());
+      else if (Date.now()-missing>=5000) {
+        changed=true;
+        return {...n,status:'failed',activeJobId:null,renderStartedAt:null,progress:0,indeterminate:false,
+          statusMessage:'队列中未找到该任务，执行结果未知。请先核对引擎、订单和资产，避免重复提交。'};
+      }
+      return n;
+    }
+    missingSince.delete(n);
 
     if (job.status === 'completed') {
       const updated = applyCompletedJobToNode(n, job);
@@ -532,7 +739,7 @@ function reconcileNodeList(
       const errMsg = job.error || job.message || '生成失败';
       if (n.status !== 'failed' || n.statusMessage !== errMsg || n.activeJobId || n.renderStartedAt) {
         changed = true;
-        return { ...n, status: 'failed', progress: 0, statusMessage: errMsg, activeJobId: null, renderStartedAt: null };
+        return { ...n, status: 'failed', progress: 0, indeterminate:false, statusMessage: errMsg, activeJobId: null, renderStartedAt: null };
       }
       return n;
     }
@@ -540,9 +747,9 @@ function reconcileNodeList(
     if (job.status === 'cancelled') {
       const nextStatus: CanvasNode['status'] = n.mediaUrl ? 'completed' : 'idle';
       const nextProgress = n.mediaUrl ? 100 : 0;
-      if (n.status !== nextStatus || n.progress !== nextProgress || n.statusMessage !== '' || n.activeJobId || n.renderStartedAt) {
+      if (n.status !== nextStatus || n.progress !== nextProgress || n.indeterminate || n.statusMessage !== '' || n.activeJobId || n.renderStartedAt) {
         changed = true;
-        return { ...n, status: nextStatus, progress: nextProgress, statusMessage: '', activeJobId: null, renderStartedAt: null };
+        return { ...n, status: nextStatus, progress: nextProgress, indeterminate:false, statusMessage: '', activeJobId: null, renderStartedAt: null };
       }
       return n;
     }
@@ -551,18 +758,18 @@ function reconcileNodeList(
       const msg = job.message || '上次服务重启中断，请在队列顶部恢复';
       if (n.status !== 'idle' || n.statusMessage !== msg || n.activeJobId !== job.id || n.renderStartedAt) {
         changed = true;
-        return { ...n, status: 'idle', progress: 0, statusMessage: msg, activeJobId: job.id, renderStartedAt: null };
+        return { ...n, status: 'idle', progress: 0, indeterminate:false, statusMessage: msg, activeJobId: job.id, renderStartedAt: null };
       }
       return n;
     }
 
     if (job.status === 'running') {
-      const nextProgress =
-        n.status === 'running' ? Math.max(n.progress || 0, job.progress || 0) : job.progress || 5;
+      const nextProgress = Number.isFinite(job.progress)? Math.min(100,Math.max(0,job.progress)) : 0;
       const nextMsg = job.message || n.statusMessage;
       const nextStartedAt = job.startedAt || n.renderStartedAt || new Date().toISOString();
       if (
         n.status !== 'running' ||
+        n.indeterminate !== job.indeterminate ||
         n.progress !== nextProgress ||
         n.statusMessage !== nextMsg ||
         n.activeJobId !== job.id ||
@@ -572,7 +779,7 @@ function reconcileNodeList(
         return {
           ...n,
           status: 'running',
-          progress: nextProgress,
+          progress: nextProgress,indeterminate:job.indeterminate,
           statusMessage: nextMsg,
           activeJobId: job.id,
           renderStartedAt: nextStartedAt,
@@ -584,10 +791,10 @@ function reconcileNodeList(
 
     if (job.status === 'queued') {
       const nextMsg = job.message || n.statusMessage;
-      const nextProgress = job.progress || n.progress || 0;
-      if (n.status !== 'queued' || n.statusMessage !== nextMsg || n.activeJobId !== job.id || n.renderStartedAt) {
+      const nextProgress = job.progress || 0;
+      if (n.status !== 'queued' || n.progress !== nextProgress || n.indeterminate !== job.indeterminate || n.statusMessage !== nextMsg || n.activeJobId !== job.id || n.renderStartedAt) {
         changed = true;
-        return { ...n, status: 'queued', progress: nextProgress, statusMessage: nextMsg, activeJobId: job.id, renderStartedAt: null };
+        return { ...n, status: 'queued', progress: nextProgress, indeterminate:job.indeterminate, statusMessage: nextMsg, activeJobId: job.id, renderStartedAt: null };
       }
       return n;
     }
@@ -599,13 +806,33 @@ function reconcileNodeList(
 }
 
 function reconcileAllCanvases(
+  projectId: string,
   nodes: CanvasNode[],
   canvases: CanvasTabPage[],
   activeCanvasId: string,
   jobs: QueueJobItem[],
-  forceJob?: QueueJobItem | null
+  forceJob?: QueueJobItem | null,
+  authoritative = false
 ): { nodes: CanvasNode[]; canvases: CanvasTabPage[]; changed: boolean; newlyCompleted: number } {
-  const activeRes = reconcileNodeList(nodes, jobs, forceJob);
+  // Imported project copies can share node ids. Keep the global queue visible
+  // but never write another project's output into this copy.
+  jobs = jobs.filter(j => !j.projectId || j.projectId === projectId);
+  if (forceJob?.projectId && forceJob.projectId !== projectId) forceJob = null;
+  // Legacy jobs lack canvasId. Only match an ambiguous ID if one page owns the active job.
+  const owners=new Map<string,string|null>();
+  const activeOwners=new Map<string,string|null>();
+  if(canvases.length>1 && (jobs.some(j=>!j.canvasId) || (forceJob && !forceJob.canvasId))){
+    for(const page of canvases) for(const n of page.id===activeCanvasId?nodes:page.nodes||[]){
+      owners.set(n.id,owners.has(n.id)?null:page.id);
+      if(n.activeJobId) activeOwners.set(n.activeJobId,activeOwners.has(n.activeJobId)?null:page.id);
+    }
+  }
+  const reconcilePage=(id:string,list:CanvasNode[])=>{
+    const belongs=(j:QueueJobItem)=>j.canvasId ? j.canvasId===id :
+      (!j.nodeId || owners.get(j.nodeId)!==null) || activeOwners.get(j.id)===id;
+    return reconcileNodeList(projectId,id,list,jobs.filter(belongs),forceJob && belongs(forceJob)?forceJob:null,authoritative);
+  };
+  const activeRes = reconcilePage(activeCanvasId,nodes);
   let anyChanged = activeRes.changed;
   let totalCompleted = activeRes.newlyCompleted;
 
@@ -618,7 +845,7 @@ function reconcileAllCanvases(
       }
       return c;
     }
-    const r = reconcileNodeList(c.nodes || [], jobs, forceJob);
+    const r = reconcilePage(c.id,c.nodes || []);
     if (r.changed) {
       canvasesChanged = true;
       anyChanged = true;
@@ -645,9 +872,51 @@ function hasAnyPendingNodes(nodes: CanvasNode[], canvases: CanvasTabPage[], acti
   return false;
 }
 
+// Graph edits cannot rewind asynchronous job state or a newer rendered version.
+function restoreEdits(snapshot:CanvasNode[],live:CanvasNode[],jobs:QueueJobItem[]){
+  const current=new Map(live.map(n=>[n.id,n]));
+  return snapshot.map(old=>{
+    if(old.kind!=='video'&&old.kind!=='image')return old;
+    const n=current.get(old.id);
+    if(!n){
+      const job=old.activeJobId&&jobs.find(j=>j.id===old.activeJobId&&j.nodeId===old.id);
+      return job&&job.status==='completed'?applyCompletedJobToNode(old,job):old;
+    }
+    const active=!!(old.activeJobId||n.activeJobId||['running','queued'].includes(old.status||'')||['running','queued'].includes(n.status||''));
+    const changed=(n.versions||[]).some(v=>v.job&&!old.versions?.some(o=>o.job===v.job));
+    if(!active&&!changed)return old;
+    const result={...old,status:n.status,activeJobId:n.activeJobId,progress:n.progress,indeterminate:n.indeterminate,
+      statusMessage:n.statusMessage,renderStartedAt:n.renderStartedAt,lastElapsedSec:n.lastElapsedSec};
+    return {...result,versions:n.versions,mediaUrl:n.mediaUrl,
+      sourceMediaUrl:n.sourceMediaUrl,lastFrameUrl:n.lastFrameUrl,resolution:n.resolution,duration:n.duration};
+  });
+}
+
+function applyQueueSnapshot(jobs:QueueJobItem[],concurrency?:QueueConcurrencyStatus,authoritative=false) {
+  let completedNow=0;
+  useStudioStore.setState(s=>{
+    const rec=reconcileAllCanvases(s.projectId,s.nodes,s.canvases,s.activeCanvasId,jobs,null,authoritative);
+    completedNow=rec.newlyCompleted;
+    return {queueJobs:jobs,...(concurrency?{queueConcurrency:concurrency}:{}),
+      ...(rec.changed?{nodes:rec.nodes,canvases:rec.canvases}:{})};
+  });
+  if(completedNow>0)void useStudioStore.getState().refreshAssets();
+}
+
+function stopNotice(job:QueueJobItem){
+  const title=job.title?'「'+job.title+'」':'';
+  if(job.engineType==='external_api' && (job.startedAt||job.resumeOnly||job.uncertainOrder))
+    return title+(/云端可能|扣费|订单/.test(job.message||'')?job.message:'已停止本地等待，远端执行结果请核对渠道记录');
+  if(job.stopState==='released')return title+'已离开引擎队列';
+  if(job.promptId||job.stopState)return title+'已取消画布任务，等待确认引擎是否退出';
+  return title+'已取消画布任务';
+}
+
+const deletingPages=new Set<string>();
 let batchingHistory=false;
 export const useStudioStore = create<StudioState>((set, get) => ({
   projectId:'legacy',
+  saveRevision:'',
   projectName: '未命名项目',
   canvases: [{ id: 'canvas-1', name: '画布 1', nodes: [], edges: [], groups: [], panX: 0, panY: 0, zoom: 1 }],
   activeCanvasId: 'canvas-1',
@@ -655,7 +924,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   edges: [],
   groups: [],
   selectedNodeIds: [],
-  selectedEdgeId: null,
+  selectedEdgeIds: [],
   historyPast: [],
   historyFuture: [],
   canvasHistories: {},
@@ -706,20 +975,37 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   customWorkflows: [],
   skillsDir: '',
   llmConfig: null,
+  mediaApiConfig: { concurrency: 3, providers: [] },
+  mediaApiPresets: [],
+  mediaApiProtocols: [],
+  queueConcurrency: { apiMax: 3, apiRunning: 0, comfyRunning: false },
   queueJobs: [],
   toasts: [],
 
-  pushToast: (text, tone = 'info') => {
+  pushToast: (text, tone = 'info', opts) => {
     const id = uid('toast');
-    set((s) => ({ toasts: [...s.toasts.slice(-3), { id, text, tone }] }));
+    const hasAction = Boolean(opts?.action || opts?.secondaryAction);
+    const durationMs = opts?.durationMs ?? (hasAction ? 12000 : 3600);
+    set((s) => ({
+      toasts: [
+        ...s.toasts.slice(-3),
+        { id, text, tone, action: opts?.action, secondaryAction: opts?.secondaryAction },
+      ],
+    }));
     setTimeout(() => {
       set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
-    }, 3600);
+    }, durationMs);
+  },
+
+  dismissToast: (id) => {
+    set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
   },
 
   bootstrap: async (replaceProject = false) => {
+    const ticket=++loadSequence, before=revision;
+    const queueAtStart=get().queueJobs;
     try {
-      const [hw, comfy, assetRes, charRes, skillRes, pSkillRes, customWfRes, llmRes, projRes, queueRes, autosaveRes] = await Promise.all([
+      const [hw, comfy, assetRes, charRes, skillRes, pSkillRes, customWfRes, llmRes, mediaApiRes, projRes, queueRes, autosaveRes] = await Promise.all([
         api.getHardware().catch(() => null),
         api.getComfyStatus().catch(() => ({ connected: false, baseUrl: 'http://127.0.0.1:8189' })),
         api.getAssets().catch(() => ({ assets: [] })),
@@ -728,11 +1014,20 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         api.getPromptSkills().catch(() => ({ skillsDir: '', skills: [] })),
         api.getCustomWorkflows().catch(() => ({ workflows: [] })),
         api.getLlmConfig().catch(() => ({ config: null })),
+        api.getMediaApiConfig().catch(() => null),
         api.getProject(),
-        api.getQueue().catch(() => ({ jobs: [] })),
+        api.getQueue().catch(() => ({ jobs: [] as QueueJobItem[], concurrency: undefined })),
         api.getAutosaveSettings().catch(() => null),
+        refreshCanvasBin().catch(()=>null),
       ]);
 
+      if(ticket!==loadSequence){
+        if(replaceProject)throw Error('已有较新的项目加载请求，已忽略旧结果。');
+        return;
+      }
+      if(isBootstrapped && before!==revision)throw Error('加载期间画布已变化，本窗口的修改已保留。请保存或备份后重试。');
+      // A newer queue push can overtake a slow project or hardware response.
+      const latestJobs=get().queueJobs!==queueAtStart?get().queueJobs:(queueRes.jobs || []);
       const patch: Partial<StudioState> = {
         hardware: hw,
         comfy,
@@ -743,7 +1038,15 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         customWorkflows: customWfRes.workflows || [],
         skillsDir: pSkillRes.skillsDir || '',
         llmConfig: llmRes.config || null,
-        queueJobs: queueRes.jobs || [],
+        ...(mediaApiRes?.config ? { mediaApiConfig: mediaApiRes.config } : {}),
+        ...(mediaApiRes?.presets ? { mediaApiPresets: mediaApiRes.presets } : {}),
+        ...(mediaApiRes?.protocols ? { mediaApiProtocols: mediaApiRes.protocols } : {}),
+        ...(queueRes.concurrency
+          ? { queueConcurrency: queueRes.concurrency }
+          : mediaApiRes?.concurrency
+            ? { queueConcurrency: mediaApiRes.concurrency }
+            : {}),
+        queueJobs: latestJobs,
         ...(autosaveRes?.settings ? { autosaveSettings: autosaveRes.settings } : {}),
         ...(autosaveRes?.snapshots ? { autosaveSnapshots: autosaveRes.snapshots } : {}),
         ...(autosaveRes?.autosavesDir ? { autosavesDir: autosaveRes.autosavesDir } : {}),
@@ -754,8 +1057,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       const savedProj = projRes?.project as Record<string, unknown> | null;
       if (savedProj && (replaceProject || get().nodes.length === 0)) {
         patch.projectId=String(savedProj.projectId||'legacy');
+        patch.saveRevision=String(savedProj.saveRevision||'');
+        saveConflict=false;
         patch.projectName=String(savedProj.projectName||'未命名项目');
-        if (replaceProject) Object.assign(patch, {activeSidebarTab:null,editorDockOpen:false,selectedNodeIds:[],selectedEdgeId:null,historyPast:[],historyFuture:[],canvasHistories:{},expandedPanelNodeId:null});
+        if (replaceProject) Object.assign(patch, {...resetCanvasBindings(),agentAttachedAssets:[],assetModalOpen:false,assetModalCallbackNodeId:null,activeSidebarTab:null,editorDockOpen:false,selectedNodeIds:[],selectedEdgeIds:[],historyPast:[],historyFuture:[],canvasHistories:{},expandedPanelNodeId:null});
         if (typeof savedProj.projectName === 'string' && savedProj.projectName) {
           patch.projectName = savedProj.projectName;
         }
@@ -785,11 +1090,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       }
 
       // Reconcile restored nodes & canvases immediately with latest server queue results
-      const restoredJobs = (queueRes.jobs || []) as QueueJobItem[];
+      const restoredJobs = latestJobs;
       const targetNodes = patch.nodes ?? get().nodes;
       const targetCanvases = patch.canvases ?? get().canvases;
       const targetActiveId = patch.activeCanvasId ?? get().activeCanvasId;
-      const rec = reconcileAllCanvases(targetNodes, targetCanvases, targetActiveId, restoredJobs);
+      const rec = reconcileAllCanvases(patch.projectId || get().projectId, targetNodes, targetCanvases, targetActiveId, restoredJobs);
       if (rec.changed) {
         patch.nodes = rec.nodes;
         patch.canvases = rec.canvases;
@@ -811,6 +1116,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
       wsRef = ws;
+      ws.onopen = () => ws.send(JSON.stringify({type:'canvas_ready'}));
       ws.onclose = () => {
         wsRef = null;
         window.setTimeout(() => {
@@ -822,10 +1128,14 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       ws.onmessage = (ev) => {
         try {
           const msg = JSON.parse(ev.data);
+          if (msg.type === 'canvas_command') {
+            void handleCanvasCommand(ws, msg, get, !isBootstrapped || applyingProject || writing);
+            return;
+          }
           if (msg.type === 'hello' && Array.isArray(msg.jobs)) {
             let completedNow = 0;
             set((s) => {
-              const rec = reconcileAllCanvases(s.nodes, s.canvases, s.activeCanvasId, msg.jobs);
+              const rec = reconcileAllCanvases(s.projectId, s.nodes, s.canvases, s.activeCanvasId, msg.jobs);
               completedNow = rec.newlyCompleted;
               return {
                 queueJobs: msg.jobs,
@@ -833,62 +1143,30 @@ export const useStudioStore = create<StudioState>((set, get) => ({
               };
             });
             if (completedNow > 0) get().refreshAssets();
-          } else if (msg.type === 'comfy_progress') {
-            set((s) => {
-              const matchedJob = msg.promptId
-                ? s.queueJobs.find((j) => j.promptId === msg.promptId && j.status === 'running')
-                : null;
-              const targetNodeId = matchedJob?.nodeId;
-              if(!targetNodeId)return s;
-              const applyPatch = (list: CanvasNode[]) =>
-                list.map((n) =>
-                  n.id === targetNodeId && n.status === 'running'
-                    ? {
-                        ...n,
-                        progress: Math.max(n.progress || 15, Math.min(95, msg.percent || 45)),
-                        statusMessage: `扩散采样 ${msg.value}/${msg.max} 步…`,
-                        renderStartedAt: n.renderStartedAt || matchedJob?.startedAt || new Date().toISOString(),
-                      }
-                    : n
-                );
-              const nextNodes = applyPatch(s.nodes);
-              const nextCanvases = s.canvases.map((c) =>
-                c.id === s.activeCanvasId ? { ...c, nodes: nextNodes } : { ...c, nodes: applyPatch(c.nodes || []) }
-              );
-              return { nodes: nextNodes, canvases: nextCanvases };
-            });
-          } else if (msg.type === 'comfy_executing' && msg.label) {
-            set((s) => {
-              const matchedJob = msg.promptId
-                ? s.queueJobs.find((j) => j.promptId === msg.promptId && j.status === 'running')
-                : null;
-              const targetNodeId = matchedJob?.nodeId;
-              if(!targetNodeId)return s;
-              const applyPatch = (list: CanvasNode[]) =>
-                list.map((n) =>
-                  n.id === targetNodeId && n.status === 'running'
-                    ? {
-                        ...n,
-                        progress: Math.max(n.progress || 12, msg.percent || n.progress || 18),
-                        statusMessage: msg.label,
-                        renderStartedAt: n.renderStartedAt || matchedJob?.startedAt || new Date().toISOString(),
-                      }
-                    : n
-                );
-              const nextNodes = applyPatch(s.nodes);
-              const nextCanvases = s.canvases.map((c) =>
-                c.id === s.activeCanvasId ? { ...c, nodes: nextNodes } : { ...c, nodes: applyPatch(c.nodes || []) }
-              );
-              return { nodes: nextNodes, canvases: nextCanvases };
+          } else if ((msg.type === 'comfy_progress'||msg.type==='comfy_executing') && !msg.live) {
+            // Older backends sent display percentages and numeric-node labels. Only trust observed counts.
+            const counts=msg.type==='comfy_progress';
+            if(counts && (!Number.isFinite(msg.value)||!Number.isFinite(msg.max)||msg.max<=0||msg.value<0||msg.value>msg.max))return;
+            set(s=>{
+              const job=msg.promptId && s.queueJobs.find(j=>j.promptId===msg.promptId && j.status==='running');
+              if(!job||job.live||job.engineType==='external_api'||!job.nodeId||
+                (job.projectId&&job.projectId!==s.projectId)||(job.kind==='video'&&job.renderMode?.startsWith('upscale_')))return s;
+              const patch:QueueJobItem={...job,indeterminate:!counts,
+                progress:counts?100*msg.value/msg.max:0,
+                message:counts?'引擎进度 '+msg.value+'/'+msg.max:'引擎执行中 · 等待进度回报'};
+              const jobs=s.queueJobs.map(j=>j.id===patch.id?patch:j);
+              const rec=reconcileAllCanvases(s.projectId,s.nodes,s.canvases,s.activeCanvasId,jobs);
+              return {queueJobs:jobs,...(rec.changed?{nodes:rec.nodes,canvases:rec.canvases}:{})};
             });
           } else if (msg.type === 'queue_update') {
             let completedNow = 0;
             set((s) => {
               const nextJobs: QueueJobItem[] = Array.isArray(msg.jobs) ? msg.jobs : s.queueJobs;
-              const rec = reconcileAllCanvases(s.nodes, s.canvases, s.activeCanvasId, nextJobs, msg.activeJob || null);
+              const rec = reconcileAllCanvases(s.projectId, s.nodes, s.canvases, s.activeCanvasId, nextJobs, msg.activeJob || null);
               completedNow = rec.newlyCompleted;
               return {
                 queueJobs: nextJobs,
+                ...(msg.concurrency ? { queueConcurrency: msg.concurrency } : {}),
                 ...(rec.changed ? { nodes: rec.nodes, canvases: rec.canvases } : {}),
               };
             });
@@ -897,13 +1175,14 @@ export const useStudioStore = create<StudioState>((set, get) => ({
             const job = msg.job as QueueJobItem;
             set((s) => {
               const nextJobs: QueueJobItem[] = Array.isArray(msg.jobs) ? msg.jobs : s.queueJobs;
-              const rec = reconcileAllCanvases(s.nodes, s.canvases, s.activeCanvasId, nextJobs, job);
+              const rec = reconcileAllCanvases(s.projectId, s.nodes, s.canvases, s.activeCanvasId, nextJobs, job);
               return {
                 queueJobs: nextJobs,
+                ...(msg.concurrency ? { queueConcurrency: msg.concurrency } : {}),
                 ...(rec.changed ? { nodes: rec.nodes, canvases: rec.canvases } : {}),
               };
             });
-            get().pushToast(`已停止「${job.title}」的本地渲染`, 'info');
+            get().pushToast(stopNotice(job), 'info');
           } else if (msg.type === 'job_completed' && msg.job) {
             if(localStorage.getItem('desk.notify')==='yes'&&typeof Notification!=='undefined'&&Notification.permission==='granted'&&Array.isArray(msg.jobs)&&!msg.jobs.some((j:QueueJobItem)=>['queued','running','paused_recovery'].includes(j.status))){
               try{new Notification('弃淤画布',{body:'生成队列已结束，请查看结果',tag:'studio-done'})}catch{}
@@ -911,9 +1190,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
             const job = msg.job as QueueJobItem;
             set((s) => {
               const nextJobs: QueueJobItem[] = Array.isArray(msg.jobs) ? msg.jobs : s.queueJobs;
-              const rec = reconcileAllCanvases(s.nodes, s.canvases, s.activeCanvasId, nextJobs, job);
+              const rec = reconcileAllCanvases(s.projectId, s.nodes, s.canvases, s.activeCanvasId, nextJobs, job);
               return {
                 queueJobs: nextJobs,
+                ...(msg.concurrency ? { queueConcurrency: msg.concurrency } : {}),
                 ...(rec.changed ? { nodes: rec.nodes, canvases: rec.canvases } : {}),
               };
             });
@@ -923,13 +1203,63 @@ export const useStudioStore = create<StudioState>((set, get) => ({
             const job = msg.job as QueueJobItem;
             set((s) => {
               const nextJobs: QueueJobItem[] = Array.isArray(msg.jobs) ? msg.jobs : s.queueJobs;
-              const rec = reconcileAllCanvases(s.nodes, s.canvases, s.activeCanvasId, nextJobs, job);
+              const rec = reconcileAllCanvases(s.projectId, s.nodes, s.canvases, s.activeCanvasId, nextJobs, job);
               return {
                 queueJobs: nextJobs,
+                ...(msg.concurrency ? { queueConcurrency: msg.concurrency } : {}),
                 ...(rec.changed ? { nodes: rec.nodes, canvases: rec.canvases } : {}),
               };
             });
-            get().pushToast(job.error || '本地生成失败', 'error');
+            const missingList = Array.isArray(job.missingModels) ? job.missingModels : [];
+            if (missingList.length > 0) {
+              const downloadable = missingList.filter((m) => m.url || m.mirrorUrl);
+              get().pushToast(job.error || '缺少本地模型权重，预检未通过', 'error', {
+                durationMs: 14000,
+                action:
+                  downloadable.length > 0
+                    ? {
+                        label: `一键下载缺失权重 (${downloadable.length})`,
+                        onClick: () => {
+                          void queueMissingModelDownloads(missingList, { preferMirror: true })
+                            .then((res) => {
+                              const cnt = res.queued.length + res.alreadyQueued.length;
+                              if (cnt > 0) {
+                                get().pushToast(
+                                  `已加入 ${cnt} 个缺失权重到后台下载队列（完成后自动生效，无需重启 ComfyUI）`,
+                                  'success',
+                                );
+                              } else if (res.alreadyInstalled.length > 0) {
+                                void get().refreshComfy();
+                                get().pushToast('对应权重文件已在本地目录，已刷新 ComfyUI 模型列表', 'info');
+                              }
+                              openHub({ page: 'models' });
+                            })
+                            .catch((e) => get().pushToast(`添加下载失败：${(e as Error).message}`, 'error'));
+                        },
+                      }
+                    : {
+                        label: '去模型下载中心查找',
+                        onClick: () => openHub({ page: 'models' }),
+                      },
+                secondaryAction:
+                  downloadable.length > 0
+                    ? {
+                        label: '打开下载中心',
+                        onClick: () => openHub({ page: 'models' }),
+                      }
+                    : undefined,
+              });
+            } else if (/模型未匹配/.test(job.error || '')) {
+              get().pushToast(job.error || '生成失败', 'error', {
+                durationMs: 9000,
+                action: {
+                  label: '打开模型下载中心',
+                  onClick: () => openHub({ page: 'models' }),
+                },
+              });
+            } else {
+              get().pushToast(job.error || '生成失败', 'error');
+            }
           } else if (msg.type === 'comfy_status' && msg.status) {
             set({ comfy: msg.status });
           }
@@ -990,46 +1320,38 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   refreshAssets: async () => {
-    const res = await api.getAssets().catch(() => ({ assets: [] }));
-    set({ assets: res.assets || [] });
+    const before=get();
+    const res=await api.getAssets().catch(()=>null);
+    if(Array.isArray(res?.assets)&&get().projectId===before.projectId&&get().assets===before.assets)set({assets:res.assets});
   },
 
   refreshCharacters: async () => {
-    const res = await api.getCharacters().catch(() => ({ characters: [] }));
-    set({ characters: res.characters || [] });
+    const before=get();
+    const res=await api.getCharacters().catch(()=>null);
+    if(Array.isArray(res?.characters)&&get().projectId===before.projectId&&get().characters===before.characters)set({characters:res.characters});
   },
 
   refreshSkills: async () => {
-    const res = await api.getSkills().catch(() => ({ skills: [] }));
-    set({ skills: res.skills || [] });
+    const res=await api.getSkills().catch(()=>null);
+    if(Array.isArray(res?.skills))set({skills:res.skills});
   },
 
   refreshPromptSkills: async () => {
-    const res = await api.getPromptSkills().catch(() => ({ skillsDir: '', skills: [] }));
-    set({ promptSkills: res.skills || [], skillsDir: res.skillsDir || '' });
+    const res=await api.getPromptSkills().catch(()=>null);
+    if(Array.isArray(res?.skills))set({promptSkills:res.skills,skillsDir:res.skillsDir||''});
   },
 
   refreshCustomWorkflows: async () => {
-    const res = await api.getCustomWorkflows().catch(() => ({ workflows: [] }));
-    set({ customWorkflows: res.workflows || [] });
+    const res=await api.getCustomWorkflows().catch(()=>null);
+    if(Array.isArray(res?.workflows))set({customWorkflows:res.workflows});
   },
 
   refreshQueue: async () => {
-    const res = await api.getQueue().catch(() => null);
-    if (!res) return;
-    const jobs = res.jobs || [];
-    let completedNow = 0;
-    set((s) => {
-      const rec = reconcileAllCanvases(s.nodes, s.canvases, s.activeCanvasId, jobs);
-      completedNow = rec.newlyCompleted;
-      return {
-        queueJobs: jobs,
-        ...(rec.changed ? { nodes: rec.nodes, canvases: rec.canvases } : {}),
-      };
-    });
-    if (completedNow > 0) {
-      get().refreshAssets();
-    }
+    const ticket=++queueReadSequence;
+    const before=get().queueJobs;
+    const res=await api.getQueue().catch(()=>null);
+    if(!Array.isArray(res?.jobs)||ticket!==queueReadSequence||before!==get().queueJobs)return;
+    applyQueueSnapshot(res.jobs,res.concurrency,true);
   },
 
   saveLlmConfig: async (patch) => {
@@ -1037,7 +1359,39 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     set({ llmConfig: res.config });
   },
 
+  refreshMediaApiConfig: async () => {
+    const res = await api.getMediaApiConfig().catch(() => null);
+    if (!res) return;
+    set({
+      mediaApiConfig: res.config,
+      mediaApiPresets: res.presets,
+      mediaApiProtocols: res.protocols,
+      queueConcurrency: res.concurrency,
+    });
+  },
+
+  setMediaApiConcurrency: async (concurrency) => {
+    const res = await api.setMediaApiConcurrency(concurrency);
+    set({ mediaApiConfig: res.config, queueConcurrency: res.concurrency });
+  },
+
+  saveMediaApiProvider: async (provider) => {
+    const res = await api.saveMediaApiProvider(provider);
+    set({ mediaApiConfig: res.config, queueConcurrency: res.concurrency });
+    return res.provider;
+  },
+
+  deleteMediaApiProvider: async (id) => {
+    const res = await api.deleteMediaApiProvider(id);
+    set({ mediaApiConfig: res.config });
+  },
+
   setProjectName: (projectName) => set({ projectName }),
+  // A rename from the overview has already been committed by the server.
+  acceptProjectName: (projectName, saveRevision) => {
+    applyingProject = true;
+    try { set({projectName,saveRevision}); } finally { applyingProject = false; }
+  },
 
   // Synchronous compound edits occupy one undo slot, even with many incoming edges.
   batchEdit: (edit) => {
@@ -1048,7 +1402,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     try { edit(); }
     catch(error) {
       set({ nodes:before.nodes, edges:before.edges, groups:before.groups,
-        selectedNodeIds:before.selectedNodeIds, selectedEdgeId:before.selectedEdgeId,
+        selectedNodeIds:before.selectedNodeIds, selectedEdgeIds:before.selectedEdgeIds,
         historyPast:before.historyPast, historyFuture:before.historyFuture });
       throw error;
     } finally { batchingHistory=false; }
@@ -1074,13 +1428,13 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       groups: JSON.parse(JSON.stringify(groups)),
     };
     set({
-      nodes: prev.nodes,
+      nodes: restoreEdits(prev.nodes,nodes,get().queueJobs),
       edges: prev.edges,
       groups: prev.groups,
       historyPast: historyPast.slice(0, -1),
       historyFuture: [currentSnap, ...historyFuture.slice(0, 39)],
       selectedNodeIds: [],
-      selectedEdgeId: null,
+      selectedEdgeIds: [],
     });
     get().pushToast('已撤销上一步操作 (Ctrl+Z)', 'info');
   },
@@ -1095,13 +1449,13 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       groups: JSON.parse(JSON.stringify(groups)),
     };
     set({
-      nodes: next.nodes,
+      nodes: restoreEdits(next.nodes,nodes,get().queueJobs),
       edges: next.edges,
       groups: next.groups,
       historyPast: [...historyPast.slice(-39), currentSnap],
       historyFuture: historyFuture.slice(1),
       selectedNodeIds: [],
-      selectedEdgeId: null,
+      selectedEdgeIds: [],
     });
     get().pushToast('已重做操作 (Ctrl+Y)', 'info');
   },
@@ -1122,6 +1476,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     };
     const restored = nextHistories[target.id] || { past: [], future: [] };
     set({
+      ...resetCanvasBindings(),
       canvases: updatedCanvases,
       activeCanvasId: target.id,
       nodes: target.nodes,
@@ -1131,7 +1486,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       panY: target.panY,
       zoom: target.zoom,
       selectedNodeIds: [],
-      selectedEdgeId: null,
+      selectedEdgeIds: [],
       canvasHistories: nextHistories,
       historyPast: restored.past,
       historyFuture: restored.future,
@@ -1165,6 +1520,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       [s.activeCanvasId]: { past: s.historyPast, future: s.historyFuture },
     };
     set({
+      ...resetCanvasBindings(),
       canvases: [...updatedCanvases, newPage],
       activeCanvasId: newId,
       nodes: [],
@@ -1174,7 +1530,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       panY: 0,
       zoom: 1,
       selectedNodeIds: [],
-      selectedEdgeId: null,
+      selectedEdgeIds: [],
       canvasHistories: nextHistories,
       historyPast: [],
       historyFuture: [],
@@ -1183,20 +1539,29 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     get().pushToast(`已新建「${newPage.name}」`, 'success');
   },
 
-  deleteCanvas: (canvasId) => {
+  deleteCanvas: async (canvasId) => {
+    if(deletingPages.has(canvasId))return;
     const s = get();
     if (s.canvases.length <= 1) {
       get().pushToast('至少保留一个画布', 'info');
       return;
     }
-    const removed=s.canvases.find(c=>c.id===canvasId);
-    if(removed){
-      const key='trash:'+s.projectId;
-      try{
-        const page=canvasId===s.activeCanvasId?{...removed,nodes:s.nodes,edges:s.edges,groups:s.groups}:removed;
-        localStorage.setItem(key,JSON.stringify([page,...JSON.parse(localStorage.getItem(key)||'[]')].slice(0,10)));
-      }catch{get().pushToast('回收站空间不足，请先导出项目','error');return}
-    }
+    const removed = buildCurrentProjectPayload(s).syncedCanvases.find(c => c.id === canvasId);
+    if (!removed) return;
+    try {
+      deletingPages.add(canvasId);
+      const archived=await putDeletedCanvas(s.projectId, removed);
+      const live=get();
+      const current=buildCurrentProjectPayload(live).syncedCanvases.find(c=>c.id===canvasId);
+      if(live.projectId!==s.projectId||live.canvases!==s.canvases||live.activeCanvasId!==s.activeCanvasId||
+         JSON.stringify(current)!==JSON.stringify(removed)){
+        await forgetDeletedCanvas(s.projectId,archived);
+        return get().pushToast('画布内容已变化，已取消删除，请重试','info');
+      }
+    } catch {
+      get().pushToast('回收站写入失败，原画布已保留。请检查磁盘或重启新版后台','error');
+      return;
+    } finally {deletingPages.delete(canvasId)}
     const remaining = s.canvases.filter((c) => c.id !== canvasId);
     const nextHistories = { ...s.canvasHistories };
     delete nextHistories[canvasId];
@@ -1204,6 +1569,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       const next = remaining[0];
       const restored = nextHistories[next.id] || { past: [], future: [] };
       set({
+        ...resetCanvasBindings(),
         canvases: remaining,
         activeCanvasId: next.id,
         nodes: next.nodes,
@@ -1213,7 +1579,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         panY: next.panY,
         zoom: next.zoom,
         selectedNodeIds: [],
-        selectedEdgeId: null,
+        selectedEdgeIds: [],
         canvasHistories: nextHistories,
         historyPast: restored.past,
         historyFuture: restored.future,
@@ -1221,6 +1587,35 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       });
     } else {
       set({ canvases: remaining, canvasHistories: nextHistories });
+    }
+    get().pushToast('已移入首页回收站，可恢复「' + removed.name + '」', 'success');
+  },
+
+  restoreCanvas: async (projectId, item) => {
+    const s = get();
+    if (!isBootstrapped || writing || s.projectId !== projectId) throw Error('项目正在切换或保存，请稍后重试');
+    const entry = deletedCanvases(projectId).find(c => c.binId === item.binId && c.id === item.id && c.deletedAt === item.deletedAt);
+    if (!entry) throw Error('画布回收站已更新，请重新打开');
+    const { deletedAt, ...page } = await readDeletedPage(projectId,entry);
+    const current=get();
+    if(writing||current.projectId!==projectId||current.nodes!==s.nodes||current.edges!==s.edges||current.groups!==s.groups||current.canvases!==s.canvases||current.projectName!==s.projectName||current.activeCanvasId!==s.activeCanvasId)
+      throw Error('项目已变化，请重新恢复');
+    if (s.canvases.some(c => c.id === page.id)) page.id = uid('canvas');
+    let suffix = 1;
+    while (s.canvases.some(c => c.name === page.name)) page.name = entry.name + ' · 恢复 ' + suffix++;
+    const { payload } = buildCurrentProjectPayload(s);
+    const started = revision;
+    writing = true;
+    try {
+      const saved=await api.saveProject({ ...payload, canvases: [...payload.canvases, page] });
+      if (get().projectId !== projectId) throw Error('项目已切换，请刷新后查看恢复结果');
+      const clean = started === revision;
+      set({ canvases: [...get().canvases, page], saveRevision:String(saved.project.saveRevision||'') });
+      if (clean) set({saveStatus:'saved'});
+      await forgetDeletedCanvas(projectId, entry).catch(()=>get().pushToast('画布已恢复，回收站副本未能移除','info'));
+      return page.name;
+    } finally {
+      writing = false;
     }
   },
 
@@ -1250,9 +1645,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       return;
     }
 
-    // Strict live ComfyUI pre-flight guard before creating queued chain jobs!
-    const comfyReady = await get().ensureComfyConnected();
-    if (!comfyReady) return;
+    // Strict live ComfyUI pre-flight guard ONLY when at least one selected node uses local/remote ComfyUI
+    const needsComfy = renderNodes.some((n) => !String(n.modelPreset || '').startsWith('api:'));
+    if (needsComfy) {
+      const comfyReady = await get().ensureComfyConnected();
+      if (!comfyReady) return;
+    }
 
     // Topological sort respecting directed edges among selected render nodes (tie-break left-to-right)
     const idSet = new Set(renderNodes.map((n) => n.id));
@@ -1262,7 +1660,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     const inDeg = new Map<string, number>();
     renderNodes.forEach((n) => inDeg.set(n.id, 0));
     s.edges.forEach((e) => {
-      if(!idSet.has(e.targetId))return;
+      if(!idSet.has(e.targetId)||!storyboardInput(e,nodeMap.get(e.targetId)))return;
       if(!incoming.has(e.targetId))incoming.set(e.targetId,[]);
       incoming.get(e.targetId)!.push(e);
       if (idSet.has(e.sourceId) && !nodeMap.get(e.targetId)?.fixedInputs?.[e.sourceId]) {
@@ -1271,6 +1669,17 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         inDeg.set(e.targetId, (inDeg.get(e.targetId) || 0) + 1);
       }
     });
+    for(const n of renderNodes){
+      const context=(incoming.get(n.id)||[]).find(e=>e.storyLink==='h3_context');
+      if(context&&!idSet.has(context.sourceId)&&!n.fixedInputs?.[context.sourceId]&&!nodeMap.get(context.sourceId)?.mediaUrl)
+        return get().pushToast(n.title+' 需要上一段视频，请一起选中上一段或使用分镜试渲','info');
+      const required=(incoming.get(n.id)||[]).filter(e=>e.storyLink==='reference'||e.storyLink==='guide');
+      const empty=required.find(e=>!idSet.has(e.sourceId)&&!n.fixedInputs?.[e.sourceId]&&!nodeMap.get(e.sourceId)?.mediaUrl);
+      if(empty)return get().pushToast('请先生成或一同选中「'+nodeMap.get(empty.sourceId)?.title+'」','info');
+      if(required.length&&!n.modelPreset?.startsWith('api:')&&!n.modelPreset?.startsWith('custom:')&&
+        (incoming.get(n.id)||[]).filter(e=>e.storyLink!=='h3_context'&&isVisualUpstreamNode(nodeMap.get(e.sourceId))).length+(n.pinnedRefUrls?.length||0)>6)
+        return get().pushToast(n.title+' 超过本地 H3 的 6 张参考图上限，请减少参考图','error');
+    }
     const ordered: CanvasNode[] = [];
     const ready = renderNodes.filter((n) => (inDeg.get(n.id) || 0) === 0).sort((a, b) => a.x - b.x || a.y - b.y);
     const visited = new Set<string>();
@@ -1293,6 +1702,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
     const steps = ordered.map((node) => {
       const isVideo = node.kind === 'video';
+      const h3ContextSourceId=incoming.get(node.id)?.find(e=>e.storyLink==='h3_context')?.sourceId;
       const upIds: string[] = [];
       const upNodes: CanvasNode[] = [];
       const seenUp = new Set<string>();
@@ -1315,6 +1725,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       const extraLoras: Array<{ name: string; strength: number; triggerWord?: string; enabled: boolean }> = [];
 
       for (const up of upNodes) {
+        if(up.id===h3ContextSourceId)continue;
         if (up.kind === 'text' && up.text) textParts.push(up.text);
         if (up.kind === 'lora' && up.loraData && up.loraData.enabled !== false && up.loraData.loraName) {
           extraLoras.push({
@@ -1356,21 +1767,30 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         else if (pin.role === 'last') lastFrameUrl = pin.url;
         refImageUrls.push(pin.url);
       }
-      const prompt=composeStudioPrompt(node,textParts);
+      const prompt=composeStudioPrompt(node,textParts,upNodes.filter(n=>n.kind!=='image'||n.mediaUrl||idSet.has(n.id)));
       const presets=isVideo?VIDEO_MODEL_PRESETS:IMAGE_MODEL_PRESETS;
       const preset=node.modelPreset||presets[0].id;
       const defaultSteps=presets.find(p=>p.id===preset)?.steps||s.customWorkflows.find(w=>w.presetId===preset)?.defaultSteps||20;
 
       return {
         nodeId: node.id,
-        projectName: s.projectName,
+        projectId: s.projectId,
+        canvasId: s.activeCanvasId,
+        projectName: s.projectName,shotTags:shotTags(node,s.nodes),
         kind: isVideo ? 'video' : 'image',
         title: node.title,
         prompt,
         mode: isVideo ? node.videoMode || 't2v' : node.imageMode || 't2i',
-        refVideoUrl:upNodes.find(n=>n.kind==='video'&&n.mediaUrl)?.mediaUrl,
-        ...generationSettings(node,preset,defaultSteps),
-        sourceMediaUrl: !isVideo && node.imageMode?.startsWith('upscale_')
+        ...(isVideo && !node.videoMode?.startsWith('upscale_') && isCompatVideoPreset(preset,s.mediaApiConfig) ? {
+          refAudioUrls:upNodes.flatMap(n=>n.kind==='audio'&&n.audioData?.url?[n.audioData.url]:[]),
+          refVideoUrls:upNodes.flatMap(n=>n.kind==='video'&&n.mediaUrl&&!n.lastFrameUrl?[n.mediaUrl]:[]),
+        }:{}),
+        h3ContextSourceId,
+        refVideoUrl:upNodes.find(n=>n.id!==h3ContextSourceId&&n.kind==='video'&&n.mediaUrl)?.mediaUrl,
+        ...generationSettings(node,preset,defaultSteps,s.mediaApiConfig),
+        sourceMediaUrl: isVideo && node.videoMode?.startsWith('upscale_')
+          ? upNodes.find(n=>n.kind==='video'&&n.mediaUrl)?.mediaUrl || (/\.(png|webp|jpe?g|gif)(\?|$)/i.test(node.sourceMediaUrl||'')?undefined:node.sourceMediaUrl) || node.mediaUrl || undefined
+          : !isVideo && node.imageMode?.startsWith('upscale_')
           ? refImageUrls[0] || firstFrameUrl || node.sourceMediaUrl || node.mediaUrl || undefined
           : node.mediaUrl || firstFrameUrl,
         depthMapUrl: node.depthMapUrl,
@@ -1392,36 +1812,63 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       };
     });
 
+    for(const step of steps){
+      const n=s.nodes.find(n=>n.id===step.nodeId);
+      const shot=n?.shotLink&&s.nodes.find(x=>x.id===n.shotLink?.script)?.scriptData?.shots.find(v=>v.id===n.shotLink?.shot);
+      if(shot&&step.duration!=null&&shot.duration!==step.duration&&!step.mode.startsWith('upscale_')&&!n?.lockedContent)
+        return get().pushToast(step.title+' 剧本 '+shot.duration+' 秒与节点 '+step.duration+' 秒不一致，请回剧本拆镜或调整节点时长','error');
+    }
+    const commercial=steps.filter(t=>t.modelPreset.startsWith('api:')&&!videoPolicy(t.modelPreset,s.mediaApiConfig).local);
+    const klingSteps=commercial.filter(t=>t.kind==='video' && qutuKling(t.modelPreset,s.mediaApiConfig));
+    const frameSteps=klingSteps.filter(t=>t.mode==='flf2v');
+    const dualFiles=klingSteps.filter(t=>[
+      ...t.chainInputs.map(input=>input.kind==='video'?input.lastFrameUrl:input.url),
+      ...t.framePins.map(pin=>pin.url)
+    ].filter(url=>!url || !/^https?:\/\//i.test(url)).length>1);
+    const orderedRefs=new Set([...frameSteps,...dualFiles]);
+    const klingNotice=klingReferenceNotice(frameSteps.length>0,dualFiles.length>0);
+    const qutuSteps=commercial.filter(t=>t.kind==='video'&&qutuVideo(t.modelPreset,s.mediaApiConfig));
+    const hostedSteps=new Set(qutuSteps.filter(t=>t.chainInputs.length||t.refImageUrls.some(u=>!/^https?:\/\//i.test(u))));
+    const short=commercial.filter(t=>t.kind==='video').find(t=>(t.duration??0)<videoMinimum(t.modelPreset,s.mediaApiConfig));
+    if(short)return get().pushToast(short.title+' 低于模型最短时长，请先调整至 '+videoMinimum(short.modelPreset,s.mediaApiConfig)+' 秒以上','error');
+    const missing=steps.filter(t=>t.kind==='video'&&['i2v','flf2v','ref2va'].includes(t.mode)&&!t.refImageUrls.length&&!t.firstFrameUrl&&!t.chainInputs.some(x=>['image','video','director'].includes(x.kind)));
+    if(missing.length)return get().pushToast('缺少画面参考，请先生成角色图或上镜尾帧：'+missing.map(t=>t.title).join('、'),'error');
+    if(steps.length>1||commercial.length){
+      const timings=steps.map(t=>s.queueJobs.filter(j=>j.modelPreset===t.modelPreset&&j.renderMode===t.mode&&j.status==='completed'&&j.elapsedSec).map(j=>j.elapsedSec!).sort((a,b)=>a-b));
+      const duration=steps.reduce((a,t)=>a+(t.kind==='video'?(t.duration??0):0),0);
+      const fullVideos=steps.filter(t=>t.kind==='video'&&t.mode.startsWith('upscale_')).length;
+      const videoHint=[duration?'生成 '+duration+' 秒':'',fullVideos?'整片超分 '+fullVideos+' 项':''].filter(Boolean).join(' · ');
+      const prices=commercial.map(t=>modelInfo(t.modelPreset,s.mediaApiConfig)?.pricePerSecond);
+      const cost=prices.length&&prices.every(Boolean)?'预计 ¥'+prices.reduce<number>((sum,p,i)=>sum+p!*(commercial[i].duration??0),0).toFixed(2):commercial.length?'单价未知，按渠道结算':'';
+      const eta=timings.every(a=>a.length)?'按历史串行约 '+Math.ceil(timings.reduce((n,a)=>n+a[Math.floor(a.length/2)],0))+' 秒':'缺少历史耗时';
+      const previous=commercial.filter(t=>s.nodes.find(n=>n.id===t.nodeId)?.mediaUrl).length;
+      if(!window.confirm('提交 '+steps.length+' 项生成任务？\n本地 / ComfyUI '+(steps.length-commercial.length)+' 项 · 商业 API '+commercial.length+' 项'+(videoHint?' · '+videoHint:'')+'\n'+eta+'　'+cost+(hostedSteps.size?'\n'+qutuNotice:'')+(klingNotice?'\n'+klingNotice:'')+(previous?'\n其中 '+previous+' 项已有成片，重新生成可能再次收费。':'')))return;
+    }
     const targetNodeIds = Array.from(idSet);
-    setNodesSubmitting(targetNodeIds, true);
+    if(get().projectId!==s.projectId||get().activeCanvasId!==s.activeCanvasId){
+      get().pushToast('画布已切换，未提交串行任务','info');return;
+    }
+    if(!canSubmitFrom(s,renderNodes))return get().pushToast('所选节点已变化或正在生成，未重复提交','info');
+    const finish=beginSubmission({projectId:s.projectId,canvasId:s.activeCanvasId},targetNodeIds);
+    if(!finish)return;
     try {
       set((st) => ({
         queueDrawerOpen: true,
         nodes: st.nodes.map((n) =>
-          idSet.has(n.id) ? { ...n, status: 'queued', progress: 4, statusMessage: '已加入串行接力队列…', activeJobId: null } : n
+          idSet.has(n.id) ? { ...n, status: 'queued', progress: 0, indeterminate:true, statusMessage: '正在提交串行接力任务…', activeJobId: null } : n
         ),
       }));
-      const res = await api.generateChain(steps);
-      const jobByNode = new Map<string, QueueJobItem>();
-      for (const j of res.jobs || []) {
-        if (j.nodeId) jobByNode.set(j.nodeId, j);
-      }
-      set((st) => ({
-        nodes: st.nodes.map((n) => {
-          const j = jobByNode.get(n.id);
-          return j ? { ...n, activeJobId: j.id } : n;
-        }),
-      }));
-      setNodesSubmitting(targetNodeIds, false);
+      const res = await api.generateChain(steps.map(t=>({
+        ...t,
+        ...(hostedSteps.has(t)?{qutuImageHost:'tmp0.cc'}:{}),
+        ...(orderedRefs.has(t)?{qutuKlingOrderedRefs:true}:{}),
+      })));
+      const confirmed=finish(res.jobs||[]);
       await get().refreshQueue();
+      if(!confirmed)return get().pushToast('部分任务未返回编号，请先核对队列','error');
       get().pushToast(`已启动 ${res.count} 个节点的拓扑串行渲染（自动尾帧接力 + 显存清理）`, 'success');
     } catch (err) {
-      setNodesSubmitting(targetNodeIds, false);
-      set((st) => ({
-        nodes: st.nodes.map((n) =>
-          idSet.has(n.id) ? { ...n, status: 'failed', progress: 0, statusMessage: (err as Error).message, activeJobId: null } : n
-        ),
-      }));
+      if(finish([],(err as Error).message))return get().pushToast('已在队列中确认任务，请查看队列进度','info');
       get().pushToast((err as Error).message, 'error');
     }
   },
@@ -1466,8 +1913,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     const cy = window.innerHeight / 2 - 40;
     const targetZoom = Math.max(0.75, Math.min(1.1, zoom));
     set({
+      groups:get().groups.map(g=>g.collapsed&&g.nodeIds.includes(id)?{...g,collapsed:false}:g),
       selectedNodeIds: [id],
-      selectedEdgeId: null,
+      selectedEdgeIds: [],
       zoom: targetZoom,
       panX: cx - (target.x + target.width / 2) * targetZoom,
       panY: cy - (target.y + target.height / 2) * targetZoom,
@@ -1486,11 +1934,27 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       state.comfy.mode === 'cloud'
         ? state.comfy.remoteGpu?.vramTotalMB || 24000
         : state.comfy.remoteGpu?.vramTotalMB || state.hardware?.gpu?.vramTotalMB || 0;
-    const node = createInitialNode(kind, snappedX, snappedY, state.nodes, overrides, effectiveVramMB);
+    const upscale=(kind==='video'?overrides?.videoMode:overrides?.imageMode)?.startsWith('upscale_');
+    const defaults=(kind==='image'||kind==='video')&&!upscale&&!overrides?.modelPreset&&!overrides?.mediaUrl
+      ? modelDefault(kind,modelItems(kind,state.customWorkflows,state.mediaApiConfig)) : undefined;
+    const node = createInitialNode(kind, snappedX, snappedY, state.nodes, overrides, effectiveVramMB, defaults);
+    if(kind==='script'&&node.scriptData&&!overrides?.scriptData){
+      const choice=modelDefault('video',modelItems('video',state.customWorkflows,state.mediaApiConfig));
+      if(choice.hasOverride) Object.assign(node.scriptData,{followVideoDefault:true,videoPreset:choice.model.id,tier:choice.model.resolution||'480P'});
+    }
+    if(defaults&&!defaults.preset&&state.comfy.mode!=='cloud'&&!defaults.model.isApi&&!defaults.model.isCustom&&kind==='video'&&
+      !overrides?.resolutionTier&&localStorage.getItem('qiyu.lowSpecVideo')==='1'){
+      node.resolutionTier=effectiveVramMB>8192?'480P':'384P';
+      if(!overrides?.clipDuration)node.clipDuration=3;
+    }
+    if (kind === 'video') {
+      const minimum=defaults?videoMinimum(node.modelPreset,state.mediaApiConfig):1;
+      node.clipDuration=videoSeconds(Math.max(minimum,node.clipDuration??5),videoLimit(node.modelPreset,state.mediaApiConfig,node.resolutionTier));
+    }
     set((s) => ({
       nodes: [...s.nodes, node],
       selectedNodeIds: [node.id],
-      selectedEdgeId: null,
+      selectedEdgeIds: [],
     }));
     return node;
   },
@@ -1498,19 +1962,28 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   updateNode: (id, patch) =>
     set((s) => {
       const src=s.nodes.find(x=>x.id===id);
+      // Only a duration edit may overwrite the screenplay, never a model's automatic clamp.
+      const requestedSeconds = patch.shotLink ? undefined : patch.clipDuration;
+      if(src?.boardAuto&&patch.modelPreset&&src.modelPreset!==patch.modelPreset&&!('boardAuto' in patch))patch={...patch,boardAuto:false};
+      if (src?.kind === 'video' && ('modelPreset' in patch || 'clipDuration' in patch || 'resolutionTier' in patch)) {
+        const preset = 'modelPreset' in patch ? patch.modelPreset : src.modelPreset;
+        const seconds = videoSeconds(patch.clipDuration ?? src.clipDuration, videoLimit(preset, s.mediaApiConfig, patch.resolutionTier ?? src.resolutionTier));
+        if ('clipDuration' in patch || seconds !== src.clipDuration) patch = { ...patch, clipDuration: seconds };
+      }
+      const explicitSeconds = requestedSeconds === patch.clipDuration ? requestedSeconds : undefined;
       const nextShots=patch.scriptData && new Map(patch.scriptData.shots?.map(t=>[t.id,t]));
       const priorShots=nextShots && new Map(src?.scriptData?.shots?.map(t=>[t.id,t]));
       return {
       nodes: s.nodes.map(n=>{
         if(n.id!==id){
-          if(n.shotLink?.script===id&&nextShots&&!n.lockedContent&&!src?.lockedContent){
+          if(n.shotLink?.script===id&&nextShots&&!n.lockedContent&&!n.activeJobId&&!src?.lockedContent){
             const t=nextShots.get(n.shotLink.shot)
             const prev=priorShots?.get(n.shotLink.shot)
             if(t&&(!prev||prev.h3Prompt!==t.h3Prompt||prev.arc!==t.arc||prev.shotNumber!==t.shotNumber||prev.duration!==t.duration))
-              return {...n,prompt:t.h3Prompt??n.prompt,title:'镜头 '+t.shotNumber+' · '+t.arc,clipDuration:Math.min(15,Math.max(3,t.duration))}
+              return {...n,prompt:t.h3Prompt??n.prompt,title:'镜头 '+t.shotNumber+' · '+t.arc,clipDuration:videoSeconds(t.duration,videoLimit(n.modelPreset,s.mediaApiConfig,n.resolutionTier))}
           }
-          if(n.scriptData&&!n.lockedContent&&(patch.prompt!==undefined||patch.clipDuration!==undefined)){
-            if(src?.shotLink?.script===n.id&&!src.lockedContent)return {...n,scriptData:{...n.scriptData,shots:n.scriptData.shots.map(t=>t.id===src.shotLink?.shot?{...t,h3Prompt:patch.prompt??t.h3Prompt,duration:patch.clipDuration??t.duration}:t)}}
+          if(n.scriptData&&!n.lockedContent&&!patch.shotLink&&(patch.prompt!==undefined||explicitSeconds!==undefined)){
+            if(src?.shotLink?.script===n.id&&!src.lockedContent)return {...n,scriptData:{...n.scriptData,shots:n.scriptData.shots.map(t=>t.id===src.shotLink?.shot?{...t,h3Prompt:patch.prompt??t.h3Prompt,manualPrompt:patch.prompt!==undefined&&patch.prompt!==t.h3Prompt?true:t.manualPrompt,duration:explicitSeconds??t.duration}:t)}}
           }
           return n
         }
@@ -1526,9 +1999,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       nodes: s.nodes.map((n) => (ids.includes(n.id) && !n.lockedPosition ? { ...n, x: n.x + dx, y: n.y + dy } : n)),
     })),
 
-  duplicateNodes: (ids) => {
-    const { nodes, edges } = get();
-    const picked = nodes.filter((n) => ids.includes(n.id));
+  duplicateNodes: (ids, { source, offset, drag } = {}) => {
+    const { nodes, edges, groups } = source ?? get();
+    const wanted = new Set(ids);
+    const picked = nodes.filter((n) => wanted.has(n.id));
     if (!picked.length) return;
     get().pushHistory();
     const idMap = new Map<string, string>();
@@ -1539,8 +2013,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         ...JSON.parse(JSON.stringify(n)),
         id: nextId,
         title: `${n.title} 副本`,
-        x: n.x + 48,
-        y: n.y + 48,
+        x: n.x + (offset?.x ?? 48),
+        y: n.y + (offset?.y ?? 48),
         groupId: null,
         status: n.mediaUrl ? 'completed' : 'idle',
         progress: n.mediaUrl ? 100 : 0,
@@ -1549,9 +2023,24 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     for(const n of clones){
       n.activeJobId=null
       n.renderStartedAt=null
+      n.indeterminate=false
+      n.statusMessage=undefined
+      n.lastElapsedSec=null
       n.trial=undefined
+      if(drag)n.lockedPosition=false
+      if(n.linkSource && idMap.has(n.linkSource))n.linkSource=idMap.get(n.linkSource)
+      if(n.scriptOwner)n.scriptOwner=idMap.get(n.scriptOwner);
       if(n.shotLink)n.shotLink=idMap.has(n.shotLink.script)?{...n.shotLink,script:idMap.get(n.shotLink.script)!}:undefined
       if(n.fixedInputs)n.fixedInputs=Object.fromEntries(Object.entries(n.fixedInputs).filter(([key])=>idMap.has(key)).map(([key,value])=>[idMap.get(key)!,value]))
+    }
+    const clonedGroups=groups.filter(g=>g.nodeIds.length&&g.nodeIds.every(id=>idMap.has(id))).map(g=>({
+      ...g,id:uid('group'),title:g.title+' 副本',nodeIds:g.nodeIds.map(id=>idMap.get(id)!)
+    }));
+    for(const n of clones){
+      n.groupId=clonedGroups.find(g=>g.nodeIds.includes(n.id))?.id||null;
+      if(n.editorData)for(const clip of n.editorData.clips){
+        if(clip.sourceNodeId && (source || idMap.has(clip.sourceNodeId))) clip.sourceNodeId=idMap.get(clip.sourceNodeId);
+      }
     }
     const clonedEdges: CanvasEdge[] = edges
       .filter((e) => idMap.has(e.sourceId) && idMap.has(e.targetId))
@@ -1561,12 +2050,24 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         sourceId: idMap.get(e.sourceId)!,
         targetId: idMap.get(e.targetId)!,
       }));
+    // Compact numbered picture labels when copying only some inputs. Keep frame roles intact.
+    if (source || drag) {
+      const counters = new Map<string,number>();
+      for (const e of clonedEdges) {
+        if (!/^<Picture \d+>$/i.test(e.label || '')) continue;
+        const index = (counters.get(e.targetId) || 0) + 1;
+        counters.set(e.targetId,index);
+        e.label = '<Picture '+index+'>';
+      }
+    }
     set((s) => ({
       nodes: [...s.nodes, ...clones],
+      groups: [...s.groups,...clonedGroups],
       edges: [...s.edges, ...clonedEdges],
       selectedNodeIds: clones.map((c) => c.id),
+      selectedEdgeIds: [],
     }));
-    get().pushToast(`已创建 ${clones.length} 个节点副本`, 'success');
+    get().pushToast(`${source ? "已粘贴" : "已创建"} ${clones.length} 个节点${source ? "" : "副本"}`, 'success');
   },
 
   alignSelected: (mode) => {
@@ -1621,18 +2122,17 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         .map((g) => ({ ...g, nodeIds: g.nodeIds.filter((nid) => nid !== id) }))
         .filter((g) => g.nodeIds.length > 1),
       selectedNodeIds: s.selectedNodeIds.filter((nid) => nid !== id),
+      selectedEdgeIds: [],
       expandedPanelNodeId: s.expandedPanelNodeId === id ? null : s.expandedPanelNodeId,
     }));
   },
 
   deleteSelected: () => {
     const cur = get();
-    if (!cur.selectedEdgeId && !cur.selectedNodeIds.length) return;
+    if (cur.selectedEdgeIds.length) return cur.deleteEdges(cur.selectedEdgeIds);
+    if (!cur.selectedNodeIds.length) return;
     cur.pushHistory();
     set((s) => {
-      if (s.selectedEdgeId) {
-        return { edges: s.edges.filter((e) => e.id !== s.selectedEdgeId), selectedEdgeId: null };
-      }
       if (!s.selectedNodeIds.length) return s;
       const drop = new Set(s.selectedNodeIds);
       return {
@@ -1647,8 +2147,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     });
   },
 
-  selectNodes: (selectedNodeIds) => set({ selectedNodeIds, selectedEdgeId: null }),
-  selectEdge: (selectedEdgeId) => set({ selectedEdgeId, selectedNodeIds: selectedEdgeId ? [] : get().selectedNodeIds }),
+  selectNodes: (selectedNodeIds) => set({ selectedNodeIds, selectedEdgeIds: [] }),
+  selectEdges: (ids) => set((s) => ({
+    selectedEdgeIds: [...new Set(ids)],
+    selectedNodeIds: ids.length ? [] : s.selectedNodeIds,
+  })),
 
   addEdge: (sourceId, targetId, role = 'context', label) => {
     if (sourceId === targetId) return;
@@ -1665,7 +2168,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     // automatically upgrade to Ref2VA while strictly preserving edge connection order (<Picture 1>, <Picture 2>, ...)!
     if (srcNode?.kind === 'image' && dstNode?.kind === 'video') {
       const imgEdges = nextEdges.filter((e) => {
-        if (e.targetId !== targetId) return false;
+        if (e.targetId !== targetId || !storyboardInput(e,dstNode)) return false;
         const n = state.nodes.find((x) => x.id === e.sourceId);
         return n?.kind === 'image';
       });
@@ -1697,20 +2200,30 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     set({ edges: nextEdges });
   },
 
-  deleteEdge: (id) => {
-    get().pushHistory();
-    set((s) => {
-      const removed = s.edges.find((e) => e.id === id);
-      const remaining = s.edges.filter((e) => e.id !== id);
-      const relabeled = removed ? relabelIncomingVisualEdges(remaining, s.nodes, removed.targetId) : remaining;
-      return { edges: relabeled, selectedEdgeId: null };
+  deleteEdge: (id) => get().deleteEdges([id]),
+
+  deleteEdges: (ids) => {
+    const { edges, nodes, pushHistory } = get();
+    const drop = new Set(ids);
+    const targets = new Set<string>();
+    let remaining = edges.filter((edge) => {
+      if (!drop.has(edge.id)) return true;
+      targets.add(edge.targetId);
+      return false;
     });
+    if (!targets.size) return;
+    // One undo restores the entire selection, including original picture numbers.
+    pushHistory();
+    for (const targetId of targets) {
+      remaining = relabelIncomingVisualEdges(remaining, nodes, targetId);
+    }
+    set({ edges: remaining, selectedEdgeIds: [] });
   },
 
   reorderIncomingEdge: (targetId, edgeId, direction) => {
     const s = get();
     const nodeMap = new Map(s.nodes.map((n) => [n.id, n]));
-    const visualIncoming = s.edges.filter((e) => e.targetId === targetId && isVisualUpstreamNode(nodeMap.get(e.sourceId)));
+    const visualIncoming = s.edges.filter((e) => e.targetId === targetId && e.storyLink!=='h3_context' && storyboardInput(e,nodeMap.get(targetId)) && isVisualUpstreamNode(nodeMap.get(e.sourceId)));
     const curPos = visualIncoming.findIndex((e) => e.id === edgeId);
     const swapPos = curPos + direction;
     if (curPos < 0 || swapPos < 0 || swapPos >= visualIncoming.length) return;
@@ -1736,7 +2249,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     const visualSlots: number[] = [];
     const visualEdges: CanvasEdge[] = [];
     s.edges.forEach((e, idx) => {
-      if (e.targetId === targetId && isVisualUpstreamNode(nodeMap.get(e.sourceId))) {
+      if (e.targetId === targetId && e.storyLink!=='h3_context' && storyboardInput(e,nodeMap.get(targetId)) && isVisualUpstreamNode(nodeMap.get(e.sourceId))) {
         visualSlots.push(idx);
         visualEdges.push(e);
       }
@@ -1757,11 +2270,28 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     set({ edges: relabelIncomingVisualEdges(nextEdges, s.nodes, targetId) });
   },
 
-  groupSelected: () => {
+  groupNameEdit: null,
+  renameGroup: (id, value) => {
+    const title = value.trim();
+    const group = get().groups.find(g => g.id === id);
+    if (!title || !group || group.title === title) return;
+    get().pushHistory();
+    set(s => ({ groups: s.groups.map(g => g.id === id ? { ...g, title } : g) }));
+  },
+
+  groupSelected: (promptForName = false) => {
     const { selectedNodeIds, groups } = get();
     if (selectedNodeIds.length < 2) {
       get().pushToast('请先框选或 Shift 多选至少 2 个节点再按 Ctrl+G 打组', 'info');
       return;
+    }
+    if (promptForName) {
+      const existing = groups.find(g => g.nodeIds.length === selectedNodeIds.length &&
+        selectedNodeIds.every(id => g.nodeIds.includes(id)));
+      if (existing) {
+        set({ groupNameEdit: { id: existing.id, fresh: false } });
+        return;
+      }
     }
     get().pushHistory();
     const newGroup: NodeGroup = {
@@ -1771,10 +2301,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       color: 'rgba(56, 189, 248, 0.14)',
     };
     set((s) => ({
+      groupNameEdit: promptForName ? { id: newGroup.id, fresh: true } : null,
       groups: [...s.groups.map(g=>({...g,nodeIds:g.nodeIds.filter(id=>!selectedNodeIds.includes(id))})).filter(g=>g.nodeIds.length>1), newGroup],
       nodes: s.nodes.map((n) => (selectedNodeIds.includes(n.id) ? { ...n, groupId: newGroup.id } : n)),
     }));
-    get().pushToast(`已将 ${selectedNodeIds.length} 个节点打组`, 'success');
+    if (!promptForName) get().pushToast(`已将 ${selectedNodeIds.length} 个节点打组`, 'success');
   },
 
   ungroupSelected: () => {
@@ -1831,22 +2362,39 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   clearAgentAttachments: () => set({ agentAttachedNodeIds: [], agentAttachedAssets: [] }),
 
-  sendSelectedToEditor: (ids, openFull = false) => {
+  sendSelectedToEditor: (ids, openFull = false,targetId,policy) => {
     const state = get();
     const picked = state.nodes.filter((n) => ids.includes(n.id));
     const mediaVideos = picked.filter((n) => n.kind === 'video' && n.mediaUrl);
     const mediaAudios = picked.filter((n) => n.kind === 'audio' && n.audioData?.url);
 
-    let editorNode = state.nodes.find((n) => n.kind === 'editor');
+    const editors=state.nodes.filter(n=>n.kind==='editor');
+    const related=editors.filter(ed=>picked.some(v=>ed.scriptOwner&&ed.scriptOwner===v.shotLink?.script ||
+      state.edges.some(e=>e.role==='timeline'&&e.targetId===ed.id&&e.sourceId===v.id)));
+    let editorNode = targetId?editors.find(e=>e.id===targetId):related.length===1?related[0]:editors.length===1?editors[0]:undefined;
+    if(targetId&&!editorNode)return state.pushToast('目标剪辑器已移除，请重新选择','info');
+    const conflict=editorNode?.editorData?.clips.some(c=>mediaVideos.some(v=>v.id===c.sourceNodeId&&c.url!==v.mediaUrl));
+    if((!editorNode&&editors.length>1)||(conflict&&!policy)){
+      set({editorTransfer:{ids,canvas:state.activeCanvasId,open:openFull,target:editorNode?.id}});
+      return;
+    }
+    if(!batchingHistory) return get().batchEdit(()=>get().sendSelectedToEditor(ids,openFull,targetId,policy));
     if (!editorNode) {
       const maxX = picked.length ? Math.max(...picked.map((n) => n.x + n.width)) + 110 : 520;
       const avgY = picked.length ? picked.reduce((a, b) => a + b.y, 0) / picked.length : 180;
       editorNode = state.addNode('editor', maxX, avgY, { title: '剪辑预览' });
     }
 
-    const existingClips = editorNode.editorData?.clips || [];
+    const existingClips = (editorNode.editorData?.clips || []).map(c=>{
+      const newer=mediaVideos.find(v=>v.id===c.sourceNodeId);
+      if(policy!=='replace'||!newer?.mediaUrl||newer.mediaUrl===c.url)return c;
+      const duration=newer.duration||newer.clipDuration||5;
+      const trimStart=c.trimStart<duration?c.trimStart:0;
+      const trimEnd=c.trimEnd>=c.duration||c.trimEnd<=trimStart?duration:Math.min(duration,c.trimEnd);
+      return {...c,url:newer.mediaUrl,title:newer.title,duration,trimStart,trimEnd};
+    });
     const newClips = mediaVideos
-      .filter((v) => !existingClips.some((c) => c.sourceNodeId === v.id))
+      .filter((v) => !existingClips.some((c) => c.sourceNodeId === v.id&&(policy!=='append'||c.url===v.mediaUrl)))
       .map((v) => ({
         id: uid('clip'),
         sourceNodeId: v.id,
@@ -1884,6 +2432,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
     state.updateNode(editorNode.id, {
       editorData: {
+        ...editorNode.editorData,
         projectTitle: editorNode.editorData?.projectTitle || state.projectName || 'MiniMax_H3_成片',
         exportResolution: editorNode.editorData?.exportResolution || '1280x720',
         fps: editorNode.editorData?.fps || 24,
@@ -1894,15 +2443,16 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       },
     });
 
+    set({editorTargetId:editorNode.id,editorTransfer:undefined});
     if (openFull) {
       set({ expandedPanelNodeId: editorNode.id, editorDockOpen: false });
     } else {
-      set({ editorDockOpen: true, selectedNodeIds: [editorNode.id] });
+      set({ editorDockOpen: true, selectedNodeIds: [editorNode.id], selectedEdgeIds: [] });
     }
     state.pushToast(
       newClips.length > 0
         ? `已将 ${newClips.length} 条镜头送入剪辑器轨道`
-        : '已打开剪辑器时间线（支持一键汇总全部已生成镜头）',
+        : conflict&&policy==='replace'?'已同步镜头版本，保留剪辑参数':'已打开时间线，没有重复添加镜头',
       'success'
     );
   },
@@ -1958,6 +2508,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       nodes: [...s.nodes, ...spawned],
       edges: [...s.edges, ...spawnedEdges],
       selectedNodeIds: spawned.map((n) => n.id),
+      selectedEdgeIds: [],
     }));
     get().pushToast(`已从 Skill「${skill.name}」一键生成 ${spawned.length} 个连线节点`, 'success');
   },
@@ -2022,7 +2573,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     get().pushToast('已按数据流拓扑自动排版', 'success');
   },
 
-  spawnStoryboardPipeline: (story, shots, originNodeId, bible) => get().batchEdit(() => {
+  spawnStoryboardPipeline: (story, shots, originNodeId, bible, settings) => {
+   let spawnedScriptId: string | undefined;
+   get().batchEdit(() => {
+    if(!shots.length)return;
     const state = get();
     const baseNode = originNodeId ? state.nodes.find((n) => n.id === originNodeId) : null;
     const maxExistingY = state.nodes.length > 0 && !baseNode
@@ -2044,7 +2598,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       scriptNode = get().addNode('script', baseX, baseY + 90, {
         title: '脚本 · 剧本分镜总控',
         scriptData: {
-          story,
+          ...settings,story,
           targetDurationSec: shots.reduce((a, b) => a + b.duration, 0),
           shotCount: shots.length,
           shots,
@@ -2053,42 +2607,88 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       });
     }
 
-    // Build up to 4 Character Anchor Image nodes from Production Bible (falling back to Character Library / generic anchor)
-    const bibleChars = Array.isArray(effectiveBible?.characters) ? effectiveBible.characters.slice(0, 4) : [];
-    const anchorEntries: Array<{ slot: number; name: string; prompt: string; imageUrl?: string }> = [];
-
-    if (bibleChars.length > 0) {
-      bibleChars.forEach((bc, idx) => {
-        const matchedLib = state.characters.find(
-          (c) => [c.name,c.name.split(/[ ·]/)[0]].some(name=>name.trim().toLowerCase()===bc.name?.trim().toLowerCase())
-        );
-        anchorEntries.push({
-          slot: Number(bc.slot) || idx + 1,
-          name: bc.name || `角色${idx + 1}`,
-          prompt:
-            bc.anchorPrompt ||
-            matchedLib?.prompt ||
-            `${bc.name}，${bc.appearanceLock}，${effectiveBible?.visualStyle || '35mm 实拍电影级角色定妆照'}`,
-          imageUrl: matchedLib?.imageUrl,
-        });
-      });
-    } else {
-      const names = new Set(shots.flatMap(sh=>String(sh.character||"").split(/[、，,]/).map(x=>x.trim())));
-      for(const c of state.characters.filter(c=>(names.has(c.name)||names.has(c.name.split(/[ ·]/)[0]))&&c.name!=="主角").slice(0,4)) anchorEntries.push({slot:anchorEntries.length+1,name:c.name,prompt:c.prompt,imageUrl:c.imageUrl});
+    const scriptId=scriptNode.id;
+    spawnedScriptId = scriptId;
+    const videoModels=modelItems('video',state.customWorkflows,state.mediaApiConfig);
+    const choice=modelDefault('video',videoModels);
+    const autoDefault=!baseNode&&!settings&&choice.hasOverride;
+    if(autoDefault&&scriptNode.scriptData){
+      get().updateNode(scriptId,{scriptData:{...scriptNode.scriptData,followVideoDefault:true,
+        videoPreset:choice.model.id,tier:choice.model.resolution||'480P'}});
     }
-
-    const anchorNodeBySlot = new Map<number, CanvasNode>();
-    anchorEntries.forEach((entry, idx) => {
-      const aNode = get().addNode('image', baseX + 490, baseY + idx * 270, {
-        title: `角色锚点 <Picture ${entry.slot}> · ${entry.name}`,
-        prompt: entry.prompt,
-        mediaUrl: entry.imageUrl || undefined,
-        aspect: '16:9',
-      });
-      anchorNodeBySlot.set(entry.slot, aNode);
-      get().addEdge(scriptNode!.id, aNode.id, 'context', `<Picture ${entry.slot}>`);
+    const opts=settings||get().nodes.find(n=>n.id===scriptId)?.scriptData;
+    const prior=state.nodes.filter(n=>n.shotLink?.script===scriptId);
+    const owned=new Set(prior.map(n=>n.id));
+    const oldEditor=state.nodes.find(n=>n.kind==='editor'&&(n.scriptOwner===scriptId||state.edges.some(e=>owned.has(e.sourceId)&&e.targetId===n.id&&e.role==='timeline')));
+    const anchors=state.nodes.filter(n=>n.kind==='image'&&!n.storyboardDraft&&(n.scriptOwner===scriptId||state.edges.some(e=>e.sourceId===scriptId&&e.targetId===n.id&&e.label?.startsWith('<Picture '))));
+    const reuse=(n:CanvasNode|undefined,kind:CanvasNode['kind'],x:number,y:number,patch:Partial<CanvasNode>)=>{
+      if(!n)return get().addNode(kind,x,y,patch);
+      if(n.lockedContent||n.activeJobId)return n;
+      get().updateNode(n.id,patch);
+      return {...n,...patch};
+    };
+    const plan=planStoryRefs(shots,effectiveBible,state.characters);
+    // Previous releases attached scene images to video nodes, without an image node.
+    for(const [idx,shot] of shots.entries()){
+      const old=prior.find(n=>n.shotLink?.shot===shot.id);
+      if(!old||old.storyManaged)continue;
+      const scene=plan.byShot[idx].find(ref=>ref.kind==='scene');
+      const pin=old.pinnedRefUrls?.find(p=>p.label==='场景参考'&&p.role==='ref');
+      const knownPlace=pin&&effectiveBible?.locations?.find(l=>l.referenceUrl===pin.url);
+      if(scene&&!scene.url&&pin&&!knownPlace)scene.url=pin.url;
+    }
+    const existing=new Map(state.nodes.map(n=>[n.id,n]));
+    const anchorIds=new Set(anchors.map(n=>n.id));
+    const active=new Set(shots.map(s=>s.id));
+    const protectedNode=(n?:CanvasNode)=>!!(n?.lockedContent||n?.activeJobId);
+    const previousLinks=new Map<string,CanvasEdge>();
+    // Replace only script-owned links. Keep the old slot-based format readable.
+    const keep=state.edges.filter(e=>{
+      const target=existing.get(e.targetId);
+      if(protectedNode(target))return true;
+      const fromScript=e.sourceId===scriptId&&anchorIds.has(e.targetId);
+      const toShot=owned.has(e.targetId);
+      const legacy=toShot&&!target?.storyManaged&&(
+        (e.label==='接上镜尾帧'&&owned.has(e.sourceId))||
+        (anchorIds.has(e.sourceId)&&(e.role==='ref_image'||e.role==='first_frame')));
+      const managed=fromScript&&(e.storyLink==='owner'||e.label?.startsWith('<Picture '))||
+        toShot&&(!!e.storyLink||legacy)||
+        owned.has(e.sourceId)&&e.targetId===oldEditor?.id&&e.role==='timeline';
+      if(!managed)return true;
+      previousLinks.set(e.sourceId+'>'+e.targetId,e);
+      return false;
     });
-    const fallbackAnchorNode = anchorNodeBySlot.get(1) || Array.from(anchorNodeBySlot.values())[0];
+    set({nodes:get().nodes.map(n=>n.shotLink?.script===scriptId&&!active.has(n.shotLink.shot)&&!protectedNode(n)?
+      {...n,shotLink:undefined,title:'已归档 · '+n.title}:n),edges:keep});
+    const pairs=new Set(keep.map(e=>e.sourceId+'>'+e.targetId));
+    const links:CanvasEdge[]=[];
+    function connect(sourceId:string,targetId:string,role:CanvasEdge['role'],label:string,storyLink:CanvasEdge['storyLink']){
+      const key=sourceId+'>'+targetId;
+      if(pairs.has(key))return;
+      pairs.add(key);
+      links.push({id:previousLinks.get(key)?.id||uid('edge'),sourceId,targetId,role,label,storyLink});
+    }
+    const material=new Map<StoryAnchor,CanvasNode>();
+    let nextY=baseY;
+    for(const entry of [...plan.cast,...plan.places]){
+      const scene=entry.kind==='scene';
+      const old=anchors.find(n=>(n.anchorKind||'character')===entry.kind&&
+        storyKey(n.anchorName||n.title.split('> · ')[1])===storyKey(entry.name));
+      const title=scene?'场景参考 · '+entry.name:'角色锚点 <Picture '+entry.slot+'> · '+entry.name;
+      // Never reset an edited prompt, generated result or custom layout on a routine sync.
+      const replaced=entry.url && entry.url!==old?.storySourceUrl && (!old?.mediaUrl||!!old.anchorKind);
+      const image=reuse(old,'image',baseX+490,nextY,{
+        scriptOwner:scriptId,anchorKind:entry.kind,anchorSlot:entry.slot,anchorName:entry.name,
+        storySourceUrl:entry.url,storyPrompt:entry.prompt,
+        title:old&&!old.title.startsWith('角色锚点 <Picture ') ? old.title : title,
+        prompt:old?.prompt&&old.prompt!==old.storyPrompt ? old.prompt : entry.prompt,
+        mediaUrl:replaced?entry.url:old?.mediaUrl||entry.url,
+        aspect:old?.aspect||(scene?opts?.frameAspect as CanvasNode['aspect']:undefined)||'16:9',
+      });
+      if(!old)nextY+=290;
+      material.set(entry,image);
+      connect(scriptId,image.id,'context',scene?'场景 · '+entry.name:'<Picture '+entry.slot+'>','owner');
+    }
 
     // Unlimited shot spawning — neatly laid out in multi-row grid (4–6 columns per row)
     const visibleShots = Array.isArray(shots) ? shots : [];
@@ -2109,43 +2709,42 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       const col=chapters[row].indexOf(idx);
       const vx = baseX + 910 + col * 405;
       const vy = baseY + row * (totalRows>1?370:290);
-      const requested = shot.recommendedMode || (idx ? 'i2v' : 'ref2va');
-      const resolvedMode = !fallbackAnchorNode && (!idx || requested==='ref2va') ? 't2v' : requested;
-      const vNode = get().addNode('video', vx, vy, {
-        title: `镜头 ${shot.shotNumber} · ${shot.arc}`,
-        shotLink:{script:scriptNode!.id,shot:shot.id},
-        prompt: shot.h3Prompt,
-        videoMode: resolvedMode,
-        modelPreset: resolvedMode === 'ref2va' ? 'h3-ref2va-turbo4' : 'h3-fl2va-turbo8',
-        clipDuration: Math.min(15, Math.max(3, Number(shot.duration || 5))),
-        aspect: '16:9',
-        nativeAudio: true,
+      const old=prior.find(n=>n.shotLink?.shot===shot.id);
+      if(old&&protectedNode(old)){videoNodes.push(old);return;}
+      const refs=plan.byShot[idx];
+      const chosen=shot.render?.model||opts?.videoPreset;
+      const local=allowH3(chosen||(!old?.boardAuto?old?.modelPreset:undefined));
+      const {mode:resolvedMode,continuing,frameDriven,context}=shotInputMode(shot,visibleShots[idx-1],refs,
+        local&&opts?.h3Context&&allowH3(videoNodes[idx-1]?.modelPreset));
+      const modelPreset=chosen||(!old?.boardAuto&&old?.modelPreset)||(resolvedMode==='ref2va'?'h3-ref2va-turbo4':'h3-fl2va-turbo8');
+      const pins=(old?.pinnedRefUrls||[]).filter(p=>p.label!=='分镜首帧'&&
+        (p.label!=='场景参考'||old?.storyManaged||!(
+          refs.some(ref=>ref.kind==='scene'&&ref.url===p.url)||effectiveBible?.locations?.some(l=>l.referenceUrl===p.url)
+        )));
+      if(shot.still)pins.push({label:'分镜首帧',url:shot.still,role:'first'});
+      const vNode=reuse(old,'video',vx,vy,{
+        title:'镜头 '+shot.shotNumber+' · '+shot.arc,
+        shotLink:{script:scriptId,shot:shot.id},boardAuto:!chosen&&(!old||!!old.boardAuto),
+        prompt:hardCutPrompt(shot,local&&!!opts?.h3MultiShot),videoMode:resolvedMode,modelPreset,storyManaged:true,
+        clipDuration:shot.duration,aspect:(shot.render?.aspect||opts?.frameAspect||old?.aspect||'16:9') as CanvasNode['aspect'],
+        resolutionTier:(shot.render?.tier||opts?.tier||old?.resolutionTier||'480P') as CanvasNode['resolutionTier'],
+        nativeAudio:old?.nativeAudio??true,pinnedRefUrls:pins,
       });
+      if(!old||(!old.lockedContent&&old.modelPreset!==modelPreset)){
+        const model=videoModels.find(m=>m.id===modelPreset);
+        if(model&&vNode.advanced)get().updateNode(vNode.id,{advanced:{...vNode.advanced,steps:model.steps}});
+      }
       videoNodes.push(vNode);
-
-      // Extract explicitly referenced <Picture N> slots from h3Prompt
-      const refMatches = Array.from(String(shot.h3Prompt || '').matchAll(/<Picture\s*(\d+)>/gi)).map((m) => Number(m[1]));
-      const uniqueRefSlots = Array.from(new Set(refMatches)).filter((slot) => anchorNodeBySlot.has(slot));
-
-      if (resolvedMode === 'ref2va' || (idx === 0 && resolvedMode !== 't2v')) {
-        if (uniqueRefSlots.length > 0) {
-          uniqueRefSlots.forEach((slot) => {
-            const aNode = anchorNodeBySlot.get(slot)!;
-            get().addEdge(aNode.id, vNode.id, 'ref_image', `<Picture ${slot}>`);
-          });
-        } else if (fallbackAnchorNode) {
-          get().addEdge(fallbackAnchorNode.id, vNode.id, 'ref_image', '<Picture 1>');
-        }
-      } else if (resolvedMode === 'flf2v' || resolvedMode === 'i2v') {
-        if (idx > 0 && videoNodes[idx - 1]) {
-          get().addEdge(videoNodes[idx - 1].id, vNode.id, 'first_frame', '接上镜尾帧');
-        } else if (fallbackAnchorNode) {
-          get().addEdge(fallbackAnchorNode.id, vNode.id, 'first_frame', '首帧');
-        }
+      if(context)connect(videoNodes[idx-1].id,vNode.id,'context','H3 续接 · 22 帧','h3_context');
+      if(continuing)connect(videoNodes[idx-1].id,vNode.id,'first_frame','接上镜尾帧','continuation');
+      for(const entry of refs){
+        const anchor=material.get(entry)!;
+        connect(anchor.id,vNode.id,frameDriven?'context':'ref_image',
+          frameDriven?'备用 · '+entry.name:'<Picture>',frameDriven?'guide':'reference');
       }
     });
 
-    if(totalRows>1){
+    if(totalRows>1&&!prior.length){
       const rows=Array.from({length:totalRows},(_,r)=>({
         id:uid('group'),title:'第 '+(r+1)+' 组 · '+(visibleShots[chapters[r][0]].location||visibleShots[chapters[r][0]].arc||'镜头'),
         color:'#37c9f2',nodeIds:chapters[r].map(i=>videoNodes[i].id)
@@ -2155,35 +2754,45 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }
     const editorX = baseX + 910 + perRow * 405 + 30;
     const editorY = baseY + Math.max(0, Math.round(((totalRows - 1) * (totalRows>1?370:290)) / 2));
-    const editorNode = get().addNode('editor', editorX, editorY, {
+    const editorNode = reuse(oldEditor,'editor', editorX, editorY, {
+      scriptOwner:scriptId,
+      ...(oldEditor?{}:{
       title: '剪辑器 · 长视频合成导出',
       editorData: {
         projectTitle: cleanTitle,
-        exportResolution: '1280x720',
-        fps: 24,
-        clips: [],
-        audioTracks: [],
-      },
+        exportResolution: opts?.frameAspect==='9:16'?'720x1280':'1280x720',
+        fps: 24,clips: [],audioTracks: [],
+      }}),
     });
     // Wire the tail video node of each row into the Editor node so visual flow is clean
     for (let r = 0; r < totalRows; r++) {
       const lastIdxInRow = chapters[r]?.[chapters[r].length-1]??-1;
       if (videoNodes[lastIdxInRow]) {
-        get().addEdge(
+        connect(
           videoNodes[lastIdxInRow].id,
           editorNode.id,
           'timeline',
-          totalRows === 1 ? '汇入成片' : `汇入第${r + 1}排`
+          totalRows === 1 ? '汇入成片' : `汇入第${r + 1}排`, undefined
         );
       }
     }
 
+    // Number references per shot, including pre-existing manual connections.
+    const allNodes=get().nodes;
+    let wired=[...get().edges,...links];
+    for(const v of videoNodes){
+      if(!protectedNode(v)&&v.videoMode==='ref2va')wired=relabelIncomingVisualEdges(wired,allNodes,v.id);
+    }
+    set({edges:wired});
+
     get().selectNodes([]);
     get().pushToast(
-      `已自动生成 ${anchorEntries.length} 个角色锚点 + 全部 ${videoNodes.length} 个 MiniMax H3 镜头 + 剪辑器流水线`,
+      `已同步 ${plan.cast.length} 个角色、${plan.places.length} 个场景、${videoNodes.length} 个镜头和剪辑器`,
       'success'
     );
-  }),
+   });
+   return spawnedScriptId;
+  },
 
   setExpandedPanelNode: (expandedPanelNodeId) => set({ expandedPanelNodeId }),
   setAgentOpen: (agentOpen) => {
@@ -2227,61 +2836,48 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }
   },
 
-  forceStopJobs: async (opts = {}) => {
-    const { jobId, nodeId, cancelAll } = opts;
-    const resetLocalState = (reasonMsg: string, serverJobs?: QueueJobItem[]) => {
-      set((st) => {
-        const affectedNodeIds = new Set<string>();
-        if (nodeId) affectedNodeIds.add(nodeId);
-        const nextJobs = serverJobs
-          ? serverJobs
-          : st.queueJobs.map((j) => {
-              const matched = cancelAll || (!jobId && !nodeId) || (jobId && j.id === jobId) || (nodeId && j.nodeId === nodeId);
-              if (!matched) return j;
-              if (j.nodeId) affectedNodeIds.add(j.nodeId);
-              if (j.status === 'running' || j.status === 'queued' || j.status === 'paused_recovery') {
-                return { ...j, status: 'cancelled' as const, progress: 0, message: reasonMsg };
-              }
-              return j;
-            });
-
-        // Also include any job's nodeId that was cancelled on server
-        if (serverJobs) {
-          for (const j of st.queueJobs) {
-            const matched = cancelAll || (!jobId && !nodeId) || (jobId && j.id === jobId) || (nodeId && j.nodeId === nodeId);
-            if (matched && j.nodeId) affectedNodeIds.add(j.nodeId);
-          }
-        }
-
-        const nextNodes = st.nodes.map((n) => {
-          const isAffected =
-            cancelAll ||
-            (!jobId && !nodeId) ||
-            affectedNodeIds.has(n.id) ||
-            (jobId && n.activeJobId === jobId);
-          if (!isAffected) return n;
-          if (n.status === 'running' || n.status === 'queued') {
-            return { ...n, status: 'idle' as const, progress: 0, statusMessage: '', activeJobId: null };
-          }
-          return n;
-        });
-
-        return { queueJobs: nextJobs, nodes: nextNodes };
-      });
-    };
-
-    try {
-      const res = await api.interruptComfy(opts);
-      resetLocalState('已手动停止渲染', res.jobs);
-      if (!res.jobs) {
-        await get().refreshQueue().catch(() => {});
+  forceStopJobs: async ({jobId,nodeId,cancelAll}={}) => {
+    const current=get();
+    // Imported projects and recovered pages can reuse node IDs. The engine stop must target one job.
+    if(!cancelAll && !jobId && nodeId){
+      const node=current.nodes.find(n=>n.id===nodeId);
+      const origin={projectId:current.projectId,canvasId:current.activeCanvasId};
+      if(!node || isSubmitting(origin,nodeId)){
+        current.pushToast('正在等待任务编号，请稍后再停止或在队列中核对任务','info');
+        return;
       }
-      get().pushToast(cancelAll ? '已终止当前任务并清空所有排队队列' : '已停止渲染任务', 'info');
+      const matches=current.queueJobs.filter(j=>j.nodeId===nodeId &&
+        ['running','queued','paused_recovery'].includes(j.status) &&
+        (!j.projectId||j.projectId===origin.projectId)&&(!j.canvasId||j.canvasId===origin.canvasId) &&
+        (node.activeJobId ? j.id===node.activeJobId : j.projectId===origin.projectId && j.canvasId===origin.canvasId));
+      if(matches.length===1)jobId=matches[0].id;
+    }
+    if(!cancelAll&&!jobId){
+      await current.refreshQueue();
+      current.pushToast('无法确定目标任务，未发送停止请求。请在队列中核对并停止','info');
+      return;
+    }
+    try {
+      const res=await api.interruptComfy(cancelAll?{cancelAll:true}:{jobId});
+      if(!res.ok)throw Error('未确认停止');
+      // A newer socket snapshot may contain the replacement job already. Never reset by nodeId.
+      if(Array.isArray(res.jobs)&&get().queueJobs===current.queueJobs)applyQueueSnapshot(res.jobs);
+      else if(!res.jobs||res.stopping)await get().refreshQueue();
+      if(res.stopping){
+        get().pushToast('停止请求待确认，请核对引擎和队列','info');
+        return;
+      }
+      if(cancelAll){
+        get().pushToast('已请求取消队列任务，实际停止状态请查看队列和渠道记录','info');
+        return;
+      }
+      const job=get().queueJobs.find(j=>j.id===jobId);
+      if(job?.status==='cancelled'){
+        if(!wsRef || get().queueJobs===res.jobs) get().pushToast(stopNotice(job),'info');
+      }else get().pushToast('任务状态已变化，请核对队列','info');
     } catch {
-      // Backend or ComfyUI unreachable (e.g. Failed to fetch) -> NEVER trap the user! Force-reset UI immediately.
-      resetLocalState('后端未响应 · 已本地强制终止');
-      set((st) => ({ comfy: { ...st.comfy, connected: false } }));
-      get().pushToast('后台服务或 ComfyUI 未响应，已在本地强制终止任务并复位节点状态', 'info');
+      await get().refreshQueue().catch(()=>{});
+      get().pushToast('未能确认停止，任务可能仍在运行，请检查队列后重试','error');
     }
   },
   clearCanvas: () => {
@@ -2291,7 +2887,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       edges: [],
       groups: [],
       selectedNodeIds: [],
-      selectedEdgeId: null,
+      selectedEdgeIds: [],
       expandedPanelNodeId: null,
       editorDockOpen: false,
     });
@@ -2306,7 +2902,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     const started = revision;
     set({saveStatus:'saving'});
     try {
-      await api.saveProject(buildCurrentProjectPayload(get()).payload);
+      const {payload}=buildCurrentProjectPayload(get());
+      const saved=await api.saveProject(payload);
+      if (get().projectId!==payload.projectId) return false;
+      saveConflict=false;
+      set({saveRevision:String(saved.project.saveRevision||'')});
       const current = started === revision;
       set({saveStatus: current ? 'saved' : 'unsaved'});
       if (!current) get().pushToast('保存期间发生了新编辑，请再次保存', 'info');
@@ -2314,6 +2914,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       return current;
     } catch (err) {
       set({saveStatus:'unsaved'});
+      protectUnsavedEdits(err,!quiet);
       get().pushToast('保存失败：'+(err as Error).message,'error');
       return false;
     } finally { writing = false; }
@@ -2380,6 +2981,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     try {
       const { payload } = buildCurrentProjectPayload(s);
       const res = await api.createAutosaveSnapshot(payload, reason);
+      if (get().projectId!==payload.projectId) return;
+      saveConflict=false;
+      set({saveRevision:res.saveRevision});
       snapshotDirty = started !== revision;
       set({
         saveStatus: snapshotDirty ? 'unsaved' : 'saved',
@@ -2396,21 +3000,32 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       );
     } catch (err) {
       set({ saveStatus: 'unsaved' });
+      protectUnsavedEdits(err,reason==='manual');
       get().pushToast(`备份快照失败: ${(err as Error).message}`, 'error');
     } finally { writing = false; }
   },
 
   restoreAutosaveSnapshot: async (filename) => {
     if(writing) {get().pushToast('请等待当前保存完成','info');return;}
+    const snap=get().autosaveSnapshots.find(s=>s.filename===filename);
+    if(!window.confirm('确认将「'+get().projectName+'」恢复到「'+(snap?.projectName||filename)+'」的快照？会先为当前内容创建一份可回退的快照。'))return;
+    const before=revision;
     writing=true;
     try {
-      const res = await api.restoreAutosaveSnapshot(filename);
+      const {payload}=buildCurrentProjectPayload(get());
+      const res = await api.restoreAutosaveSnapshot(filename,payload);
+      if (get().projectId!==payload.projectId) return;
+      set({saveRevision:String(res.project.saveRevision||'')});
+      if(revision!==before){
+        set({saveStatus:'unsaved'});
+        throw Error('恢复期间画布有新编辑，本地已保留，请保存后重试');
+      }
       const restored = res.project as Record<string, unknown>;
       const patch: Partial<StudioState> = {
         autosaveSnapshots: res.snapshots || get().autosaveSnapshots,
         saveStatus: 'saved',
         selectedNodeIds: [],
-        selectedEdgeId: null,
+        selectedEdgeIds: [],
         expandedPanelNodeId: null,
       };
       if (typeof restored.projectName === 'string' && restored.projectName) {
@@ -2440,7 +3055,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
           Object.assign(patch,{panX:0,panY:0,zoom:1});
       }
       applyingProject = true;
-      set({...patch, historyPast:[],historyFuture:[],canvasHistories:{}});
+      set({...resetCanvasBindings(),...patch, historyPast:[],historyFuture:[],canvasHistories:{}});
       snapshotDirty = false;
       get().pushToast(`已从自动保存快照恢复工程（${res.snapshot.filename}）`, 'success');
     } catch (err) {
@@ -2458,6 +3073,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }
   },
 }));
+
+bindMediaContext(()=>{
+  const {projectId,activeCanvasId}=useStudioStore.getState();
+  return {projectId,activeCanvasId};
+});
 
 // Track unsaved edits strictly (auto-save runs ONLY on configured 5/10/30 min schedule when enabled!)
 useStudioStore.subscribe((state, prev) => {
@@ -2484,10 +3104,10 @@ if (typeof window !== 'undefined') {
     const st = useStudioStore.getState();
     if (!isBootstrapped || st.saveStatus === 'saved') return;
     const warn = () => {event.preventDefault(); event.returnValue = true;};
-    if (!st.autosaveSettings.enabled || writing) return warn();
+    if (!st.autosaveSettings.enabled || writing || saveConflict) return warn();
     try {
       const { payload } = buildCurrentProjectPayload(st);
-      const blob = new Blob([JSON.stringify(payload)], { type: 'application/json' });
+      const blob = new Blob([JSON.stringify({...payload,closingWindow:true})], { type: 'application/json' });
       if (!navigator.sendBeacon('/api/project', blob)) warn();
     } catch {
       warn();

@@ -1,3 +1,4 @@
+import {openHub,hub,pngGraph} from '../services/workflowHub';
 import {Health,ModelIndex} from './LocalStudio';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -27,7 +28,7 @@ import {
   ScanSearch,
   RefreshCw,
 } from 'lucide-react';
-import { useStudioStore } from '../store/studioStore';
+import { useStudioStore, findOpenCanvasSpot } from '../store/studioStore';
 import { api } from '../services/api';
 import type {
   CustomWorkflowFieldMap,
@@ -92,6 +93,8 @@ export const CustomWorkflowsDrawer: React.FC = () => {
   const updateNode = useStudioStore((s) => s.updateNode);
   const pushToast = useStudioStore((s) => s.pushToast);
 
+  const [query, setQuery] = useState('');
+  const [extra, setExtra] = useState(false);
   const [kindFilter, setKindFilter] = useState<'all' | 'image' | 'video'>('all');
   const [draft, setDraft] = useState<DraftState | null>(null);
   const [pasteMode, setPasteMode] = useState(false);
@@ -106,6 +109,7 @@ export const CustomWorkflowsDrawer: React.FC = () => {
   const [saving, setSaving] = useState(false);
   const [depsById, setDepsById] = useState<Record<string, WorkflowDepsReport>>({});
   const [checkingDepsId, setCheckingDepsId] = useState<string | null>(null);
+  const [installResults,setInstallResults]=useState<Record<string,string>>({});
   const [installingId, setInstallingId] = useState<string | null>(null);
   const [downloadingModelKey, setDownloadingModelKey] = useState<string | null>(null);
   const [uploadingModelKey, setUploadingModelKey] = useState<string | null>(null);
@@ -155,9 +159,10 @@ export const CustomWorkflowsDrawer: React.FC = () => {
   }, [nodes, selectedNodeIds]);
 
   const filteredWorkflows = useMemo(() => {
-    if (kindFilter === 'all') return customWorkflows;
-    return customWorkflows.filter((w) => w.kind === kindFilter);
-  }, [customWorkflows, kindFilter]);
+    const term = query.trim().toLowerCase();
+    return customWorkflows.filter(w => (kindFilter === 'all' || w.kind === kindFilter) &&
+      [w.label, w.desc, w.tag].some(t => (t || '').toLowerCase().includes(term)));
+  }, [customWorkflows, kindFilter, query]);
 
   const analyzeAndOpenDraft = async (rawObj: unknown, suggestedName?: string) => {
     try {
@@ -259,14 +264,7 @@ export const CustomWorkflowsDrawer: React.FC = () => {
     try {
       const text = /[.]png$/i.test(f.name)?await pngGraph(f):await f.text();
       const parsed = JSON.parse(text);
-      // If user accidentally picked a share pack here, import it seamlessly!
-      if (parsed?.format === 'qiyu-studio-workflow-pack' && Array.isArray(parsed.workflows)) {
-        const res = await api.importCustomWorkflowPack(parsed);
-        await refreshCustomWorkflows();
-        pushToast(`检测到工作流分享包，已一键导入 ${res.count} 套自定义工作流！`, 'success');
-      } else {
-        await analyzeAndOpenDraft(parsed, f.name);
-      }
+      openHub({ raw: parsed, label: f.name });
     } catch (err) {
       pushToast(`读取工作流失败: ${(err as Error).message}`, 'error');
     }
@@ -279,11 +277,9 @@ export const CustomWorkflowsDrawer: React.FC = () => {
     try {
       const text = await f.text();
       const parsed = JSON.parse(text);
-      const res = await api.importCustomWorkflowPack(parsed);
-      await refreshCustomWorkflows();
-      pushToast(`已导入分享包中的 ${res.count} 套工作流，展开节点模型菜单即可切换！`, 'success');
+      openHub({ raw: parsed, label: f.name });
     } catch (err) {
-      pushToast(`导入分享包失败: ${(err as Error).message}`, 'error');
+      pushToast(`读取 .qiyu 文件失败: ${(err as Error).message}`, 'error');
     }
     e.target.value = '';
   };
@@ -347,7 +343,9 @@ export const CustomWorkflowsDrawer: React.FC = () => {
       setDepsById((prev) => ({ ...prev, [wf.id]: res.report }));
       const pCnt = res.report.missingPlugins.length;
       const mCnt = res.report.missingModels.length;
-      if (pCnt === 0 && res.report.unmappedNodes.length === 0 && mCnt === 0) {
+      if(!res.report.comfyConnected || res.report.uncheckedNodes?.length || res.report.uncertainModels?.length){
+        pushToast('部分依赖尚未核实，请打开工作流体检查看详情','info');
+      }else if (pCnt === 0 && res.report.unmappedNodes.length === 0 && mCnt === 0) {
         pushToast(`「${wf.label}」环境完整，插件与模型均已就绪！`, 'success');
       } else {
         pushToast(`检测到缺少 ${pCnt} 个插件、${mCnt} 个模型，可在卡片下方一键安装或下载`, 'info');
@@ -361,19 +359,14 @@ export const CustomWorkflowsDrawer: React.FC = () => {
 
   const handleInstallPlugins = async (wf: CustomWorkflowItem, repoUrls: string[]) => {
     if (!repoUrls.length) return;
+    if(!window.confirm('确认将以下插件安装到当前本地环境并运行其 Python 依赖安装？请先核实来源，已有同名目录不会被覆盖。\n'+repoUrls.join('\n')))return;
     setInstallingId(wf.id);
     pushToast(`正在后台克隆并安装 ${repoUrls.length} 个缺失插件及 Python 依赖，请稍候…`, 'info');
     try {
       const res = await api.installCustomWorkflowPlugins(repoUrls);
-      const okCount = res.results.filter((r) => r.status === 'installed' || r.status === 'already_exists').length;
-      const failCount = res.results.length - okCount;
-      pushToast(
-        failCount === 0
-          ? `已安装 ${okCount} 个插件到 ComfyUI/custom_nodes！请重启一次 ComfyUI 即可生效`
-          : `完成 ${okCount} 个，失败 ${failCount} 个（请检查网络/Git 代理后重试）`,
-        failCount === 0 ? 'success' : 'info'
-      );
-      await handleCheckDeps(wf);
+      const failed=res.results.filter(r=>r.status!=='pending_restart');
+      setInstallResults(prev=>({...prev,...Object.fromEntries(res.results.map(r=>[r.repoUrl,r.status==='pending_restart'?'待重启复检':r.message]))}));
+      pushToast(failed.length?'未完成 '+failed.length+' 项 · '+failed[0].message:'文件和依赖已处理，请在队列空闲后重启原引擎，再点检测复检','info');
     } catch (err) {
       pushToast(`安装失败: ${(err as Error).message}`, 'error');
     } finally {
@@ -392,15 +385,10 @@ export const CustomWorkflowsDrawer: React.FC = () => {
     setDownloadingModelKey(key);
     pushToast(`开始下载权重「${m.filename}」到 models/${m.targetDir}/…`, 'info');
     try {
-      const res = await api.downloadCustomWorkflowModel({
-        url: targetUrl,
-        filename: m.filename,
-        targetDir: m.targetDir,
-      });
-      setUrlInputKey(null);
-      setUrlDraft('');
-      pushToast(`权重「${res.filename}」(${res.sizeMB}MB) 已下载并归位！`, 'success');
-      await handleCheckDeps(wf);
+      await hub('download',{url:targetUrl,filename:m.filename,targetDir:m.targetDir,sha256:m.sha256,sizeBytes:m.sizeSource==='exact'?m.sizeBytes:undefined});
+      setUrlInputKey(null);setUrlDraft('');
+      pushToast('已加入模型下载队列，完成后请复检工作流','info');
+      openHub({page:'models',id:wf.id,label:wf.label});
     } catch (err) {
       pushToast(`下载失败: ${(err as Error).message}`, 'error');
     } finally {
@@ -449,8 +437,11 @@ export const CustomWorkflowsDrawer: React.FC = () => {
       return;
     }
 
-    const cx = (window.innerWidth / 2 - panX) / zoom - 150 + (nodes.length % 4) * 28;
-    const cy = (window.innerHeight / 2 - panY) / zoom - 110 + (nodes.length % 4) * 24;
+    const [cx, cy] = findOpenCanvasSpot(
+      nodes,
+      (window.innerWidth / 2 - panX) / zoom - 150,
+      (window.innerHeight / 2 - panY) / zoom - 110,
+    );
     const created = addNode(wf.kind, cx, cy, {
       title: wf.label,
       modelPreset: wf.presetId,
@@ -489,14 +480,14 @@ export const CustomWorkflowsDrawer: React.FC = () => {
       <input
         ref={apiFileRef}
         type="file"
-        accept=".json,.png,image/png,application/json"
+        accept=".qiyu,.json,.png,image/png,application/json"
         className="hidden"
         onChange={handleApiJsonFile}
       />
       <input
         ref={packFileRef}
         type="file"
-        accept=".json,application/json"
+        accept=".qiyu,.json,application/json"
         className="hidden"
         onChange={handlePackFile}
       />
@@ -511,7 +502,7 @@ export const CustomWorkflowsDrawer: React.FC = () => {
       {/* Header */}
       <div className="flex items-center justify-between border-b border-white/[0.06] px-4 py-3">
         <div className="flex items-center gap-2">
-          <span className="text-[13.5px] font-medium text-white">自定义工作流</span>
+          <span className="text-[13.5px] font-medium text-white">我的工作流</span>
           <span className="rounded-full bg-sky-500/[0.18] px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
             {customWorkflows.length}
           </span>
@@ -537,12 +528,12 @@ export const CustomWorkflowsDrawer: React.FC = () => {
         </div>
       </div>
 
-      <ModelIndex/>
+
       {/* Collapsible Fan Export Guide */}
       {showGuide && (
         <div className="mx-3 mt-2.5 rounded-xl border border-sky-400/25 bg-sky-500/10 p-2.5 text-[11px] leading-relaxed text-sky-100/90">
           <div className="mb-1 font-medium text-sky-200">如何导入你自己的 ComfyUI 工作流？</div>
-          <div>1. <span className="text-white font-medium">普通画布 JSON & API JSON 均支持</span>！微信/网上拿到的 `.json` 直接点下方「导入工作流」或拖到画布里即可。</div>
+          <div>1. <span className="text-white font-medium">普通画布 JSON & API JSON 均支持</span>！微信/网上拿到的 `.json` 从「导入与管理」选择文件，或直接拖到画布。</div>
           <div>2. 如导入普通画布 JSON，系统会自动向当前已连接的本地/云端 ComfyUI 读取节点定义并转为可执行 API 格式。</div>
           <div>3. 确认自动识别的提示词、首尾帧、种子端口后点保存，即可在画布节点模型下拉框一键切换！</div>
         </div>
@@ -550,7 +541,15 @@ export const CustomWorkflowsDrawer: React.FC = () => {
 
       {/* Primary Action Toolbar */}
       {!draft && (
-        <div className="space-y-2 border-b border-white/[0.06] px-3 py-2.5">
+        <div className="shrink-0 space-y-2 border-b border-white/[0.06] px-3 py-2.5">
+          <div className="flex items-center gap-2">
+            <input aria-label="搜索我的工作流" style={{outline:"none"}} placeholder="搜索名称或标签" value={query} onChange={e=>setQuery(e.target.value)}
+              className="h-8 min-w-0 flex-1 rounded-lg border border-white/10 bg-black/20 px-2.5 text-xs placeholder:text-zinc-500 focus:border-sky-400/60"/>
+            <button type="button" onClick={()=>setExtra(!extra)} aria-expanded={extra}
+              className="shrink-0 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 text-[11px] text-zinc-200 hover:bg-white/10">
+              {extra?'收起工具':'导入与管理'}</button>
+          </div>
+          <div hidden={!extra} className="max-h-[40vh] space-y-2 overflow-y-auto pr-1">
           <div className="flex items-center gap-1.5">
             <button
               type="button"
@@ -558,7 +557,7 @@ export const CustomWorkflowsDrawer: React.FC = () => {
               className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-sky-500/[0.22] border border-sky-400/35 px-2.5 py-2 text-[12px] font-medium text-sky-100 hover:bg-sky-500/[0.32] transition-colors"
             >
               <Upload className="h-3.5 w-3.5" />
-              <span>手动导入 JSON</span>
+              <span>导入 JSON / PNG</span>
             </button>
             <button
               type="button"
@@ -705,19 +704,21 @@ export const CustomWorkflowsDrawer: React.FC = () => {
                   onClick={() => {
                     try {
                       const parsed = JSON.parse(pasteText);
-                      analyzeAndOpenDraft(parsed);
+                      openHub({raw:parsed});setPasteMode(false);setPasteText('');
                     } catch {
                       pushToast('粘贴内容不是合法的 JSON 格式', 'error');
                     }
                   }}
                   className="rounded-lg bg-sky-500/25 border border-sky-400/40 px-2.5 py-1 text-[11px] font-medium text-sky-100 hover:bg-sky-500/35"
                 >
-                  解析并配置映射
+                  解析并体检
                 </button>
               </div>
             </div>
           )}
 
+            {extra && <ModelIndex/>}
+          </div>
           {/* Filter Pills */}
           <div className="flex items-center gap-1 pt-0.5">
             {([
@@ -900,6 +901,10 @@ export const CustomWorkflowsDrawer: React.FC = () => {
               </button>
             </div>
           </div>
+        ) : !filteredWorkflows.length && customWorkflows.length ? (
+          <div className="py-8 text-center text-xs text-zinc-400">没有匹配的工作流
+            <button className="ml-2 text-sky-300" onClick={()=>{setKindFilter('all');setQuery('')}}>清空筛选</button>
+          </div>
         ) : filteredWorkflows.length === 0 ? (
           <div className="flex flex-col items-center justify-center py-10 text-center">
             <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-2xl border border-white/[0.08] bg-white/[0.03] text-zinc-400">
@@ -936,7 +941,7 @@ export const CustomWorkflowsDrawer: React.FC = () => {
                   key={wf.id+wf.updatedAt}
                   className="group rounded-xl border border-white/[0.08] bg-white/[0.03] p-2.5 transition-colors hover:border-sky-400/35 hover:bg-white/[0.05]"
                 >
-                  <Health id={wf.id}/>
+
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5">
@@ -950,9 +955,9 @@ export const CustomWorkflowsDrawer: React.FC = () => {
                           {wf.kind === 'video' ? <Play className="h-2.5 w-2.5" /> : <ImageIcon className="h-2.5 w-2.5" />}
                           {wf.kind === 'video' ? '视频' : '图片'}
                         </span>
-                        <span className="truncate text-[12.5px] font-medium text-zinc-100">{wf.label}</span>
+                        <span title={wf.label} className="truncate text-[12.5px] font-medium text-zinc-100">{wf.label}</span>
                       </div>
-                      {wf.desc && <div className="mt-1 line-clamp-2 text-[10.5px] text-zinc-400">{wf.desc}</div>}
+                      {wf.desc && !/^简易工作流\s*·\s*\d+\s*节点\s*·\s*\d+\s*步$/.test(wf.desc) && <div className="mt-1 line-clamp-2 text-[10.5px] text-zinc-400">{wf.desc}</div>}
                     </div>
                     <span className="shrink-0 rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-sky-300">
                       {wf.tag || '自定义'}
@@ -964,7 +969,7 @@ export const CustomWorkflowsDrawer: React.FC = () => {
                     <span className="rounded bg-black/35 px-1.5 py-0.5 text-[9.5px] text-zinc-400">
                       {wf.nodeCount} 节点 · {wf.defaultSteps}步
                     </span>
-                    {mappedChips.map((chip) => (
+                    {mappedChips.slice(0,3).map((chip) => (
                       <span
                         key={chip}
                         className="rounded bg-sky-500/[0.12] px-1.5 py-0.5 text-[9.5px] text-sky-300/90"
@@ -984,19 +989,10 @@ export const CustomWorkflowsDrawer: React.FC = () => {
                       <Plus className="h-3 w-3" />
                       <span>{canApplyToSelected ? '应用到节点' : '新建节点'}</span>
                     </button>
-                    <button
-                      type="button"
-                      disabled={checkingDepsId === wf.id}
-                      onClick={() => handleCheckDeps(wf)}
-                      title="检测缺失插件与模型，支持一键自动安装"
-                      className="flex items-center gap-1 rounded-lg border border-amber-400/25 bg-amber-500/10 px-2 py-1 text-[10.5px] font-medium text-amber-200 hover:bg-amber-500/20 disabled:opacity-50"
-                    >
-                      {checkingDepsId === wf.id ? (
-                        <Loader2 className="h-3 w-3 animate-spin" />
-                      ) : (
-                        <Wrench className="h-3 w-3" />
-                      )}
-                      <span>查缺</span>
+                    <button type="button" title="在本地工作台检查插件、模型和参数"
+                      onClick={()=>openHub({id:wf.id,label:wf.label})}
+                      className="flex items-center gap-1 rounded-lg bg-white/5 px-2 py-1 text-[11px] text-zinc-200 hover:text-sky-300">
+                      <Wrench className="h-3 w-3" />检查与修复
                     </button>
                     <button
                       type="button"
@@ -1025,15 +1021,22 @@ export const CustomWorkflowsDrawer: React.FC = () => {
                   </div>
 
                   {/* Inline Dependency Report & 1-Click Installer */}
+                  {extra && <details className="mt-2 text-[11px] text-zinc-400">
+                    <summary className="cursor-pointer hover:text-white">高级工具 · 端口检查与本地模型归位</summary>
+                    <Health id={wf.id}/>
+                    <div className="my-1 text-zinc-400">可用端口　{mappedChips.join(' · ') || '未定义'}</div>
+                    <button disabled={checkingDepsId === wf.id} className="mt-1 text-sky-300"
+                      onClick={()=>handleCheckDeps(wf)}>{checkingDepsId === wf.id?'正在读取…':'查看详细依赖与手动归位'}</button>
                   {depsById[wf.id] && (() => {
                     const rep = depsById[wf.id];
                     const needPlugins = rep.missingPlugins.filter((p) => !p.installedOnDisk);
-                    const allReady =
+                    const allReady = rep.verified &&
                       rep.missingPlugins.length === 0 &&
                       rep.unmappedNodes.length === 0 &&
                       rep.missingModels.length === 0;
                     return (
                       <div className="mt-2 rounded-xl border border-white/[0.08] bg-black/35 p-2 text-[10.5px] space-y-2">
+                        {!rep.verified && <button onClick={()=>openHub({id:wf.id,label:wf.label})} className="text-sky-300">{rep.comfyConnected?'仍有未核实项 · 查看体检':'引擎未连接 · 暂不能确认缺失项'} →</button>}
                         {allReady ? (
                           <div className="flex items-center gap-1.5 text-emerald-300">
                             <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
@@ -1080,11 +1083,12 @@ export const CustomWorkflowsDrawer: React.FC = () => {
                                         <div className="truncate font-medium text-zinc-200">{p.repoName}</div>
                                         <div className="truncate text-[9.5px] text-zinc-500">
                                           {p.nodes.join(', ')}
+                                          {installResults[p.repoUrl]&&<p className="whitespace-normal text-amber-300">{installResults[p.repoUrl]}</p>}
                                         </div>
                                       </div>
-                                      {p.installedOnDisk ? (
+                                      {installResults[p.repoUrl] === '待重启复检' && !p.installedOnDisk ? (
                                         <span className="shrink-0 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[9.5px] text-emerald-300">
-                                          已装待重启
+                                          待重启复检
                                         </span>
                                       ) : rep.canInstallLocally ? (
                                         <button
@@ -1092,12 +1096,9 @@ export const CustomWorkflowsDrawer: React.FC = () => {
                                           disabled={installingId === wf.id}
                                           onClick={() => handleInstallPlugins(wf, [p.repoUrl])}
                                           className="shrink-0 rounded bg-sky-500/20 px-1.5 py-0.5 text-[9.5px] text-sky-200 hover:bg-sky-500/35 disabled:opacity-50"
-                                        >
-                                          安装
-                                        </button>
+                                        >{p.installedOnDisk||installResults[p.repoUrl]?'重试依赖':'安装'}</button>
                                       ) : (
-                                        <a
-                                          href={p.repoUrl.replace(/\.git$/i, '')}
+                                        <a href={p.repoUrl.replace(/\.git$/i, '')}
                                           target="_blank"
                                           rel="noreferrer"
                                           className="shrink-0 text-sky-300 hover:underline"
@@ -1312,6 +1313,7 @@ export const CustomWorkflowsDrawer: React.FC = () => {
                       </div>
                     );
                   })()}
+                  </details>}
                 </div>
               );
             })}
@@ -1321,34 +1323,3 @@ export const CustomWorkflowsDrawer: React.FC = () => {
     </>
   );
 };
-
-async function pngGraph(file:File){
- const bytes=new Uint8Array(await file.slice(0,32*1024*1024).arrayBuffer());
- const view=new DataView(bytes.buffer),decode=new TextDecoder();
- if(bytes.length<8||view.getUint32(0)!==0x89504e47||view.getUint32(4)!==0x0d0a1a0a)throw Error('PNG 格式错误');
- let fallback='';
- for(let pos=8;pos+12<=bytes.length;){
-   const length=view.getUint32(pos),end=pos+8+length;
-   if(end+4>bytes.length)break;
-   const tag=decode.decode(bytes.subarray(pos+4,pos+8));
-   const chunk=bytes.subarray(pos+8,end);
-   pos=end+4;
-   if(tag!=='tEXt'&&tag!=='iTXt')continue;
-   let start=chunk.indexOf(0)+1;
-   if(!start)continue;
-   const key=decode.decode(chunk.subarray(0,start-1));
-   if(key!=='workflow'&&key!=='prompt')continue;
-   if(tag==='iTXt'){
-     if(chunk[start]!==0)continue;
-     start=chunk.indexOf(0,start+2)+1;
-     if(!start)continue;
-     start=chunk.indexOf(0,start)+1;
-     if(!start)continue;
-   }
-   const text=decode.decode(chunk.subarray(start));
-   if(key==='prompt')return text;
-   fallback=text;
- }
- if(!fallback)throw Error('PNG 前 32 MB 未找到未压缩的 ComfyUI 工作流');
- return fallback;
-}

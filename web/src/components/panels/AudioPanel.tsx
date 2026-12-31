@@ -1,7 +1,9 @@
+import { AdvancedOptions } from '../AdvancedOptions';
 import React, { useEffect, useRef, useState } from 'react';
 import { X, AudioLines, Upload, Scissors, Film, Loader2, Mic, Sparkles } from 'lucide-react';
 import type { AudioNodeState, CanvasNode } from '../../types/canvas';
-import { useStudioStore } from '../../store/studioStore';
+import { useStudioStore,assertSameNode } from '../../store/studioStore';
+import { audioFormat } from '../../utils/audioInfo';
 import { api } from '../../services/api';
 
 interface Props {
@@ -28,8 +30,8 @@ export const AudioPanel: React.FC<Props> = ({ node, onClose }) => {
     url: '',
     name: '未加载音轨',
     duration: 0,
-    sampleRate: 32000,
-    channels: 2,
+    sampleRate: 0,
+    channels: 0,
     peaks: [],
     trimStart: 0,
     trimEnd: 0,
@@ -80,12 +82,13 @@ export const AudioPanel: React.FC<Props> = ({ node, onClose }) => {
         fx: ttsFx,
         name: `AI配音 · ${ttsText.trim().slice(0, 14)}`,
       });
+      assertSameNode(node);
       commit({
         url: res.asset.url,
         name: res.asset.name,
         duration: res.meta.duration || 0,
-        sampleRate: 32000,
-        channels: 2,
+        sampleRate: res.meta?.audioSampleRate || 0,
+        channels: res.meta?.audioChannels || 0,
         peaks: res.peaks || [],
         trimStart: 0,
         trimEnd: Number((res.meta.duration || 0).toFixed(2)),
@@ -115,12 +118,13 @@ export const AudioPanel: React.FC<Props> = ({ node, onClose }) => {
     setBusy(true);
     try {
       const res = await api.extractAudio32k(videoUrl, `32kHz原生音轨 · ${label}`);
+      assertSameNode(node);
       commit({
         url: res.asset.url,
         name: res.asset.name,
         duration: res.meta.duration || 0,
-        sampleRate: res.meta.audioSampleRate || 32000,
-        channels: res.meta.audioChannels || 2,
+        sampleRate: res.meta?.audioSampleRate || 0,
+        channels: res.meta?.audioChannels || 0,
         peaks: res.peaks,
         trimStart: 0,
         trimEnd: Number((res.meta.duration || 0).toFixed(2)),
@@ -128,7 +132,7 @@ export const AudioPanel: React.FC<Props> = ({ node, onClose }) => {
         sourceLabel: label,
       });
       await refreshAssets();
-      pushToast('已成功提取 MiniMax H3 原生 32kHz 立体声音轨', 'success');
+      pushToast('已提取视频声音，输出为 32kHz 立体声', 'success');
     } catch (err) {
       pushToast((err as Error).message, 'error');
     } finally {
@@ -142,12 +146,13 @@ export const AudioPanel: React.FC<Props> = ({ node, onClose }) => {
     setBusy(true);
     try {
       const res = await api.uploadFile(file);
+      assertSameNode(node);
       commit({
         url: res.asset.url,
         name: file.name,
         duration: res.asset.duration || 0,
-        sampleRate: 32000,
-        channels: 2,
+        sampleRate: res.meta?.audioSampleRate || 0,
+        channels: res.meta?.audioChannels || 0,
         peaks: res.peaks || [],
         trimStart: 0,
         trimEnd: Number((res.asset.duration || 0).toFixed(2)),
@@ -168,8 +173,11 @@ export const AudioPanel: React.FC<Props> = ({ node, onClose }) => {
     setBusy(true);
     try {
       const res = await api.trimAudio(state.url, state.trimStart, state.trimEnd, state.volumeDb, `${state.name}_trimmed`);
+      assertSameNode(node);
       commit({
         ...state,
+        sampleRate: res.meta?.audioSampleRate || 0,
+        channels: res.meta?.audioChannels || 0,
         url: res.asset.url,
         duration: res.meta.duration,
         peaks: res.peaks,
@@ -190,7 +198,7 @@ export const AudioPanel: React.FC<Props> = ({ node, onClose }) => {
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/[0.72] p-6 backdrop-blur-sm" onMouseDown={onClose}>
       <input ref={fileRef} type="file" accept="audio/*" className="hidden" onChange={handleUpload} />
       <div
-        className="flex w-full max-w-[780px] flex-col rounded-[20px] libtv-glass overflow-hidden"
+        className="flex w-full max-w-[780px] flex-col rounded-[20px] libtv-glass max-h-[calc(100dvh-48px)] overflow-y-auto"
         onMouseDown={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between border-b border-white/[0.08] px-5 py-3.5">
@@ -226,7 +234,7 @@ export const AudioPanel: React.FC<Props> = ({ node, onClose }) => {
                   }}
                   className="rounded-xl border border-sky-400/35 bg-sky-500/15 px-3 py-1.5 text-[12px] text-sky-200 outline-none"
                 >
-                  <option value="" className="bg-[#1e1e1f]">从视频提取原生 32kHz 立体声…</option>
+                  <option value="" className="bg-[#1e1e1f]">从视频提取声音…</option>
                   {videoSources.map((v, idx) => (
                     <option key={`${v.url}-${idx}`} value={idx} className="bg-[#1e1e1f]">
                       {v.label}
@@ -236,7 +244,7 @@ export const AudioPanel: React.FC<Props> = ({ node, onClose }) => {
               )}
             </div>
             <span className="text-[11px] text-zinc-500">
-              {state.sampleRate} Hz · {state.channels}ch · {state.duration.toFixed(2)}s
+              {audioFormat(state)} · {state.duration.toFixed(2)}s
             </span>
           </div>
 
@@ -245,7 +253,7 @@ export const AudioPanel: React.FC<Props> = ({ node, onClose }) => {
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 text-[12px] font-medium text-emerald-200">
                 <Mic className="h-3.5 w-3.5 text-emerald-400" />
-                <span>AI 神经旁白 / 角色配音 (零显存 · 自动输出 32kHz 立体声)</span>
+                <span>旁白与角色配音</span>
               </div>
               <div className="flex items-center gap-2">
                 <select
@@ -259,6 +267,9 @@ export const AudioPanel: React.FC<Props> = ({ node, onClose }) => {
                     </option>
                   ))}
                 </select>
+</div></div>
+<AdvancedOptions area="voice" label="配音" summary={`语速 ${(1+parseInt(ttsRate)/100).toFixed(2)}× · ${ttsPitch === '+0Hz' ? '标准声调' : ttsPitch === '-6Hz' ? '低沉' : '明亮'} · ${({none:'原声',cinema_warm:'电影暖声',broadcast:'广播响度',hall_reverb:'影厅混响'})[ttsFx]}`}>
+<div className="flex flex-wrap items-center gap-2">
                 <select
                   value={ttsRate}
                   onChange={(e) => setTtsRate(e.target.value)}
@@ -289,7 +300,7 @@ export const AudioPanel: React.FC<Props> = ({ node, onClose }) => {
                   <option value="hall_reverb" className="bg-[#18181b]">影厅混响</option>
                 </select>
               </div>
-            </div>
+</AdvancedOptions>
             <div className="flex gap-2">
               <input
                 value={ttsText}
@@ -324,8 +335,9 @@ export const AudioPanel: React.FC<Props> = ({ node, onClose }) => {
               {busy && <span className="flex shrink-0 items-center gap-1 text-sky-300"><Loader2 className="h-3 w-3 animate-spin" /> 处理中…</span>}
             </div>
             <div className="flex h-28 items-end gap-[2px] rounded-xl bg-black/40 px-3 py-3">
-              {(state.peaks.length ? state.peaks : Array.from({ length: 100 }, (_, i) => 0.1 + 0.3 * Math.abs(Math.sin(i * 0.25)))).map((p, idx) => {
-                const ratio = idx / Math.max(1, (state.peaks.length || 100) - 1);
+              {!state.peaks?.length&&<span className="m-auto text-xs text-zinc-500">{state.url?'波形暂不可用，仍可试听和裁剪':'等待音频'}</span>}
+              {(state.peaks||[]).map((p, idx) => {
+                const ratio = idx / Math.max(1, state.peaks.length - 1);
                 const t = ratio * (state.duration || 1);
                 const inRange = !state.duration || (t >= state.trimStart && t <= (state.trimEnd || state.duration));
                 return (
@@ -343,7 +355,7 @@ export const AudioPanel: React.FC<Props> = ({ node, onClose }) => {
               <audio key={state.url} src={state.url} controls className="mt-3 w-full h-9" />
             ) : (
               <div className="mt-3 flex items-center justify-center gap-1.5 text-[11.5px] text-zinc-500">
-                <Film className="h-3.5 w-3.5" /> 选择上方视频一键提取 32kHz 立体声或上传本地音频即可波形试听
+                <Film className="h-3.5 w-3.5" /> 选择视频提取声音，或上传一段音频来试听和裁剪
               </div>
             )}
           </div>
@@ -411,7 +423,7 @@ export const AudioPanel: React.FC<Props> = ({ node, onClose }) => {
               onClick={handleApplyTrim}
               className="flex items-center gap-1.5 rounded-xl bg-zinc-100 px-4 py-2 text-[12.5px] font-semibold text-zinc-950 hover:bg-white disabled:opacity-40"
             >
-              <Scissors className="h-4 w-4" /> 应用 FFmpeg 裁剪与电平处理
+              <Scissors className="h-4 w-4" /> 应用裁剪与音量调整
             </button>
           </div>
         </div>

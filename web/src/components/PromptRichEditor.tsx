@@ -1,3 +1,4 @@
+import { pictureMentions, type PictureMention } from '../data/promptPictures';
 import React, { forwardRef, useEffect, useImperativeHandle, useMemo, useRef } from 'react';
 
 export interface PromptRefVisual {
@@ -25,7 +26,7 @@ interface Props {
   onMentionStateChange?: (query: string | null) => void;
 }
 
-const TOKEN_RE = /(<Picture\s+(\d+)>)/gi;
+const pictureTag = /^<Picture\s*(\d+)>$/i;
 
 function createPillElement(
   token: string,
@@ -62,7 +63,7 @@ function createPillElement(
   return pill;
 }
 
-function serializeDom(root: HTMLElement): string {
+function serializeDom(root: HTMLElement, tokens?: string[]): string {
   const parts: string[] = [];
 
   const walk = (node: Node, isRootChild: boolean, index: number) => {
@@ -75,15 +76,16 @@ function serializeDom(root: HTMLElement): string {
 
     const token = el.getAttribute('data-prompt-token');
     if (token) {
+      tokens?.push(token);
       parts.push(token);
       return;
     }
 
     const tag = el.tagName;
     if (tag === 'BR') {
-      // Ignore browser's lone trailing <br> sentinel inside an otherwise empty block
+      // Chromium can leave a placeholder <br> after deleting a final chip.
       const next = el.nextSibling;
-      if (isRootChild && !next && parts.length === 0) return;
+      if (isRootChild && (!next || next.nodeName === 'DIV' || next.nodeName === 'P')) return;
       parts.push('\n');
       return;
     }
@@ -109,28 +111,63 @@ function serializeDom(root: HTMLElement): string {
 
 function buildFragmentFromPrompt(
   text: string,
-  refByIndex: Map<number, PromptRefVisual>
+  refByIndex: Map<number, PromptRefVisual>,
+  mentions = pictureMentions(text, i => refByIndex.has(i))
 ): DocumentFragment {
   const frag = document.createDocumentFragment();
-  if (!text) return frag;
-
-  let lastIdx = 0;
-  TOKEN_RE.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = TOKEN_RE.exec(text)) !== null) {
-    if (m.index > lastIdx) {
-      frag.appendChild(document.createTextNode(text.slice(lastIdx, m.index)));
-    }
-    const picIdx = Number(m[2]);
-    const normalizedToken = `<Picture ${picIdx}>`;
-    const ref = refByIndex.get(picIdx);
-    frag.appendChild(createPillElement(normalizedToken, picIdx, ref));
-    lastIdx = m.index + m[0].length;
+  let cursor = 0;
+  for (const {start, token, index} of mentions) {
+    if (start > cursor) frag.append(text.slice(cursor, start));
+    frag.append(createPillElement(token, index, refByIndex.get(index)));
+    cursor = start + token.length;
   }
-  if (lastIdx < text.length) {
-    frag.appendChild(document.createTextNode(text.slice(lastIdx)));
-  }
+  if (cursor < text.length) frag.append(text.slice(cursor));
   return frag;
+}
+
+// A chip is one DOM node but its plain-text length can be several characters.
+// Remember selection by prompt offset so the next keystroke stays in place.
+function renderWithSelection(root: HTMLElement, text: string, refs: Map<number, PromptRefVisual>,
+                             mentions: PictureMention[], saved: Range | null): Range | null {
+  const sel = window.getSelection();
+  const active = sel?.rangeCount && root.contains(sel.getRangeAt(0).commonAncestorContainer)
+    ? sel.getRangeAt(0) : null;
+  const range = active || saved;
+  const offset = (node: Node, pos: number) => {
+    const prefix = document.createRange();
+    prefix.selectNodeContents(root);
+    prefix.setEnd(node, pos);
+    const tmp = document.createElement('div');
+    tmp.append(prefix.cloneContents());
+    return serializeDom(tmp).length;
+  };
+  const positions = range && root.contains(range.commonAncestorContainer)
+    ? [offset(range.startContainer, range.startOffset), offset(range.endContainer, range.endOffset)] : null;
+  const scroll = root.scrollTop;
+  root.replaceChildren(buildFragmentFromPrompt(text, refs, mentions));
+  root.scrollTop = scroll;
+  if (!positions) return null;
+  function point(n: number): [Node, number] {
+    for (const [i, child] of Array.from(root.childNodes).entries()) {
+      if (child instanceof Text) {
+        if (n <= child.length) return [child, n];
+        n -= child.length;
+      } else {
+        if (!n) return [root, i];
+        n -= (child as HTMLElement).dataset.promptToken!.length;
+        if (n <= 0) return [root, i + 1];
+      }
+    }
+    return [root, root.childNodes.length];
+  }
+  const restored = document.createRange();
+  restored.setStart(...point(positions[0]));
+  restored.setEnd(...point(positions[1]));
+  if (active && sel) {
+    sel.removeAllRanges();
+    sel.addRange(restored);
+  }
+  return restored.cloneRange();
 }
 
 // Capture the exact trigger before a menu input can take the DOM selection.
@@ -185,14 +222,15 @@ export const PromptRichEditor = forwardRef<PromptRichEditorHandle, Props>(
     const refByIndex = useMemo(() => {
       const map = new Map<number, PromptRefVisual>();
       for (const item of visualRefs) {
-        map.set(item.picIdx, item);
+        // Video 1 and audio 1 have independent numbering on Happy Wan.
+        if (pictureTag.test(item.picTag)) map.set(item.picIdx, item);
       }
       return map;
     }, [visualRefs]);
 
     const thumbsSignature = useMemo(
-      () => visualRefs.map((r) => `${r.picIdx}:${r.thumbUrl || ''}`).join('|'),
-      [visualRefs]
+      () => JSON.stringify([...refByIndex.values()].map(r => [r.picIdx, r.thumbUrl, r.title, r.isVideoThumb])),
+      [refByIndex]
     );
 
     const saveSelection = () => {
@@ -217,7 +255,12 @@ export const PromptRichEditor = forwardRef<PromptRichEditorHandle, Props>(
     const emitChange = () => {
       const root = editorRef.current;
       if (!root) return;
-      const next = serializeDom(root);
+      const rendered: string[] = [];
+      const next = serializeDom(root, rendered);
+      const mentions = pictureMentions(next, i => refByIndex.has(i));
+      if (rendered.length !== mentions.length || mentions.some((m, i) => m.token !== rendered[i])) {
+        savedRangeRef.current = renderWithSelection(root, next, refByIndex, mentions, savedRangeRef.current);
+      }
       lastEmittedRef.current = next;
       onChange(next);
       saveSelection();
@@ -235,16 +278,13 @@ export const PromptRichEditor = forwardRef<PromptRichEditorHandle, Props>(
       if (!valueChangedExternally && !thumbsChanged) return;
 
       if (!valueChangedExternally && thumbsChanged) {
-        // Update existing pill thumbnails in-place without disturbing caret!
+        // Bind plain references when uploads arrive, and undo that binding on removal.
         lastThumbsSigRef.current = thumbsSignature;
-        root.querySelectorAll<HTMLElement>('[data-prompt-token]').forEach((pill) => {
-          const tok = pill.getAttribute('data-prompt-token') || '';
-          const m = /<Picture\s+(\d+)>/i.exec(tok);
-          if (!m) return;
-          const idx = Number(m[1]);
-          const fresh = createPillElement(`<Picture ${idx}>`, idx, refByIndex.get(idx));
-          pill.replaceWith(fresh);
-        });
+        const mentions = pictureMentions(value, i => refByIndex.has(i));
+        if (mentions.length || root.querySelector('[data-prompt-token]')) {
+          savedRangeRef.current = renderWithSelection(root, value, refByIndex, mentions, savedRangeRef.current);
+          if (document.activeElement === root) detectMention();
+        }
         return;
       }
 
@@ -273,7 +313,13 @@ export const PromptRichEditor = forwardRef<PromptRichEditorHandle, Props>(
         insertTokenAtCursor: (token, opts) => {
           const root = editorRef.current;
           if (!root) return;
-          const trigger = opts?.replaceMention ? mentionRangeRef.current?.cloneRange() : null;
+          // Clicking a thumbnail immediately after typing "@" should replace
+          // that marker, not send "@<Picture 1>" (which becomes "@@图1").
+          let trigger = opts?.replaceMention ? mentionRangeRef.current?.cloneRange() : null;
+          if (!trigger && pictureTag.test(token)) {
+            const current = mentionAtCaret(root);
+            if (current && /^[@＠](?:图(?:片)?[ \t　]*[0-9０-９]*)?$/.test(current.toString())) trigger = current;
+          }
           mentionRangeRef.current = null;
 
           const sel = window.getSelection();
@@ -295,7 +341,7 @@ export const PromptRichEditor = forwardRef<PromptRichEditorHandle, Props>(
           root.focus({ preventScroll: true });
           range.deleteContents();
 
-          const m = /<Picture\s+(\d+)>/i.exec(token);
+          const m = pictureTag.exec(token);
           let insertNode: Node;
           if (m) {
             const idx = opts?.thumbOverride?.picIdx || Number(m[1]);

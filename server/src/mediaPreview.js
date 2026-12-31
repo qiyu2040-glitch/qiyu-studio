@@ -34,6 +34,21 @@ export async function fitControlImageToAspect(localPath, width, height) {
 export function mediaPreview(app, assets, config) {
   let tail = Promise.resolve();
   const running = new Map();
+  // Cache the compressed thumbnail only. A replaced source gets a new key.
+  const cache = new Map();
+  let bytes = 0;
+  const limit = 24 * 1024 * 1024;
+  function remember(key, data) {
+    if (data.length > limit) return data;
+    while (cache.size && (bytes + data.length > limit || cache.size >= 256)) {
+      const oldest = cache.keys().next().value;
+      bytes -= cache.get(oldest).length;
+      cache.delete(oldest);
+    }
+    cache.set(key, data);
+    bytes += data.length;
+    return data;
+  }
   app.get('/api/v2/preview', async (req, res) => {
     const url = req.query.url;
     if (
@@ -42,9 +57,10 @@ export function mediaPreview(app, assets, config) {
     )
       return res.sendStatus(400);
     const file = assets.resolveMediaPath(url);
-    if (!file || !fs.existsSync(file) || !fs.lstatSync(file).isFile()) return res.sendStatus(404);
+    const stat = file && fs.lstatSync(file, {throwIfNoEntry:false});
+    if (!stat?.isFile()) return res.sendStatus(404);
     const size = req.query.large === '1' ? 768 : 320;
-    const key = file + '|' + size;
+    const key = JSON.stringify([file,size,stat.size,stat.ino,stat.mtimeMs,stat.ctimeMs]);
     const produce = async () => {
       if (/\.(mp4|webm|mov|mkv|m4v)$/i.test(file)) {
         const { stdout } = await promisify(execFile)(
@@ -83,17 +99,21 @@ export function mediaPreview(app, assets, config) {
         .toBuffer();
     };
     try {
-      if (!running.has(key)) {
-        const task = tail.then(produce).finally(() => running.delete(key));
+      const hit = cache.get(key);
+      if (hit) {
+        cache.delete(key);
+        cache.set(key,hit);
+      } else if (!running.has(key)) {
+        const task = tail.then(produce).then(data => remember(key,data)).finally(() => running.delete(key));
         tail = task.then(
           () => {},
           () => {},
         );
         running.set(key, task);
       }
-      const data = await running.get(key);
+      const data = hit || await running.get(key);
       res
-        .set('Cache-Control', 'private,max-age=3600')
+        .set('Cache-Control', 'private,no-cache')
         .type(data[0] === 255 ? 'image/jpeg' : 'image/webp')
         .send(data);
     } catch {

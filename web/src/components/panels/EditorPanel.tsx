@@ -1,3 +1,5 @@
+import { AdvancedOptions } from '../AdvancedOptions';
+import { VersionChoices, type VersionPolicy } from '../EditorTransfer';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   X,
@@ -26,6 +28,7 @@ import type { CanvasNode, EditorState, SubtitleEntry, TimelineAudioTrack, Timeli
 import { useStudioStore } from '../../store/studioStore';
 import { api } from '../../services/api';
 
+import {sourceScript,voiceLines} from '../../data/storyboard';
 interface Props {
   node: CanvasNode;
   onClose: () => void;
@@ -70,8 +73,8 @@ export const EditorPanel: React.FC<Props> = ({ node, onClose }) => {
   const clipTimeline = useMemo(() => {
     let cursor = 0;
     return state.clips.map((c, idx) => {
-      const trimEnd = c.trimEnd > c.trimStart ? c.trimEnd : c.duration;
-      const effectiveDur = Math.max(0.4, (trimEnd - c.trimStart) / (c.speed || 1));
+      const trimEnd = Math.min(c.duration,c.trimEnd > c.trimStart ? c.trimEnd : c.duration);
+      const effectiveDur = Math.max(0, (trimEnd - c.trimStart) / Math.min(2,Math.max(.5,c.speed || 1)));
       const entry = { clip: c, idx, startSec: cursor, endSec: cursor + effectiveDur, trimEnd, effectiveDur };
       cursor += effectiveDur;
       return entry;
@@ -177,55 +180,52 @@ export const EditorPanel: React.FC<Props> = ({ node, onClose }) => {
     };
   }, []);
 
+  const edges=useStudioStore(s=>s.edges);
+  const scripts=nodes.filter(n=>n.scriptData?.shots.length);
+  const script=sourceScript(nodes,node,edges);
+  const shots=script?.scriptData?.shots||[];
+  const shotFor=(id?:string)=>shots.find(sh=>sh.id===nodes.find(n=>n.id===id&&n.shotLink?.script===script?.id)?.shotLink?.shot);
+  const castNames=[...new Set(shots.flatMap(s=>voiceLines(s).map(v=>v.actor)))];
+  const voices=['zh-CN-YunxiNeural','zh-CN-XiaoxiaoNeural','zh-CN-YunyangNeural','zh-CN-XiaoyiNeural','zh-CN-YunjianNeural'];
+  const selectVoice=(actor:string)=>state.voices?.[actor]||voices[Math.max(0,castNames.indexOf(actor))%voices.length];
+  const scriptLines=()=>{
+    let start=0;
+    const rows=state.clips.length?state.clips.map(c=>({shot:shotFor(c.sourceNodeId),duration:(c.trimEnd-c.trimStart)/(c.speed||1)})):shots.map(shot=>({shot,duration:shot.duration}));
+    return rows.flatMap(({shot,duration})=>{
+      const contents=shot?voiceLines(shot):[];
+      const time=start;start+=duration;
+      return contents.map((v,i)=>({...v,start:time+duration*i/contents.length,end:time+duration*(i+1)/contents.length}));
+    });
+  };
   const handleBatchTtsFromScript = async () => {
-    const scriptNode = nodes.find(
-      (n) => (n.kind === 'script' || n.kind === 'script_legacy') && (n.scriptData?.shots?.length || 0) > 0
-    );
-    const lines = scriptNode?.scriptData?.shots?.length
-      ? scriptNode.scriptData.shots.map((sh) => (sh.dialogueAudio || sh.visual || `镜头 ${sh.shotNumber}`).slice(0, 60))
-      : (state.subtitles || []).map((s) => s.text.trim()).filter(Boolean);
-
-    if (!lines.length) {
-      pushToast('请先在画布生成「脚本生成器」分镜，或在下方先添加几条字幕文本，再点击一键批量配音', 'info');
-      return;
-    }
+    if(!script&&scripts.length)return pushToast('请先选择配音来源剧本','info');
+    const lines=script?scriptLines():(state.subtitles||[]).map(s=>({text:s.text,actor:'旁白',start:s.startSec,end:s.endSec}));
+    if(!lines.length)return pushToast('没有可配音的关联对白或字幕','info');
+    if((state.subtitles?.length||state.audioTracks.some(t=>t.id.startsWith('story-voice-')))&&!confirm('更新自动配音轨和字幕？手动音轨将保留。'))return;
+    const tracks=state.audioTracks.filter(t=>!t.id.startsWith('story-voice-'));
+    const subtitles:SubtitleEntry[]=[];
     setBatchTtsBusy(true);
-    try {
-      const res = await api.generateTtsBatch({
-        lines,
-        voice: 'zh-CN-YunxiNeural',
-        fx: 'cinema_warm',
-        gapSec: 0.35,
-        name: `剧本批量配音 · ${state.projectTitle.slice(0, 12)}`,
-      });
-      const newTrack: TimelineAudioTrack = {
-        id: `tts-batch-${Date.now()}`,
-        kind: 'voiceover',
-        title: res.asset.name,
-        url: res.asset.url,
-        startTime: 0,
-        duration: res.meta.duration || 10,
-        volume: 1.0,
-        muted: false,
-      };
-      commit({
-        ...state,
-        burnSubtitles: true,
-        audioTracks: [...state.audioTracks, newTrack],
-        subtitles: res.subtitles,
-      });
+    try{
+      for(const [i,line] of lines.entries()){
+        const res=await api.generateTtsBatch({lines:[{text:line.text,voice:selectVoice(line.actor)}],fx:'cinema_warm',name:line.actor+' · '+(i+1)});
+        const id='story-voice-'+Date.now()+'-'+i;
+        tracks.push({id,kind:'voiceover',title:line.actor+' · '+line.text.slice(0,16),url:res.asset.url,startTime:line.start,duration:res.meta.duration,volume:1,muted:false});
+        subtitles.push({id,startSec:line.start,endSec:line.start+res.meta.duration,text:line.text});
+      }
+      commit({...state,burnSubtitles:true,audioTracks:tracks,subtitles});
       await refreshAssets();
-      pushToast(`已完成 ${res.subtitles.length} 句批量神经配音 (${res.meta.duration.toFixed(1)}s) 并毫秒对齐 T1 字幕轨！`, 'success');
-    } catch (err) {
-      pushToast(`批量配音失败: ${(err as Error).message}`, 'error');
-    } finally {
-      setBatchTtsBusy(false);
-    }
+      const over=subtitles.filter((s,i)=>s.endSec>lines[i].end+0.1).length;
+      pushToast('已生成 '+lines.length+' 句配音，'+over+' 句超出镜头时长，请试听','info');
+    }catch(err){pushToast('配音中断，原时间线已保留。'+(err as Error).message,'error')}
+    finally{setBatchTtsBusy(false)}
   };
 
-  const handlePullFromCanvas = () => {
-    const videoNodes = nodes.filter((n) => n.kind === 'video' && n.mediaUrl);
-    const audioNodes = nodes.filter((n) => n.kind === 'audio' && n.audioData?.url);
+  const [chooseVersion,setChooseVersion]=useState(false);
+  const handlePullFromCanvas = (policy?:VersionPolicy) => {
+    if(!script&&scripts.length)return pushToast('请选择汇入镜头的剧本','info');
+    const videoNodes = script?shots.flatMap(s=>nodes.filter(n=>n.shotLink?.script===script.id&&n.shotLink.shot===s.id&&n.mediaUrl)):nodes.filter(n=>n.kind==='video'&&n.mediaUrl);
+    if(script&&!videoNodes.length)return pushToast('当前剧本还没有完成的视频镜头','info');
+    const audioNodes = nodes.filter((n) => n.kind === 'audio' && n.audioData?.url&&(!script||edges.some(e=>e.targetId===node.id&&e.sourceId===n.id)));
 
     let pulledClips: TimelineClip[] = videoNodes.map((vn, i) => {
       const dur = Number((vn.duration || vn.clipDuration || 2.33).toFixed(2));
@@ -253,7 +253,7 @@ export const EditorPanel: React.FC<Props> = ({ node, onClose }) => {
         const dur = Number((a.duration || 2.33).toFixed(2));
         return {
           id: `clip-${a.id}-${Date.now()}-${i}`,
-          title: a.name,
+          title: a.name || '素材 ' + (i + 1),
           url: a.url,
           duration: dur,
           trimStart: 0,
@@ -283,13 +283,31 @@ export const EditorPanel: React.FC<Props> = ({ node, onClose }) => {
       return;
     }
 
-    commit({
-      ...state,
-      clips: [...state.clips, ...pulledClips],
-      audioTracks: [...state.audioTracks, ...pulledAudio],
+    const bySource = new Map(pulledClips.filter(p=>p.sourceNodeId).map(p=>[p.sourceNodeId,p]));
+    if(!policy && state.clips.some(c=>{
+      const fresh=bySource.get(c.sourceNodeId);
+      return fresh && fresh.url!==c.url;
+    })){
+      setChooseVersion(true);
+      return;
+    }
+    const updated=state.clips.map(c=>{
+      const fresh=bySource.get(c.sourceNodeId);
+      if(policy!=='replace'||!fresh||fresh.url===c.url)return c;
+      const trimStart=c.trimStart<fresh.duration?c.trimStart:0;
+      const trimEnd=c.trimEnd>=c.duration||c.trimEnd<=trimStart?fresh.duration:Math.min(c.trimEnd,fresh.duration);
+      return {...c,url:fresh.url,title:fresh.title,duration:fresh.duration,trimStart,trimEnd};
     });
-    setSelectedClipId(pulledClips[0].id);
-    pushToast(`已汇入 ${pulledClips.length} 个视频镜头至时间线`, 'success');
+    const additions=pulledClips.filter(p=>!updated.some(c=>p.sourceNodeId?
+      p.sourceNodeId===c.sourceNodeId&&(policy!=='append'||p.url===c.url):p.url===c.url));
+    const audio=pulledAudio.filter(t=>!state.audioTracks.some(x=>x.url===t.url));
+    const replaced=updated.filter((c,i)=>c!==state.clips[i]).length;
+    if(!replaced&&!additions.length&&!audio.length)return pushToast('已保留当前时间线，没有新增素材','info');
+    useStudioStore.getState().pushHistory();
+    commit({...state,clips:[...updated,...additions],audioTracks:[...state.audioTracks,...audio]});
+    const focus=additions[0]||updated.find((c,i)=>c!==state.clips[i]);
+    if(focus)setSelectedClipId(focus.id);
+    pushToast('新增 '+additions.length+' 镜，更新 '+replaced+' 段，新增音轨 '+audio.length+' 条','success');
   };
 
   const moveClip = (idx: number, dir: -1 | 1) => {
@@ -365,36 +383,11 @@ export const EditorPanel: React.FC<Props> = ({ node, onClose }) => {
   };
 
   const handleImportSubtitlesFromScript = () => {
-    const scriptNode = nodes.find((n) => (n.kind === 'script' || n.kind === 'script_legacy') && (n.scriptData?.shots?.length || 0) > 0);
-    const shots = scriptNode?.scriptData?.shots || [];
-    if (shots.length === 0) {
-      pushToast('画布暂无已拆解分镜的「脚本生成器」节点，已为你添加一条默认示例字幕', 'info');
-      const fallback: SubtitleEntry = {
-        id: `sub-${Date.now()}`,
-        startSec: 0.2,
-        endSec: Math.min(3.5, Math.max(1.5, totalDuration || 3.5)),
-        text: state.projectTitle || '电影字幕示例',
-      };
-      commit({ ...state, burnSubtitles: true, subtitles: [...(state.subtitles || []), fallback] });
-      return;
-    }
-    let cursor = 0.2;
-    const imported: SubtitleEntry[] = shots.map((sh, idx) => {
-      const clipLen = state.clips[idx]
-        ? Math.max(1.0, (state.clips[idx].trimEnd - state.clips[idx].trimStart) / (state.clips[idx].speed || 1))
-        : Math.max(2.0, sh.duration || 4);
-      const start = Number(cursor.toFixed(1));
-      const end = Number((cursor + Math.max(1.0, clipLen - 0.3)).toFixed(1));
-      cursor += clipLen;
-      return {
-        id: `sub-${Date.now()}-${idx}`,
-        startSec: start,
-        endSec: end,
-        text: (sh.dialogueAudio || sh.visual || `镜头 ${sh.shotNumber}`).slice(0, 42),
-      };
-    });
-    commit({ ...state, burnSubtitles: true, subtitles: imported });
-    pushToast(`已从脚本生成器自动导入 ${imported.length} 条分镜对白字幕`, 'success');
+    const imported=scriptLines().map((line,i)=>({id:'sub-'+Date.now()+'-'+i,startSec:line.start,endSec:line.end,text:line.text}));
+    if(!imported.length)return pushToast('未找到当前镜头的对白，请先关联剧本或汇入成片','info');
+    if(state.subtitles?.length&&!confirm('替换现有字幕？'))return;
+    commit({...state,burnSubtitles:true,subtitles:imported});
+    pushToast('已按镜头导入 '+imported.length+' 句对白','success');
   };
 
   const formatTime = (sec: number) => {
@@ -405,13 +398,23 @@ export const EditorPanel: React.FC<Props> = ({ node, onClose }) => {
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-6 backdrop-blur-sm" onMouseDown={onClose}>
+      {chooseVersion&&<div className="absolute inset-0 z-50 grid place-items-center bg-black/60"
+        onMouseDown={e=>{e.stopPropagation();setChooseVersion(false)}}
+        onKeyDown={e=>{e.stopPropagation();if(e.key==='Escape')setChooseVersion(false)}}>
+        <div role="dialog" aria-modal="true" onMouseDown={e=>e.stopPropagation()}
+          className="grid gap-3 w-[410px] bg-[#1e1e21] border border-white/10 rounded-2xl p-5 text-sm">
+          <strong>时间线中已有其他版本</strong>
+          <VersionChoices choose={policy=>{setChooseVersion(false);handlePullFromCanvas(policy)}}/>
+          <button autoFocus className="text-zinc-400" onClick={()=>setChooseVersion(false)}>取消</button>
+        </div>
+      </div>}
       <input ref={audioInputRef} type="file" accept="audio/*" className="hidden" onChange={handleUploadAudioTrack} />
       <div
         className="flex h-[86vh] w-full max-w-[1180px] flex-col rounded-[20px] libtv-glass overflow-hidden"
         onMouseDown={(e) => e.stopPropagation()}
       >
         {/* Top Bar */}
-        <div className="flex items-center justify-between border-b border-white/[0.08] px-5 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] px-5 py-3">
           <div className="flex items-center gap-3">
             <Scissors className="h-4 w-4 text-sky-400 shrink-0" />
             <input
@@ -424,7 +427,10 @@ export const EditorPanel: React.FC<Props> = ({ node, onClose }) => {
             </span>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {!!scripts.length&&<select aria-label="剪辑来源剧本" className="max-w-36 bg-zinc-800 p-2 text-xs rounded-xl" value={script?.id||''} onChange={e=>updateNode(node.id,{scriptOwner:e.target.value})}>
+              <option disabled value="">请选择剧本</option>{scripts.map(s=><option key={s.id} value={s.id}>{s.title}</option>)}
+            </select>}
             <select
               value={state.exportResolution}
               onChange={(e) => commit({ ...state, exportResolution: e.target.value as EditorState['exportResolution'] })}
@@ -437,7 +443,7 @@ export const EditorPanel: React.FC<Props> = ({ node, onClose }) => {
             </select>
             <button
               type="button"
-              onClick={handlePullFromCanvas}
+              onClick={()=>handlePullFromCanvas()}
               className="flex items-center gap-1.5 rounded-xl border border-white/[0.1] bg-white/[0.05] px-3 py-1.5 text-[12px] text-zinc-200 hover:bg-white/[0.12]"
             >
               <RefreshCw className="h-3.5 w-3.5" /> 一键汇总画布镜头
@@ -552,7 +558,7 @@ export const EditorPanel: React.FC<Props> = ({ node, onClose }) => {
             ) : (
               <div className="flex flex-1 flex-col items-center justify-center text-center text-[13px] text-zinc-500">
                 <Film className="mx-auto mb-2 h-8 w-8 text-zinc-700" />
-                点击右上角「一键汇总画布镜头」导入 MiniMax H3 镜头片段
+                先在画布生成或导入视频，再点「一键汇总画布镜头」
               </div>
             )}
 
@@ -645,6 +651,7 @@ export const EditorPanel: React.FC<Props> = ({ node, onClose }) => {
                   </label>
                 </div>
 
+<AdvancedOptions area="timeline-clip" label="片段" summary={`淡入 ${activeClip.fadeIn || 0}s · 淡出 ${activeClip.fadeOut || 0}s · ${activeClip.speed || 1}×`}>
                 <div className="grid grid-cols-2 gap-2">
                   <label className="block">
                     <span className="text-[11px] text-zinc-400">淡入转场 (s)</span>
@@ -687,9 +694,10 @@ export const EditorPanel: React.FC<Props> = ({ node, onClose }) => {
                     className="w-full accent-sky-400"
                   />
                 </label>
+</AdvancedOptions>
 
                 <div className="flex items-center justify-between pt-1">
-                  <span className="text-[11px] text-zinc-400">原生 32kHz 音轨音量</span>
+                  <span className="text-[11px] text-zinc-400">原片音量</span>
                   <button
                     type="button"
                     onClick={() => updateClip(activeClip.id, { muteNative: !activeClip.muteNative })}
@@ -722,7 +730,7 @@ export const EditorPanel: React.FC<Props> = ({ node, onClose }) => {
               <div className="flex items-center gap-3">
                 <span className="font-medium text-sky-300">V1 视频轨</span>
                 <span className="text-zinc-600">+</span>
-                <span className="font-medium text-emerald-300">A1 原生 32kHz 立体声轨（音画同步锁定）</span>
+                <span className="font-medium text-emerald-300">A1 原片声音（与视频同步）</span>
               </div>
               <span>点击片段预览/调参</span>
             </div>
@@ -803,7 +811,7 @@ export const EditorPanel: React.FC<Props> = ({ node, onClose }) => {
                             : 'bg-emerald-500/15 border border-emerald-400/25 text-emerald-200'
                         }`}
                       >
-                        <span>Stereo 32kHz</span>
+                        <span>原片声音</span>
                         <span className="tabular-nums">{Math.round(c.nativeVolume * 100)}%</span>
                       </div>
                     ))}
@@ -886,7 +894,7 @@ export const EditorPanel: React.FC<Props> = ({ node, onClose }) => {
             <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
               <div className="flex items-center gap-2.5">
                 <span className="flex items-center gap-1.5 text-amber-300">
-                  <Subtitles className="h-3.5 w-3.5" /> T1 中文字幕轨 (SRT 硬烧录 · 微软雅黑电影描边)
+                  <Subtitles className="h-3.5 w-3.5" /> T1 中文字幕
                 </span>
                 <label className="flex cursor-pointer items-center gap-1 text-zinc-300">
                   <input
@@ -898,6 +906,9 @@ export const EditorPanel: React.FC<Props> = ({ node, onClose }) => {
                   <span>导出烧录</span>
                 </label>
               </div>
+              {!!castNames.length&&<details className="my-2 text-xs text-zinc-300"><summary className="cursor-pointer">角色配音 · {castNames.length} 个声部</summary>
+                {castNames.map(name=><label className="flex justify-between py-1" key={name}>{name}<select className="bg-zinc-800" value={selectVoice(name)} onChange={e=>commit({...state,voices:{...state.voices,[name]:e.target.value}})}>{voices.map((v,i)=><option key={v} value={v}>{['云希','晓晓','云扬','晓伊','云健'][i]}</option>)}</select></label>)}
+              </details>}
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"

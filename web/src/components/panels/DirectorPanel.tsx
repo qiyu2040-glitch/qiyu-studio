@@ -1,3 +1,4 @@
+import { AdvancedOptions } from '../AdvancedOptions';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
@@ -2190,7 +2191,7 @@ export const DirectorPanel: React.FC<Props> = ({ node, onClose }) => {
             {/* Actors Row */}
             <div className="space-y-2">
               <div className="flex items-center justify-between">
-                <span className="font-medium text-zinc-100">场景骨骼角色 ({state.actors.length})</span>
+                <span className="font-medium text-zinc-100">场景角色 ({state.actors.length})</span>
                 <div className="flex items-center gap-1">
                   <button
                     type="button"
@@ -2260,6 +2261,7 @@ export const DirectorPanel: React.FC<Props> = ({ node, onClose }) => {
               </div>
             </div>
 
+<AdvancedOptions area="director-bones" label="骨骼" summary={'精调关节 · ' + activeBoneDef.label}>
             {/* Interactive 19-Bone Hierarchy Selector + Sliders */}
             <div className="space-y-2 border-t border-white/[0.07] pt-3">
               <div className="flex items-center justify-between">
@@ -2314,6 +2316,7 @@ export const DirectorPanel: React.FC<Props> = ({ node, onClose }) => {
                 ))}
               </div>
             </div>
+</AdvancedOptions>
 
             {/* Camera, Motion & Lighting */}
             <div className="space-y-2 border-t border-white/[0.07] pt-3">

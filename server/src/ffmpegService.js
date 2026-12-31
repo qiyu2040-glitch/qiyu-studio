@@ -17,6 +17,20 @@ async function execFileAsync(exe,args,options) {
 const FFMPEG = STUDIO_CONFIG.ffmpegPath;
 const FFPROBE = STUDIO_CONFIG.ffprobePath;
 
+// Limit decoding and uploads to the final motion guide. Never touch the source file.
+export async function h3ContextClip(filePath) {
+  const {stdout,stderr}=await execFileAsync(FFMPEG,[
+    '-v','error','-nostdin','-progress','pipe:2','-sseof','-1.6','-i',filePath,
+    '-map','0:v:0','-an','-vf',
+    'fps=24,scale=1280:1280:force_original_aspect_ratio=decrease:force_divisible_by=2,reverse,trim=end_frame=22,reverse,setpts=N/(24*TB)',
+    '-c:v','libx264','-crf','14','-preset','veryfast','-pix_fmt','yuv420p','-bf','0',
+    '-movflags','frag_keyframe+empty_moov','-f','mp4','pipe:1'
+  ],{encoding:'buffer',timeout:45000,maxBuffer:24*1024*1024});
+  if(!stdout?.length||!/^frame=22\s*$/m.test(stderr.toString()))
+    throw Error('H3 续接需要上段至少 22 帧（24 fps），请检查上段视频或关闭续接');
+  return stdout;
+}
+
 export async function probeMedia(filePath) {
   const { stdout } = await execFileAsync(FFPROBE, [
     '-v', 'quiet',
@@ -28,7 +42,11 @@ export async function probeMedia(filePath) {
   const info = JSON.parse(stdout);
   const vStream = info.streams?.find((s) => s.codec_type === 'video');
   const aStream = info.streams?.find((s) => s.codec_type === 'audio');
+  const rotated=Math.abs(vStream?.side_data_list?.find(s=>s.rotation)?.rotation||0)%180===90;
   return {
+    displayWidth:rotated?vStream?.height:vStream?.width,
+    displayHeight:rotated?vStream?.width:vStream?.height,
+    averageFps:vStream?.avg_frame_rate || '0/0',
     duration: Number(info.format?.duration || 0),
     videoDuration: Number(vStream?.duration) || Number(info.format?.duration) || 0,
     sizeBytes: Number(info.format?.size || 0),
@@ -196,7 +214,7 @@ export async function computeWaveformPeaks(mediaPath, barCount = 140) {
       'pipe:1',
     ], { encoding: 'buffer', maxBuffer: 32 * 1024 * 1024, timeout: 15000 });
     const samples = new Int16Array(stdout.buffer, stdout.byteOffset, Math.floor(stdout.byteLength / 2));
-    if (samples.length === 0) return Array.from({ length: barCount }, () => 0.12);
+    if (!samples.length) return [];
     const step = Math.max(1, Math.floor(samples.length / barCount));
     const peaks = [];
     for (let i = 0; i < barCount; i++) {
@@ -211,7 +229,7 @@ export async function computeWaveformPeaks(mediaPath, barCount = 140) {
     }
     return peaks;
   } catch {
-    return Array.from({ length: barCount }, (_, i) => Number((0.18 + 0.35 * Math.abs(Math.sin(i * 0.27))).toFixed(3)));
+    return [];
   }
 }
 
@@ -340,13 +358,12 @@ export async function exportTimelineVideo({
     ], { timeout: 120000 });
 
     const safeTitle = title.replace(/[^a-zA-Z0-9_\u4e00-\u9fa5-]/g, '_').slice(0, 32) || 'libtv_h3_film';
-    const outFilename = `${safeTitle}_${Date.now()}.mp4`;
-    const finalPath = path.join(outDir, outFilename);
+    const outFilename = `${safeTitle}_${Date.now()}_${uuidv4().slice(0,8)}.mp4`;
+    let staged = concatPath;
 
     // 3. Optional extra audio tracks (voiceover / SFX / BGM) mixed on top of native stereo soundtrack
-    if (validExtraAudio.length === 0) {
-      fs.copyFileSync(concatPath, finalPath);
-    } else {
+    if (validExtraAudio.length) {
+      staged = path.join(tempDir, 'mixed.mp4');
       const mixArgs = ['-y', '-i', concatPath];
       const filterChains = ['[0:a]aresample=32000,volume=1.0[a0]'];
       const mixLabels = ['[a0]'];
@@ -377,7 +394,7 @@ export async function exportTimelineVideo({
         '-ac', '2',
         '-b:a', '192k',
         '-movflags', '+faststart',
-        finalPath
+        staged
       );
       await execFileAsync(FFMPEG, mixArgs, { timeout: 120000 });
     }
@@ -394,13 +411,14 @@ export async function exportTimelineVideo({
         .join('\n');
       fs.writeFileSync(srtPath, srtBody, 'utf8');
       const subbedPath = path.join(tempDir, 'subbed_final.mp4');
-      // Escape Windows drive colon and backslashes for FFmpeg subtitles filter
-      const escapedSrt = srtPath.replace(/\\/g, '/').replace(/^([A-Za-z]):/, '$1\\:').replace(/'/g, "\\'");
+      // Resolve the SRT relative to cwd. An apostrophe in the project folder
+      // must not become part of the FFmpeg filter expression.
+      const escapedSrt = 'subs.srt';
       await execFileAsync(
         FFMPEG,
         [
           '-y',
-          '-i', finalPath,
+          '-i', staged,
           '-vf', `subtitles='${escapedSrt}':force_style='FontName=Microsoft YaHei,FontSize=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Shadow=1,MarginV=28'`,
           '-c:v', 'libx264',
           '-preset', 'veryfast',
@@ -409,12 +427,16 @@ export async function exportTimelineVideo({
           '-movflags', '+faststart',
           subbedPath,
         ],
-        { timeout: 120000 }
+        { timeout: 120000, cwd: tempDir }
       );
-      fs.copyFileSync(subbedPath, finalPath);
+      staged = subbedPath;
     }
 
-    const finalMeta = await probeMedia(finalPath);
+    const finalMeta = await probeMedia(staged);
+    if (!finalMeta.videoCodec || !finalMeta.width || !finalMeta.height || !(finalMeta.videoDuration > 0))
+      throw Error('导出未生成可播放的视频');
+    const finalPath = path.join(outDir,outFilename);
+    fs.renameSync(staged,finalPath);
     return {
       filename: outFilename,
       fullPath: finalPath,

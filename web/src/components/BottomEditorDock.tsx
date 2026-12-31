@@ -34,9 +34,13 @@ export const BottomEditorDock: React.FC = () => {
   const [muted, setMuted] = useState(false);
   const [exporting, setExporting] = useState(false);
 
-  const editorNode = useMemo(() => nodes.find((n) => n.kind === 'editor') || null, [nodes]);
+  const target=useStudioStore(s=>s.editorTargetId);
+  const editors=nodes.filter(n=>n.kind==='editor');
+  const editorNode=editors.find(n=>n.id===target)||editors[0];
+  const lengthOf=(c:NonNullable<NonNullable<typeof editorNode.editorData>['clips']>[number])=>
+    Math.max(0,Math.min(c.duration,c.trimEnd||c.duration)-(c.trimStart||0))/Math.min(2,Math.max(.5,c.speed||1));
   const clips = editorNode?.editorData?.clips || [];
-  const totalSec = clips.reduce((acc, c) => acc + Math.max(0.5, (c.trimEnd || c.duration) - (c.trimStart || 0)), 0);
+  const totalSec = clips.reduce((acc, c) => acc + lengthOf(c), 0);
 
   if (!editorDockOpen) return null;
 
@@ -52,33 +56,9 @@ export const BottomEditorDock: React.FC = () => {
       pushToast('画布上暂无已生成的视频镜头，请先生成或上传视频素材', 'info');
       return;
     }
-    const existing = ed.editorData?.clips || [];
-    const additions = videos
-      .filter((v) => !existing.some((c) => c.sourceNodeId === v.id))
-      .map((v, i) => ({
-        id: `clip-${Date.now()}-${i}`,
-        sourceNodeId: v.id,
-        title: v.title,
-        url: v.mediaUrl!,
-        duration: v.duration || v.clipDuration || 5,
-        trimStart: 0,
-        trimEnd: v.duration || v.clipDuration || 5,
-        speed: 1,
-        fadeIn: 0.25,
-        fadeOut: 0.25,
-        nativeVolume: 1,
-        muteNative: false,
-      }));
-    updateNode(ed.id, {
-      editorData: {
-        projectTitle: ed.editorData?.projectTitle || 'MiniMax_H3_长视频成片',
-        exportResolution: ed.editorData?.exportResolution || '1280x720',
-        fps: ed.editorData?.fps || 24,
-        clips: [...existing, ...additions],
-        audioTracks: ed.editorData?.audioTracks || [],
-      },
-    });
-    pushToast(`已智能汇入 ${additions.length || videos.length} 条画布视频镜头至轨道`, 'success');
+    const group=ed.scriptOwner?videos.filter(n=>n.shotLink?.script===ed.scriptOwner):videos;
+    if(!group.length)return pushToast('本剧本暂无可汇入的镜头','info');
+    useStudioStore.getState().sendSelectedToEditor(group.map(n=>n.id),false,ed.id);
   };
 
   const handleQuickExport = async () => {
@@ -139,7 +119,8 @@ export const BottomEditorDock: React.FC = () => {
         <div className="flex items-center gap-2">
           <span className="flex items-center gap-1.5 font-medium text-zinc-100">
             <Scissors className="h-3.5 w-3.5 text-sky-400" />
-            {editorNode?.title || '剪辑预览'}
+            {editors.length>1?<select className="bg-zinc-900 max-w-48" aria-label="当前剪辑器" value={editorNode.id}
+            onChange={e=>useStudioStore.setState({editorTargetId:e.target.value})}>{editors.map((n,i)=><option key={n.id} value={n.id}>{i+1} · {n.editorData?.projectTitle||n.title}</option>)}</select>:editorNode?.title || '剪辑预览'}
           </span>
           <span className="h-3.5 w-px bg-white/10" />
           <button
@@ -211,7 +192,7 @@ export const BottomEditorDock: React.FC = () => {
         <div className="mb-1.5 flex items-center justify-between text-[10px] tabular-nums text-zinc-500">
           <span className="rounded bg-white px-1.5 py-0.5 font-semibold text-zinc-950">0:00</span>
           <span>{fmt(totalSec / 2)}</span>
-          <span>{fmt(Math.max(1, totalSec))}</span>
+          <span>{fmt(totalSec)}</span>
         </div>
 
         <div className="relative flex h-12 items-center gap-1.5 overflow-x-auto rounded-xl border border-white/[0.06] bg-black/35 px-2.5">
@@ -230,7 +211,7 @@ export const BottomEditorDock: React.FC = () => {
                   #{idx + 1} {c.title}
                 </span>
                 <span className="ml-2 shrink-0 text-[10px] text-sky-300/90 tabular-nums">
-                  {(c.trimEnd - c.trimStart).toFixed(1)}s
+                  {lengthOf(c).toFixed(1)}s
                 </span>
               </div>
             ))

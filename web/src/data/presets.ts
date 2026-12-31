@@ -1,3 +1,4 @@
+import { normalizePictureMentions } from './promptPictures';
 import type { NodeKind, PresetSelection } from '../types/canvas';
 
 export interface VisualPresetOption {
@@ -159,7 +160,7 @@ export const VIDEO_MODEL_PRESETS: BuiltinModelPreset[] = [
   {
     id: 'h3-fl2va-turbo8',
     label: 'MiniMax H3 · 8步快速',
-    tag: '默认推荐',
+    tag: '快速',
     steps: 8,
     featured: true,
     desc: '8 步 Turbo 快速出片，兼顾单图/首尾帧与文生视频，通用低显存首选',
@@ -180,25 +181,49 @@ export const VIDEO_MODEL_PRESETS: BuiltinModelPreset[] = [
   { id: 'h3-hybrid', label: 'H3 Hybrid · 双模融合', tag: 'FL2VA+Ref', steps: 8, desc: 'b25-49 INT8 融合权重，兼顾首尾帧与参考一致性' },
 ];
 
+export const DEFAULT_IMAGE_MODEL: BuiltinModelPreset = {
+  id: 'moss-sft-int8',
+  label: 'MOSS Image',
+  tag: '官方',
+  steps: 25,
+  featured: true,
+  desc: '官方 MOSS Image SFT 文生图 / 图生图，原生中文写实与 Flux2 VAE',
+};
+
 export const IMAGE_MODEL_PRESETS: BuiltinModelPreset[] = [
-  {
-    id: 'moss-sft-int8',
-    label: 'MOSS Image · INT8',
-    tag: '默认极速',
-    steps: 24,
-    featured: true,
-    desc: '轻量化 INT8 中文生图，低显存快速生成角色与场景首帧',
-  },
+  DEFAULT_IMAGE_MODEL,
   {
     id: 'h3-image-int8',
     label: 'MiniMax H3 Image',
-    tag: '文生/图生',
+    tag: '官方 · 多图',
     steps: 16,
     featured: true,
-    desc: '原生生图与 <Picture 1..N> 多图一致性参考编辑双能模型',
+    desc: '官方 MiniMax H3 Image，原生文生图与 <Picture 1..N> 多图一致性参考编辑',
   },
-  { id: 'moss-sft-bf16-hq', label: 'MOSS BF16 + 观澜 · 电影生图', tag: '电影首帧', steps: 32, desc: 'BF16 全精度 + 观澜电影质感 LoRA，适合高细节电影首帧锚点' },
-  { id: 'moss-sft-bf16', label: 'MOSS Image · BF16', tag: '全精度', steps: 25, desc: '全精度 BF16 + Flux2 VAE，原生无滤镜高写实' },
+  {
+    id: 'qwen-image',
+    label: 'Qwen-Image',
+    tag: '官方',
+    steps: 20,
+    featured: true,
+    desc: '官方 Qwen-Image (2512 / FP8) 高精度中文文字排版与写实生图',
+  },
+  {
+    id: 'z-image',
+    label: 'Z-Image',
+    tag: '官方 · 极速',
+    steps: 8,
+    featured: true,
+    desc: '官方 Z-Image Turbo 8 步极速生图（自动兼容 Z-Image Base 与 Qwen3-4B）',
+  },
+  {
+    id: 'anima',
+    label: 'Anima',
+    tag: '官方 · 动漫',
+    steps: 30,
+    featured: true,
+    desc: '官方 Anima Base v1.0 动漫与插画生图（低显存友好，Qwen3-0.6B + Qwen VAE）',
+  },
 ];
 
 export const PROMPT_TEMPLATES = [
@@ -328,22 +353,44 @@ export const NODE_DEFAULTS: Record<NodeKind, { title: string; width: number; hei
   lora: { title: 'LoRA 权重', width: 332, height: 230 },
 };
 
-export function composeStudioPrompt(node:import('../types/canvas').CanvasNode,textParts:string[]){
+export function composeStudioPrompt(node:import('../types/canvas').CanvasNode,textParts:string[],refs:import('../types/canvas').CanvasNode[]=[]){
  const tokens=resolvePresetPromptTokens(node.presets).entries
    .filter(e=>node.kind==='video'||['style','palette','composition'].includes(e.key))
    .map(e=>e.promptToken).filter(tok=>!(node.prompt||'').includes(tok));
- const raw=node.prompt||'';
+ // Script slots are global. Rendered reference indices are local to this shot.
+ const images=refs.filter(n=>n.kind==='image'||n.kind==='director'&&n.directorData?.snapshotUrl);
+ const mapped=!node.shotLink?node.prompt||'':(node.prompt||'').replace(/<Picture\s*(\d+)>/gi,(tag,num)=>{
+   const k=images.findIndex(n=>n.scriptOwner===node.shotLink?.script&&n.anchorSlot===Number(num));
+   return k<0?tag:'<Picture '+(k+1)+'>';
+ });
+ // Chinese references are local to the visible strip, independent of script anchor slots.
+ const imageCount=images.length+refs.filter(n=>n.kind==='video'&&n.lastFrameUrl).length+
+   (node.pinnedRefUrls||[]).filter(p=>!/\.(mp4|webm|mov|mkv|wav|mp3|flac|ogg|m4a|aac)($|\?)/i.test(p.url)).length;
+ const raw=normalizePictureMentions(mapped,imageCount);
+ const castRefs=node.shotLink?images.flatMap((ref,i)=>{
+   if(ref.scriptOwner!==node.shotLink?.script||!ref.anchorName)return [];
+   const tag='<Picture '+(i+1)+'>';
+   if(ref.anchorKind==='scene')return [tag+' 仅用于场景布局、环境和光线（'+ref.anchorName+'）'];
+   return ref.anchorSlot&&!raw.includes(tag)?[tag+' 为角色「'+ref.anchorName+'」的外观参考']:[];
+ }):[];
  const at=node.kind==='video'?raw.search(/^\s*(?:overall_soundscape|non_diegetic_music):/im):-1;
- return [at<0?raw:raw.slice(0,at).trimEnd(),...textParts,...tokens,at<0?'':raw.slice(at).trimStart()].filter(Boolean).join('\n').trim()||
+ return [at<0?raw:raw.slice(0,at).trimEnd(),...castRefs,...textParts,...tokens,at<0?'':raw.slice(at).trimStart()].filter(Boolean).join('\n').trim()||
   'Cinematic live-action film shot, natural daylight, smooth camera movement, native 32kHz stereo ambience.';
 }
 
-export function generationSettings(node:import('../types/canvas').CanvasNode,modelPreset:string,defaultSteps:number){
- const video=node.kind==='video',a=node.advanced,values=a?.workflowValues?.[modelPreset];
+import { videoLimit, videoSeconds } from './videoDuration';
+
+export function generationSettings(node:import('../types/canvas').CanvasNode,modelPreset:string,defaultSteps:number,config:import('../types/canvas').MediaApiConfig){
+ const video=node.kind==='video',a=node.advanced;
+ if((video?node.videoMode:node.imageMode)?.startsWith('upscale_')){
+   // Upscaling uses the connected ComfyUI engine even when the previous generator was a paid API.
+   modelPreset=video?node.videoMode!:node.imageMode!;
+ }
+ const values=a?.workflowValues?.[modelPreset];
  return {
    modelPreset,experimentAxis:a?.experiment?.preset===modelPreset?a.experiment.axis:undefined,workflowControls:{preset:modelPreset,values},negativePrompt:values?.$negative,
    aspect:node.aspect||'16:9',resolution:node.resolutionTier||(video?'544P':'1K'),
-   duration:node.clipDuration||5,nativeAudio:node.nativeAudio!==false,
+   duration:video && node.videoMode?.startsWith('upscale_') ? undefined : video ? videoSeconds(node.clipDuration,videoLimit(modelPreset,config,node.resolutionTier)) : node.clipDuration||5,nativeAudio:node.nativeAudio!==false,
    steps:a?.steps||defaultSteps,cfg:a?.cfg??(modelPreset.startsWith('moss')?3:1),
    seed:a?.seedLocked?a.seed:Math.floor(Math.random()*99999999),
    shiftVideo:a?.shiftVideo??12,shiftAudio:a?.shiftAudio??3,

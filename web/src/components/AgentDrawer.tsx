@@ -942,8 +942,11 @@ export const AgentDrawer: React.FC = () => {
         }
         pushToast(`已解析并挂载文档「${docItem.filename}」`, 'success');
       } else {
+        const original=useStudioStore.getState();
         const res = await api.uploadFile(file);
         await refreshAssets();
+        if(original.projectId!==useStudioStore.getState().projectId||original.activeCanvasId!==useStudioStore.getState().activeCanvasId)
+          throw Error('画布已切换，请在原项目核对上传素材');
         if (res.asset) {
           attachAssetToAgent(res.asset);
         }
@@ -1267,7 +1270,7 @@ export const AgentDrawer: React.FC = () => {
           patch.text = u.text.trim();
         }
         if (typeof u.title === 'string' && u.title.trim()) patch.title = u.title.trim();
-        if (typeof u.clipDuration === 'number' && u.clipDuration >= 1 && u.clipDuration <= 15) {
+        if (typeof u.clipDuration === 'number' && u.clipDuration >= 1 && u.clipDuration <= 60) {
           patch.clipDuration = Math.round(u.clipDuration);
         }
         updateNode(u.nodeId, patch);
@@ -1295,7 +1298,7 @@ export const AgentDrawer: React.FC = () => {
       if (typeof act.payload.title === 'string' && act.payload.title.trim()) {
         patch.title = act.payload.title.trim();
       }
-      if (typeof act.payload.clipDuration === 'number' && act.payload.clipDuration >= 1 && act.payload.clipDuration <= 15) {
+      if (typeof act.payload.clipDuration === 'number' && act.payload.clipDuration >= 1 && act.payload.clipDuration <= 60) {
         patch.clipDuration = Math.round(act.payload.clipDuration);
       }
       if (typeof act.payload.videoMode === 'string' && ['t2v', 'i2v', 'flf2v', 'ref2va'].includes(act.payload.videoMode)) {
@@ -1332,7 +1335,7 @@ export const AgentDrawer: React.FC = () => {
             ? { scriptData: { story: String(act.payload.prompt || ''), targetDurationSec: 30, shotCount: 6, shots: [] } }
             : { prompt: String(act.payload.prompt || '') }),
         ...(typeof act.payload.clipDuration === 'number'
-          ? { clipDuration: Math.max(1, Math.min(15, Math.round(act.payload.clipDuration))) }
+          ? { clipDuration: Math.max(1, Math.min(60, Math.round(act.payload.clipDuration))) }
           : {}),
         ...(customPreset ? { modelPreset: customPreset } : {}),
       });
@@ -2061,7 +2064,7 @@ export const AgentDrawer: React.FC = () => {
                 {qiyuMcpEndpointUrl}
               </div>
               <div className="text-[10px] text-zinc-400">
-                暴露 5 个本机工具：系统硬件状态、画布节点列表、分镜出片体检、显存一键释放、Skill 列表。
+                在「设置 → MCP 与 CLI」管理本机访问权限、复制接入配置或测试连接。
               </div>
             </div>
           </div>

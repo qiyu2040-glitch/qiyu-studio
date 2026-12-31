@@ -1,3 +1,4 @@
+import {browserSave, legacyServer, requestDownload, trackDownload} from './downloads';
 import type {
   AssetItem,
   AutosaveSettings,
@@ -12,7 +13,13 @@ import type {
   HardwareInfo,
   LlmConfig,
   McpServerItem,
+  MediaApiConfig,
+  MediaApiModelEntry,
+  MediaApiPreset,
+  MediaApiProtocolMeta,
+  MediaApiProvider,
   PromptSkillItem,
+  QueueConcurrencyStatus,
   QueueJobItem,
   RemoteComfyWorkflowItem,
   RemoteGpuInfo,
@@ -23,7 +30,58 @@ import type {
   WorkflowDepsReport,
 } from '../types/canvas';
 
-async function jsonReq<T>(url: string, options?: RequestInit): Promise<T> {
+export type ProjectCover = {url:string;type:'image'|'video';title?:string};
+export type ProjectCard = {
+  id:string; name:string; active:boolean; count:number; nodeCount:number;
+  updatedAt?:string; deletedAt?:string; cover?:ProjectCover; manualCover?:boolean; canvasNames:string[];
+};
+export type AssetLocation = {
+  projectId:string; project:string; canvasId:string; canvas:string; nodeId:string;
+  node:string; generated:boolean; owner:boolean;
+};
+
+// A relay's key management page can return HTTP 200 with HTML even for /keys/v1/models.
+export function relayBaseSuggestion(baseUrl?: string): string {
+  if (!baseUrl) return '';
+  try {
+    const u = new URL(baseUrl);
+    if (/^https?:$/.test(u.protocol) && /^\/keys(?:\/v1)?\/?$/i.test(u.pathname)) return u.origin + '/v1';
+  } catch { /* Let the provider handle other endpoint formats. */ }
+  return '';
+}
+
+async function providerRequest<T extends { error?: string }>(
+  path: string,
+  config: Partial<LlmConfig> | Partial<MediaApiProvider>,
+): Promise<T> {
+  const suggestion = relayBaseSuggestion(config.baseUrl);
+  if (suggestion) throw new Error('这是密钥管理页，请核对中转站的 API 地址，例如 ' + suggestion);
+  const friendlyError = (message: string) => {
+    if (!/HTTP 401\b/i.test(message)) return message;
+    let host = '';
+    try { host = new URL(config.baseUrl || '').host; } catch { /* No host in this request. */ }
+    const purpose = path.startsWith('/api/llm/') ? '对话模型。出图密钥请在「商业 API」中测试。' : '生图或视频模型。';
+    return (host || '服务端') + ' 拒绝了密钥（401）。请核对接口地址和密钥分组是否支持' + purpose;
+  };
+  try {
+    const result = await jsonReq<T>(path, { method: 'POST', body: JSON.stringify(config) });
+    if (result.error) result.error = friendlyError(result.error);
+    return result;
+  } catch (err) {
+    if (err instanceof Error) err.message = friendlyError(err.message);
+    throw err;
+  }
+}
+
+async function renderReq<T>(url:string,options:RequestInit,specs:Record<string,unknown>[]){
+  if(specs.some(s=>s.h3ContextUrl||s.h3ContextSourceId)){
+    const health=await jsonReq<{h3Context?:boolean}>('/api/health',{cache:'no-store'});
+    if(!health.h3Context)throw Error('当前后台尚未加载 H3 续接，请重启工作台后再生成');
+  }
+  return jsonReq<T>(url,options);
+}
+
+export async function jsonReq<T>(url: string, options?: RequestInit): Promise<T> {
   const hasBody = options?.body !== undefined && options?.body !== null;
   const headers: Record<string, string> = {};
   if (hasBody) headers['Content-Type'] = 'application/json';
@@ -33,7 +91,13 @@ async function jsonReq<T>(url: string, options?: RequestInit): Promise<T> {
   });
   if (!(res.headers.get('content-type') || '').includes('json')) throw new Error('接口未返回 JSON（HTTP ' + res.status + '）。请检查是否还在运行旧版后台，关闭后重新启动整合包。');
   const data = await res.json();
-  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  if (!res.ok) {
+    const err = new Error(data.error || `HTTP ${res.status}`) as Error & { missingModels?: unknown[] };
+    if (Array.isArray(data.missingModels) && data.missingModels.length) {
+      err.missingModels = data.missingModels;
+    }
+    throw err;
+  }
   return data;
 }
 
@@ -63,7 +127,26 @@ export interface AgentTaskSnapshot {
   finishedAt: number | null;
 }
 
+type MediaContext={projectId:string;activeCanvasId:string};
+let readMediaContext:(()=>MediaContext)|undefined;
+export function bindMediaContext(read:()=>MediaContext){readMediaContext=read}
+function verifyMediaTarget(origin?:MediaContext){
+  if(!origin)return;
+  const current=readMediaContext?.();
+  if(origin.projectId!==current?.projectId || origin.activeCanvasId!==current.activeCanvasId)
+    throw Error('处理期间已切换项目或画布，未将结果写入新画布，请在原项目核对素材');
+}
+async function mediaRequest<T>(url:string,body:object){
+  const origin=readMediaContext?.();
+  const result=await jsonReq<T>(url,{method:'POST',body:JSON.stringify({...body,projectId:origin?.projectId})});
+  verifyMediaTarget(origin);
+  return result;
+}
+type AudioMeta={duration:number;audioSampleRate?:number;audioChannels?:number};
+
 export const api = {
+  videoSourceInfo:(videoUrl:string)=>jsonReq<{width:number;height:number;duration:number;fps:number;hasAudio:boolean}>(
+    '/api/video/source-info',{method:'POST',body:JSON.stringify({videoUrl})}),
   getHardware: async () => {
     const hw = await jsonReq<HardwareInfo>('/api/hardware');
     if (!hw?.cpu || !hw.gpu || !hw.ram || !Number.isFinite(hw.ram.totalGB)
@@ -83,7 +166,10 @@ export const api = {
       vramTotalMB?: number;
       hardware?: HardwareInfo | null;
       comfy?: ComfyStatus | null;
-    }>('/api/comfy/free', { method: 'POST', body: JSON.stringify({ unloadModels }) }),
+    }>('/api/comfy/free', { method: 'POST', body: JSON.stringify({ unloadModels }) }).then(result=>{
+      if(result?.ok!==true)throw Error('引擎没有确认清理请求，请检查连接与队列');
+      return result;
+    }),
   getCacheSettings: () => jsonReq<{ settings: CacheSettings }>('/api/settings/cache'),
   saveCacheSettings: (patch: Partial<CacheSettings>) =>
     jsonReq<{ ok: boolean; settings: CacheSettings }>('/api/settings/cache', {
@@ -92,7 +178,7 @@ export const api = {
     }),
   interruptComfy: (opts?: string | { nodeId?: string; jobId?: string; cancelAll?: boolean }) => {
     const body = typeof opts === 'string' ? { nodeId: opts } : (opts || {});
-    return jsonReq<{ ok: boolean; interruptedRunning?: boolean; jobs?: QueueJobItem[] }>('/api/comfy/interrupt', {
+    return jsonReq<{ ok: boolean; interruptedRunning?: boolean; stopping?: boolean; jobs?: QueueJobItem[] }>('/api/comfy/interrupt', {
       method: 'POST',
       body: JSON.stringify(body),
       signal:
@@ -101,7 +187,9 @@ export const api = {
           : undefined,
     });
   },
-  getQueue: () => jsonReq<{ jobs: QueueJobItem[] }>('/api/queue'),
+  getQueue: () => jsonReq<{ jobs: QueueJobItem[]; concurrency?: QueueConcurrencyStatus }>('/api/queue',{
+    cache:'no-store',signal:typeof AbortSignal!=='undefined' && AbortSignal.timeout?AbortSignal.timeout(10000):undefined,
+  }),
   resumeQueue: () => jsonReq<{ resumed: number; jobs: QueueJobItem[] }>('/api/queue/resume', { method: 'POST' }),
   clearFinishedQueue: () => jsonReq<{ removed: number; jobs: QueueJobItem[] }>('/api/queue/clear-finished', { method: 'POST' }),
   getVlmStatus: () => jsonReq<{ model: string; downloaded: boolean; workerAlive: boolean; loadedInVram: boolean }>('/api/vlm/status'),
@@ -141,98 +229,76 @@ export const api = {
     }),
 
   generate: (payload: Record<string, unknown>) =>
-    jsonReq<{ job: QueueJobItem; estimatedVramGB: number }>('/api/generate', {
+    renderReq<{ job: QueueJobItem; estimatedVramGB: number }>('/api/generate', {
       method: 'POST',
       body: JSON.stringify(payload),
-    }),
+    },[payload]),
 
   generateBatch: (items: Array<Record<string, unknown>>) =>
-    jsonReq<{ jobs: QueueJobItem[]; count: number }>('/api/generate/batch', {
+    renderReq<{ jobs: QueueJobItem[]; count: number }>('/api/generate/batch', {
       method: 'POST',
       body: JSON.stringify({ items }),
-    }),
+    },items),
 
   generateChain: (steps: Array<Record<string, unknown>>) =>
-    jsonReq<{ chainId: string; jobs: QueueJobItem[]; count: number }>('/api/generate/chain', {
+    renderReq<{ chainId: string; jobs: QueueJobItem[]; count: number }>('/api/generate/chain', {
       method: 'POST',
       body: JSON.stringify({ steps }),
-    }),
+    },steps),
 
   uploadFile: async (file: File, projectName?: string) => {
+    const origin=readMediaContext?.();
     const form = new FormData();
+    if(origin)form.append('projectId',origin.projectId);
     form.append('file', file);
     if (projectName) form.append('projectName', projectName);
     const res = await fetch('/api/upload', { method: 'POST', body: form });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || '上传失败');
-    return data as { asset: AssetItem; meta?: Record<string, unknown>; peaks?: number[] };
+    verifyMediaTarget(origin);
+    return data as { asset: AssetItem; meta?: AudioMeta; peaks?: number[] };
   },
 
   saveDataUrl: (dataUrl: string, name: string, source = 'director') =>
-    jsonReq<{ asset: AssetItem }>('/api/media/data-url', {
-      method: 'POST',
-      body: JSON.stringify({ dataUrl, name, source }),
-    }),
+    mediaRequest<{asset:AssetItem}>('/api/media/data-url',{dataUrl,name,source}),
 
   extractAudio32k: (videoUrl: string, name?: string) =>
-    jsonReq<{ asset: AssetItem; peaks: number[]; meta: { duration: number; audioSampleRate: number; audioChannels: number } }>('/api/audio/extract', {
-      method: 'POST',
-      body: JSON.stringify({ videoUrl, name }),
-    }),
+    mediaRequest<{asset:AssetItem;peaks:number[];meta:AudioMeta}>('/api/audio/extract',{videoUrl,name}),
 
   trimAudio: (audioUrl: string, startSec: number, endSec: number, volumeDb: number, name?: string) =>
-    jsonReq<{ asset: AssetItem; peaks: number[]; meta: { duration: number; audioSampleRate: number } }>('/api/audio/trim', {
-      method: 'POST',
-      body: JSON.stringify({ audioUrl, startSec, endSec, volumeDb, name }),
-    }),
+    mediaRequest<{asset:AssetItem;peaks:number[];meta:AudioMeta}>('/api/audio/trim',{audioUrl,startSec,endSec,volumeDb,name}),
 
   extractLastFrame: (videoUrl: string) =>
-    jsonReq<{ asset: AssetItem }>('/api/video/last-frame', {
-      method: 'POST',
-      body: JSON.stringify({ videoUrl }),
-    }),
+    mediaRequest<{asset:AssetItem}>('/api/video/last-frame',{videoUrl}),
 
   trimVideo: (videoUrl: string, startSec: number, endSec: number, name?: string) =>
-    jsonReq<{ asset: AssetItem; meta: { duration: number; width: number; height: number } }>('/api/video/trim', {
-      method: 'POST',
-      body: JSON.stringify({ videoUrl, startSec, endSec, name }),
-    }),
+    mediaRequest<{asset:AssetItem;meta:{duration:number;width:number;height:number}}>('/api/video/trim',{videoUrl,startSec,endSec,name}),
 
   cropVideo: (videoUrl: string, aspect: '9:16' | '16:9' | '1:1' | '21:9', name?: string, position: 'left' | 'center' | 'right' = 'center') =>
-    jsonReq<{ asset: AssetItem; meta: { duration: number; width: number; height: number } }>('/api/video/crop', {
-      method: 'POST',
-      body: JSON.stringify({ videoUrl, aspect, name, position }),
-    }),
+    mediaRequest<{asset:AssetItem;meta:{duration:number;width:number;height:number}}>('/api/video/crop',{videoUrl,aspect,name,position}),
 
   extractVideoKeyframes: (videoUrl: string, count = 8) =>
-    jsonReq<{ duration: number; width: number; height: number; frames: Array<{ index: number; timeSec: number; filename: string; url: string }> }>('/api/video/keyframes', {
-      method: 'POST',
-      body: JSON.stringify({ videoUrl, count }),
-    }),
+    mediaRequest<{duration:number;width:number;height:number;frames:Array<{index:number;timeSec:number;filename:string;url:string}>}>('/api/video/keyframes',{videoUrl,count}),
 
   getTtsVoices: () => jsonReq<{ voices: Array<{ id: string; label: string; lang: string }> }>('/api/audio/tts/voices'),
 
   generateTts: (payload: { text: string; voice?: string; rate?: string; pitch?: string; fx?: string; name?: string }) =>
-    jsonReq<{ asset: AssetItem; peaks: number[]; meta: { duration: number }; provider: string }>('/api/audio/tts', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    mediaRequest<{asset:AssetItem;peaks:number[];meta:AudioMeta;provider:string}>('/api/audio/tts',payload),
 
   generateTtsBatch: (payload: { lines: Array<string | { text: string; voice?: string }>; voice?: string; rate?: string; pitch?: string; fx?: string; gapSec?: number; name?: string }) =>
-    jsonReq<{
+    mediaRequest<{
       asset: AssetItem;
       peaks: number[];
-      meta: { duration: number };
+      meta: AudioMeta;
       subtitles: Array<{ id: string; startSec: number; endSec: number; text: string }>;
       provider: string;
-    }>('/api/audio/tts/batch', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    }>('/api/audio/tts/batch',payload),
 
-  importBackupZip: async (file: File) => {
+  importBackupZip: async (file: File,targetId:string,expectedRevision:string) => {
     const form = new FormData();
     form.append('file', file);
+    form.append('targetId',targetId);
+    form.append('expectedRevision',expectedRevision);
     const res = await fetch('/api/backup/import-zip', { method: 'POST', body: form });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || '归档导入失败');
@@ -252,18 +318,17 @@ export const api = {
     }),
 
   exportEditor: (payload: Record<string, unknown>) =>
-    jsonReq<{ url: string; asset: AssetItem; filename: string; clipCount: number; meta: { duration: number; width: number; height: number; sizeBytes: number } }>('/api/editor/export', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    mediaRequest<{url:string;asset:AssetItem;filename:string;clipCount:number;meta:{duration:number;width:number;height:number;sizeBytes:number}}>('/api/editor/export',payload),
 
   breakdownScript: (payload: {
+    castOnly?:boolean;
+    inputMode?:string; maxSeconds?:number;
     story: string;
     targetDurationSec: number;
     shotCount?: number;
     bible?: ScriptBible | null;
-    storyboardSkillId?: string;
-  }) =>
+    storyboardSkillId?: string; h3Context?:boolean; h3MultiShot?:boolean;
+  }, signal?:AbortSignal) =>
     jsonReq<{
       title: string;
       thinking?: string;
@@ -277,11 +342,12 @@ export const api = {
       fallbackReason?: string | null;
       shots: Array<Record<string, unknown>>;
     }>('/api/script/breakdown', {
+      signal,
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
-  auditStoryboard: (payload: { shots: ScriptShot[]; bible?: ScriptBible | null }) =>
+  auditStoryboard: (payload: { story?:string; shots: ScriptShot[]; bible?: ScriptBible | null }) =>
     jsonReq<StoryboardAuditReport>('/api/script/audit', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -293,7 +359,7 @@ export const api = {
     story: string;
     shots: Array<Record<string, unknown>>;
     bible?: ScriptBible | null;
-    storyboardSkillId?: string;
+    storyboardSkillId?: string; h3Context?:boolean; h3MultiShot?:boolean;
     targetDurationSec: number;
     shotCount: number;
   }) =>
@@ -322,9 +388,10 @@ export const api = {
       story: string;
       shots: Array<Record<string, unknown>>;
       bible?: ScriptBible | null;
-      storyboardSkillId?: string;
+      storyboardSkillId?: string; h3Context?:boolean; h3MultiShot?:boolean;
       targetDurationSec: number;
       shotCount: number;
+      maxSeconds?: number;
     },
     handlers: {
       onStatus?: (text: string) => void;
@@ -442,26 +509,13 @@ export const api = {
     format: 'xlsx' | 'docx' | 'pdf',
     payload: { title: string; story: string; shots: Array<Record<string, unknown>> }
   ) => {
-    const res = await fetch('/api/script/export-doc', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ format, ...payload }),
-    });
-    if (!res.ok) {
-      let msg = '导出失败';
-      try {
-        const j = await res.json();
-        if (j?.error) msg = j.error;
-      } catch {}
-      throw new Error(msg);
+    const name = (payload.title || 'Qiyu_Studio_分镜表') + '.' + format;
+    if (await legacyServer()) {
+      const response = await fetch('/api/script/export-doc', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({format,...payload})});
+      if (!response.ok) throw Error('导出失败');
+      return browserSave(await response.blob(), name.replace(/[<>:"/\\|?*]/g, '_'));
     }
-    const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${(payload.title || 'Qiyu_Studio_分镜表').replace(/[<>:"/\\|?*]/g, '_')}.${format}`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    await trackDownload(name, () => requestDownload('/api/script/export-doc', { format, ...payload }, true));
   },
 
   enhancePrompt: (
@@ -695,6 +749,7 @@ export const api = {
   },
 
   getAssets: (type = 'all') => jsonReq<{ assets: AssetItem[] }>(`/api/assets?type=${encodeURIComponent(type)}`),
+  saveAssets:(ids:string[],saved:boolean)=>jsonReq<{count:number}>('/api/assets/save-many',{method:'POST',body:JSON.stringify({ids,saved})}),
   toggleAssetSaved: (id: string, saved?: boolean) =>
     jsonReq<{ asset: AssetItem }>(`/api/assets/${encodeURIComponent(id)}/save`, {
       method: 'POST',
@@ -726,22 +781,64 @@ export const api = {
   saveLlmConfig: (cfg: Partial<LlmConfig>) =>
     jsonReq<{ config: LlmConfig }>('/api/llm/config', { method: 'POST', body: JSON.stringify(cfg) }),
   testLlmConnection: (cfg?: Partial<LlmConfig>) =>
-    jsonReq<{ ok: boolean; provider?: string; latencyMs?: number; sampleReply?: string; error?: string }>('/api/llm/test', {
-      method: 'POST',
-      body: JSON.stringify(cfg || {}),
-    }),
+    providerRequest<{ ok: boolean; provider?: string; latencyMs?: number; sampleReply?: string; error?: string }>('/api/llm/test', cfg || {}),
   fetchLlmModels: (cfg?: Partial<LlmConfig>) =>
-    jsonReq<{ ok: boolean; models: string[]; count?: number; error?: string }>('/api/llm/models', {
+    providerRequest<{ ok: boolean; models: string[]; count?: number; error?: string }>('/api/llm/models', cfg || {}),
+
+  // ---- External Commercial Image/Video APIs & Multi-Concurrency ----
+  getMediaApiConfig: () =>
+    jsonReq<{
+      config: MediaApiConfig;
+      protocols: MediaApiProtocolMeta[];
+      presets: MediaApiPreset[];
+      concurrency: QueueConcurrencyStatus;
+    }>('/api/media-api/config'),
+
+  setMediaApiConcurrency: (concurrency: number) =>
+    jsonReq<{ config: MediaApiConfig; concurrency: QueueConcurrencyStatus }>('/api/media-api/concurrency', {
       method: 'POST',
-      body: JSON.stringify(cfg || {}),
+      body: JSON.stringify({ concurrency }),
     }),
+
+  saveMediaApiProvider: (provider: Partial<MediaApiProvider>) =>
+    jsonReq<{ provider: MediaApiProvider; config: MediaApiConfig; concurrency: QueueConcurrencyStatus }>(
+      '/api/media-api/providers',
+      { method: 'POST', body: JSON.stringify(provider) }
+    ),
+
+  deleteMediaApiProvider: (id: string) =>
+    jsonReq<{ ok: boolean; config: MediaApiConfig }>(`/api/media-api/providers/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  testMediaApiProvider: (provider: Partial<MediaApiProvider>) =>
+    providerRequest<{ ok: boolean; latencyMs?: number; message?: string; error?: string }>('/api/media-api/providers/test', provider),
+
+  fetchMediaApiModels: (provider: Partial<MediaApiProvider>) =>
+    providerRequest<{
+      ok: boolean;
+      total?: number;
+      relayStyle?: 'newapi' | 'tokengo';
+      normalizedBaseUrl?: string;
+      imageModels?: MediaApiModelEntry[];
+      videoModels?: MediaApiModelEntry[];
+      otherModels?: MediaApiModelEntry[];
+      error?: string;
+    }>('/api/media-api/providers/models', provider),
 
   getCharacters: () => jsonReq<{ characters: CharacterItem[] }>('/api/characters'),
   saveCharacter: (char: Partial<CharacterItem>) => jsonReq<{ character: CharacterItem }>('/api/characters', { method: 'POST', body: JSON.stringify(char) }),
   deleteCharacter: (id: string) => jsonReq<{ ok: boolean }>(`/api/characters/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
-  listProjects:()=>jsonReq<{projects:{id:string;name:string;count:number;active:boolean;updatedAt?:string}[]}>('/api/projects'),
-  changeProject:(payload:{action:string;currentId:string;id?:string;name?:string})=>jsonReq<{ok:boolean}>('/api/projects',{method:'POST',body:JSON.stringify(payload)}),
+  listProjects:async()=>{
+    const data=await jsonReq<{projects:ProjectCard[];trash:ProjectCard[]}>('/api/projects');
+    if(!Array.isArray(data.trash))throw Error('当前后台仍在运行旧版，请保存作品，关闭工作台后重新启动。');
+    return data;
+  },
+  projectCovers:(id:string)=>jsonReq<{covers:ProjectCover[]}>('/api/projects/'+encodeURIComponent(id)+'/covers'),
+  assetLocations:(id:string)=>jsonReq<{locations:AssetLocation[]}>('/api/assets/'+encodeURIComponent(id)+'/locations'),
+  changeProject:(payload:{action:string;currentId:string;expectedRevision?:string;id?:string;ids?:string[];name?:string;assetId?:string;coverUrl?:string;purgeItems?:{id:string;deletedAt:string|null}[]})=>
+    jsonReq<{ok:boolean;activeId:string;saveRevision:string}>('/api/projects',{method:'POST',body:JSON.stringify(payload)}),
   getProject: () => jsonReq<{ project: Record<string, unknown> | null }>('/api/project'),
   saveProject: (project: Record<string, unknown>) => jsonReq<{ project: Record<string, unknown> }>('/api/project', { method: 'POST', body: JSON.stringify(project) }),
 
@@ -755,16 +852,17 @@ export const api = {
   createAutosaveSnapshot: (project: Record<string, unknown>, reason: 'auto' | 'manual' = 'auto') =>
     jsonReq<{
       ok: boolean;
+      saveRevision: string;
       snapshot: AutosaveSnapshotItem;
       deleted: string[];
       snapshots: AutosaveSnapshotItem[];
       settings: AutosaveSettings;
       autosavesDir: string;
     }>('/api/autosave/snapshot', { method: 'POST', body: JSON.stringify({ project, reason }) }),
-  restoreAutosaveSnapshot: (filename: string) =>
+  restoreAutosaveSnapshot: (filename: string,current?:Record<string,unknown>) =>
     jsonReq<{ ok: boolean; project: Record<string, unknown>; snapshot: { filename: string; createdAt: string; projectName: string }; snapshots: AutosaveSnapshotItem[] }>(
       '/api/autosave/restore',
-      { method: 'POST', body: JSON.stringify({ filename }) }
+      { method: 'POST', body: JSON.stringify({ filename,current }) }
     ),
   deleteAutosaveSnapshot: (filename: string) =>
     jsonReq<{ ok: boolean; snapshots: AutosaveSnapshotItem[] }>(`/api/autosave/snapshots/${encodeURIComponent(filename)}`, {
@@ -818,6 +916,10 @@ export const api = {
       body: JSON.stringify({ promptGraph }),
     }),
   saveCustomWorkflow: (payload: {
+    simpleFields?:unknown[];
+    embeddedModels?:unknown[];
+    uiGraph?:unknown;
+    uiWidgetMap?:unknown;
     id?: string;
     kind: 'image' | 'video';
     label: string;
@@ -862,13 +964,10 @@ export const api = {
       }
     ),
   downloadCustomWorkflowModel: (payload: { url: string; filename: string; targetDir: string }) =>
-    jsonReq<{ ok: boolean; filename: string; destPath: string; sizeMB: number }>(
+    trackDownload(payload.filename, () => jsonReq<{ ok: boolean; filename: string; destPath: string; sizeMB: number }>(
       '/api/custom-workflows/download-model',
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      }
-    ),
+      { method: 'POST', body: JSON.stringify(payload) }
+    )),
   uploadCustomWorkflowModel: async (file: File, targetDir: string, filename: string) => {
     const form = new FormData();
     form.append('file', file);
@@ -884,6 +983,7 @@ export const api = {
 
   getComfyEndpoints: () => jsonReq<ComfyStatus>('/api/comfy/endpoints'),
   testComfyEndpoint: (payload: {
+    id?: string;
     url: string;
     authType?: 'none' | 'bearer' | 'basic' | 'header';
     authToken?: string;

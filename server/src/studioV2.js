@@ -26,6 +26,7 @@ export async function duplicates(config) {
   const roots = [
     config.modelsRoot,
     config.comfyDir && path.join(config.comfyDir, 'models'),
+    ...(config.sharedRoots || []),
     ...(process.env.QIYU_EXTRA_MODEL_ROOTS || '').split(path.delimiter),
   ].filter(Boolean);
   async function scan(dir) {

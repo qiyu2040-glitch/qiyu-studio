@@ -1,7 +1,8 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { v4 as uuidv4 } from 'uuid';
-import { resolveDimensions } from './workflowBuilder.js';
+import { resolveDimensions, alignMiniMaxFrames } from './workflowBuilder.js';
 
 const VIDEO_CLASS_RE =
   /(SaveVideo|VHS_VideoCombine|CreateVideo|MiniMaxH3.*Video|Wan.*Video|LTX.*Video|HunyuanVideo|CogVideo|AnimateDiff|VideoLinearCFGGuidance|EmptyHunyuanLatentVideo|EmptyMochiLatentVideo)/i;
@@ -194,7 +195,7 @@ export async function convertUiWorkflowToApi(uiJson, comfyBridge) {
     if (Array.isArray(n.properties?.models)) {
       for (const m of n.properties.models) {
         if (m && m.name && m.url) {
-          embeddedModels.push({ name: m.name, url: m.url, directory: m.directory || '' });
+          embeddedModels.push({ name: m.name, url: m.url, directory: m.directory || '', sha256:m.sha256||m.hash });
         }
       }
     }
@@ -358,6 +359,7 @@ export function analyzeComfyApiWorkflow(rawJson) {
     steps: null,
     width: null,
     height: null,
+    length: null,
   };
 
   // 1. Prompt & Negative Prompt
@@ -366,14 +368,14 @@ export function analyzeComfyApiWorkflow(rawJson) {
     for (const inp of n.inputs) {
       if (inp.valueType !== 'string') continue;
       const fieldLow = inp.field.toLowerCase();
-      const isTextField = ['text', 'prompt', 'positive', 'negative', 'string', 'value', 'clip_l', 't5xxl'].includes(fieldLow);
+      const isTextField = ['text', 'prompt', 'instruction', 'positive', 'negative', 'string', 'value', 'clip_l', 't5xxl'].includes(fieldLow);
       if (!isTextField && !PROMPT_CLASS_RE.test(n.classType)) continue;
       if (!isTextField) continue;
       const negScore =
         NEGATIVE_HINT_RE.test(n.title) || NEGATIVE_HINT_RE.test(inp.field) || NEGATIVE_HINT_RE.test(String(inp.sample || ''))
           ? 1
           : 0;
-      const posPriority = (PROMPT_CLASS_RE.test(n.classType) ? 10 : 0) + (fieldLow === 'text' || fieldLow === 'prompt' ? 5 : 2);
+      const posPriority = (PROMPT_CLASS_RE.test(n.classType) ? 10 : 0) + (fieldLow === 'text' || fieldLow === 'prompt' || fieldLow === 'instruction' ? 5 : 2);
       promptCandidates.push({ nodeId: n.id, field: inp.field, negScore, posPriority });
     }
   }
@@ -440,6 +442,14 @@ export function analyzeComfyApiWorkflow(rawJson) {
     mappings.height = { nodeId: sizeNode.id, field: 'height' };
   }
 
+  // 6. Video Length / Duration (frames)
+  const lengthNode =
+    (sizeNode && sizeNode.inputs.some((i) => i.field === 'length' && i.valueType === 'number') ? sizeNode : null) ||
+    nodes.find((n) => VIDEO_CLASS_RE.test(n.classType) && n.inputs.some((i) => i.field === 'length' && i.valueType === 'number'));
+  if (lengthNode) {
+    mappings.length = { nodeId: lengthNode.id, field: 'length' };
+  }
+
   return {
     kind: isVideo ? 'video' : 'image',
     nodeCount: nodes.length,
@@ -461,8 +471,8 @@ function matchAvailableModel(rawVal, list) {
   if (slashMatch) return slashMatch;
   const baseTarget = pathBaseLower(rawVal);
   if (!baseTarget) return null;
-  const baseMatch = list.find((item) => pathBaseLower(item) === baseTarget);
-  return baseMatch || null;
+  const matches = [...new Set(list.filter(item=>pathBaseLower(item)===baseTarget))];
+  return matches.length===1?matches[0]:null;
 }
 
 export function remapGraphModels(graph, availableModels) {
@@ -478,13 +488,13 @@ export function remapGraphModels(graph, availableModels) {
       let pool = null;
       if (field === 'ckpt_name') {
         pool = availableModels.checkpoints;
-      } else if (field === 'unet_name') {
+      } else if (field === 'unet_name' || field === 'diffusion_model') {
         pool = /gguf/i.test(cls)
           ? [...(availableModels.ggufUnets || []), ...(availableModels.unets || [])]
           : [...(availableModels.unets || []), ...(availableModels.ggufUnets || [])];
-      } else if (field === 'clip_name' || field === 'clip_name1' || field === 'clip_name2' || field === 'clip_name3') {
+      } else if (field === 'clip_name' || field === 'clip_name1' || field === 'clip_name2' || field === 'clip_name3' || field === 'text_encoder') {
         pool = availableModels.clips;
-      } else if (field === 'vae_name') {
+      } else if (field === 'vae_name' || field === 'video_vae') {
         pool = availableModels.vaes;
       } else if (field === 'lora_name') {
         pool = availableModels.loras;
@@ -766,6 +776,14 @@ export function buildStarterWorkflowForModel({
   };
 }
 
+function workflowSteps(item, graph, analysis) {
+  const mapping = { ...analysis.mappings, ...(item.mappings || {}) }.steps;
+  const mapped = mapping && Number(graph?.[String(mapping.nodeId)]?.inputs?.[mapping.field]);
+  const value = [mapped, Number(item.defaultSteps), Number(analysis.defaultSteps), 20]
+    .find(n => Number.isFinite(n) && n > 0);
+  return Math.max(1, Math.min(150, Math.round(value)));
+}
+
 export class CustomWorkflowStore {
   constructor(dataDir) {
     this.dataDir = dataDir;
@@ -845,7 +863,7 @@ export class CustomWorkflowStore {
     return this.workflows.find((w) => w.id === cleanId) || null;
   }
 
-  upsert(payload) {
+  upsert(payload, persist = true) {
     const now = new Date().toISOString();
     const existing = payload.id ? this.getByIdOrPreset(payload.id) : null;
 
@@ -870,10 +888,11 @@ export class CustomWorkflowStore {
       label: String(payload.label || existing?.label || '我的自定义工作流').trim().slice(0, 48),
       tag: String(payload.tag || existing?.tag || '自定义工作流').trim().slice(0, 16),
       desc: String(payload.desc ?? existing?.desc ?? '').trim().slice(0, 220),
-      defaultSteps: Math.max(1, Math.min(150, Number(payload.defaultSteps || analysis.defaultSteps || 20))),
+      defaultSteps: workflowSteps(payload, promptGraph, analysis),
       nodeCount: analysis.nodeCount,
       nodes: analysis.nodes,
       mappings: mergedMappings,
+      simpleFields:Array.isArray(payload.simpleFields)?payload.simpleFields.slice(0,150):existing?.simpleFields,
       embeddedModels: Array.isArray(payload.embeddedModels)
         ? payload.embeddedModels
         : existing?.embeddedModels || [],
@@ -892,7 +911,7 @@ export class CustomWorkflowStore {
     } else {
       this.workflows = [record, ...this.workflows];
     }
-    try { this.saveDisk(true); }
+    try { if (persist) this.saveDisk(true); }
     catch (error) { this.workflows = beforeWrite; throw error; }
     return this.serializeSummary(record);
   }
@@ -923,42 +942,103 @@ export class CustomWorkflowStore {
         desc: w.desc,
         defaultSteps: w.defaultSteps,
         mappings: w.mappings,
+        simpleFields:w.simpleFields,
         promptGraph: w.promptGraph,
         ...(w.uiGraph ? { uiGraph: w.uiGraph, uiWidgetMap: w.uiWidgetMap || null } : {}),
       })),
     };
   }
 
-  importPack(pack) {
-    let parsed = pack;
-    if (typeof pack === 'string') parsed = JSON.parse(pack);
-
-    // Support importing a pack OR a raw single workflow entry
-    const list = Array.isArray(parsed?.workflows)
-      ? parsed.workflows
-      : parsed?.promptGraph
-        ? [parsed]
-        : null;
-    if (!list || list.length === 0) {
-      throw new Error('分享包格式无效：未找到 workflows 数组或 promptGraph');
+  uniqueLabel(baseLabel, reservedLabels = new Set()) {
+    const clean = String(baseLabel || '我的自定义工作流').trim().slice(0, 40) || '我的自定义工作流';
+    const taken = new Set([
+      ...this.workflows.map((w) => String(w.label || '').trim().toLowerCase()),
+      ...[...reservedLabels].map((s) => String(s || '').trim().toLowerCase()),
+    ]);
+    if (!taken.has(clean.toLowerCase())) return clean;
+    const first = `${clean} · 导入副本`.slice(0, 48);
+    if (!taken.has(first.toLowerCase())) return first;
+    for (let i = 2; i < 999; i++) {
+      const cand = `${clean.slice(0, 36)} · 导入副本 ${i}`.slice(0, 48);
+      if (!taken.has(cand.toLowerCase())) return cand;
     }
+    return `${clean.slice(0, 38)} · ${uuidv4().slice(0, 4)}`;
+  }
 
-    const imported = [];
-    for (const item of list) {
-      if (!item || !item.promptGraph) continue;
-      // Avoid silently overwriting an unrelated workflow if IDs collide with different labels
-      const existing = item.id ? this.getByIdOrPreset(item.id) : null;
-      const useId = existing && existing.label === item.label ? existing.id : undefined;
-      const saved = this.upsert({
-        ...item,
-        id: useId,
+  // Resolve all targets against one immutable view of the library. Never target an
+  // entry written earlier in the same import, even with explicit overwrite.
+  planPack(pack) {
+    const parsed = typeof pack === 'string' ? JSON.parse(pack) : pack;
+    if (parsed?.format === 'qiyu-recipe')
+      throw Error('请在本地工作台中将「项目轻量配方」预览为独立项目');
+    if (parsed?.format === 'qiyu-environment')
+      throw Error('「运行环境清单」仅用于核对插件和模型，不包含工作流');
+    const list = parsed?.format === 'qiyu-template'
+      ? [{ id: parsed.id, kind: parsed.kind, label: parsed.label, promptGraph: parsed.graph,
+          mappings: parsed.mappings, simpleFields: parsed.fields, defaultSteps: parsed.defaultSteps }]
+      : Array.isArray(parsed?.workflows) ? parsed.workflows : parsed?.promptGraph ? [parsed] : [];
+    if (!list.length) throw Error('分享包中没有有效的 ComfyUI 工作流');
+    const norm = (s) => String(s || '').trim().toLowerCase();
+    const reserved = new Set(), claimed = new Set(), ids = new Set();
+    const plans = list.map((item, i) => {
+      if (!item?.promptGraph) throw Error(`第 ${i+1} 项缺少工作流数据，整包未导入`);
+      const graph = typeof item.promptGraph === 'string' ? JSON.parse(item.promptGraph) : item.promptGraph;
+      const analysis = analyzeComfyApiWorkflow(graph);
+      const label = String(item.label || '').trim().slice(0,48) || '我的自定义工作流';
+      const name = norm(label);
+      const id = String(item.id || '').replace(/^custom:/, '');
+      const matches = this.workflows.filter(w => (id && w.id === id) || norm(w.label) === name);
+      const target = matches.length === 1 ? matches[0] : null;
+      const repeated = reserved.has(name) || (id && ids.has(id)) || (target && claimed.has(target.id));
+      const reason = matches.length > 1 ? '名称或 ID 指向多套本机工作流' : repeated ? '分享包内名称或 ID 重复' : '';
+      const hasConflict = Boolean(reason || target);
+      const suggestedLabel = hasConflict ? this.uniqueLabel(label, reserved) : label;
+      reserved.add(name);
+      reserved.add(norm(suggestedLabel));
+      if (id) ids.add(id);
+      if (target) claimed.add(target.id);
+      const steps = workflowSteps(item, graph, analysis);
+      return {
+        payload: { ...item, promptGraph: graph },
+        info: {
+          id: item.id || null, label, suggestedLabel, hasConflict, copyReason: reason,
+          kind: ['video','image'].includes(item.kind) ? item.kind : analysis.kind,
+          nodeCount: analysis.nodeCount, incomingSteps: steps,
+          metadataSteps: item.defaultSteps && Number(item.defaultSteps) !== steps ? Number(item.defaultSteps) : null,
+          existingId: target?.id || null, existingLabel: target?.label || null,
+          existingSteps: target?.defaultSteps || null, canOverwrite: !!target && !reason,
+        }
+      };
+    });
+    const items = plans.map(p => p.info);
+    const revision = createHash('sha256').update(JSON.stringify([parsed, this.workflows])).digest('hex');
+    return { plans, preview: { format: parsed.format || 'qiyu-studio-workflow-pack',
+      count: items.length, conflictCount: items.filter(x=>x.hasConflict).length,
+      overwriteCount: items.filter(x=>x.canOverwrite).length, revision, items } };
+  }
+
+  previewPack(pack) {
+    return this.planPack(pack).preview;
+  }
+
+  importPack(pack, options = {}) {
+    const { plans, preview } = this.planPack(pack);
+    if (options.revision !== undefined && options.revision !== preview.revision)
+      throw Error('工作流列表已改变，请重新打开文件核对导入目标');
+    const before = this.workflows;
+    try {
+      const imported = plans.map(({ payload, info }) => {
+        const replace = options.overwrite === true && info.canOverwrite;
+        const label = replace ? info.label : info.suggestedLabel;
+        const saved = this.upsert({ ...payload, id: replace ? info.existingId : undefined, label }, false);
+        return { ...saved, replaced: replace, renamedFrom: label !== info.label ? info.label : undefined };
       });
-      imported.push(saved);
+      this.saveDisk(true);
+      return imported;
+    } catch (err) {
+      this.workflows = before;
+      throw err;
     }
-    if (imported.length === 0) {
-      throw new Error('分享包中没有可导入的有效 ComfyUI API 工作流');
-    }
-    return imported;
   }
 
   buildPrompt(idOrPreset, spec = {}, availableModels = null) {
@@ -989,6 +1069,25 @@ export class CustomWorkflowStore {
     const secondImg = spec.lastFrameComfyName || (Array.isArray(spec.refImageComfyNames) ? spec.refImageComfyNames[1] : null);
     if (firstImg) setMapped(m.firstFrame, firstImg);
     if (secondImg) setMapped(m.lastFrame, secondImg);
+    // Support dynamic multi-reference images (<Picture 2..9>) for H3StudioEdit when 2+ ref images are connected
+    if (Array.isArray(spec.refImageComfyNames) && spec.refImageComfyNames.length >= 2) {
+      const studioEditEntry = Object.entries(graph).find(([, n]) => n?.class_type === 'H3StudioEdit');
+      if (studioEditEntry) {
+        const [, studioEditNode] = studioEditEntry;
+        let nextNodeNum = Math.max(100, ...Object.keys(graph).map((k) => Number(k) || 0)) + 1;
+        spec.refImageComfyNames.slice(1, 9).forEach((fname, idx) => {
+          const refKey = `references.reference_image_${idx + 2}`;
+          if (!fname || studioEditNode.inputs[refKey]) return;
+          const loadId = String(nextNodeNum++);
+          graph[loadId] = {
+            class_type: 'LoadImage',
+            inputs: { image: fname },
+            _meta: { title: `参考图 ${idx + 2} (<Picture ${idx + 2}>)` },
+          };
+          studioEditNode.inputs[refKey] = [loadId, 0];
+        });
+      }
+    }
     if (spec.refAudioComfyName) setMapped(m.refAudio, spec.refAudioComfyName);
 
     if (spec.seed !== undefined && spec.seed !== null && Number.isFinite(Number(spec.seed))) {
@@ -1004,6 +1103,25 @@ export class CustomWorkflowStore {
     if (m.width) setMapped(m.width, width);
     if (m.height) setMapped(m.height, height);
 
+    const rawDuration = spec.duration ?? spec.clipDuration;
+    const durationSec = Number(rawDuration);
+    if (wf.kind === 'video' && Number.isFinite(durationSec) && durationSec > 0) {
+      const lengthTarget = m.length?.nodeId
+        ? m.length
+        : (() => {
+            const hit = Object.entries(graph).find(
+              ([, n]) => /^MiniMaxH3.*Video$/i.test(String(n?.class_type || '')) && typeof n?.inputs?.length === 'number'
+            );
+            return hit ? { nodeId: hit[0], field: 'length' } : null;
+          })();
+      if (lengthTarget) {
+        const targetNode = graph[String(lengthTarget.nodeId)];
+        const isH3Video = /^MiniMaxH3/i.test(String(targetNode?.class_type || ''));
+        const frames = isH3Video ? alignMiniMaxFrames(durationSec) : Math.max(1, Math.round(durationSec * 24));
+        setMapped(lengthTarget, frames);
+      }
+    }
+
     return {
       prompt: graph,
       meta: {
@@ -1012,7 +1130,7 @@ export class CustomWorkflowStore {
         width,
         height,
         steps: Math.round(stepsVal),
-        durationSec: Number(spec.duration || 5),
+        durationSec: Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 5,
         ...(remappedModels.length > 0 ? { remappedModels } : {}),
       },
     };

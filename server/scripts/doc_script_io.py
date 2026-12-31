@@ -19,6 +19,7 @@ sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="repla
 
 HEADER_ALIASES = {
     "shotNumber": ["镜号", "镜头号", "序号", "编号", "场号", "shot", "shot#", "no", "no.", "#", "index"],
+    "location": ["场景", "地点", "location"],
     "arc": ["场次", "阶段", "剧情", "幕", "情绪", "章节", "scene", "arc", "act", "beat"],
     "scale": ["景别", "画幅", "构图", "shot size", "scale", "framing"],
     "camera": ["运镜", "机位", "镜头运动", "推拉摇移", "camera", "movement", "motion"],
@@ -52,17 +53,8 @@ def match_col_key(cell_text):
 
 
 def parse_duration(val, default=5):
-    if val is None:
-        return default
-    if isinstance(val, (int, float)):
-        v = int(round(float(val)))
-        return max(2, min(15, v)) if v > 0 else default
-    s = str(val).strip()
-    m = re.search(r"(\d+(?:\.\d+)?)", s)
-    if m:
-        v = int(round(float(m.group(1))))
-        return max(2, min(15, v)) if v > 0 else default
-    return default
+    m = re.search(r"(\d+(?:\.\d+)?)", str(val or ""))
+    return max(1, round(float(m.group(1)))) if m and float(m.group(1)) > 0 else default
 
 
 def parse_mode(val, idx):
@@ -152,7 +144,7 @@ def extract_shots_from_grid(rows):
 
         shots.append({
             "id": f"shot-{uuid.uuid4().hex[:8]}",
-            "shotNumber": shot_num,
+            "shotNumber": shot_num, "location": get_col("location"), "manualPrompt": bool(get_col("h3Prompt")),
             "arc": arc,
             "scale": scale,
             "camera": camera,
@@ -160,7 +152,7 @@ def extract_shots_from_grid(rows):
             "character": character,
             "recommendedMode": mode,
             "visual": visual,
-            "dialogueAudio": dialogue or "自然环境氛围音",
+            "dialogueAudio": dialogue,
             "h3Prompt": h3_prompt,
         })
 

@@ -71,18 +71,99 @@ export interface LlmConfig {
   updatedAt?: string;
 }
 
+export type MediaApiProtocol =
+  | 'tela'
+  | 'openai_compat'
+  | 'volcengine_ark'
+  | 'kling'
+  | 'dashscope_wan'
+  | 'minimax_hailuo'
+  | 'gemini';
+
+export type MediaApiVideoFormat = 'auto' | 'multipart' | 'json_images' | 'images' | 'legacy_frames';
+export type MediaApiRelayStyle = 'newapi' | 'tokengo';
+
+export interface MediaApiModelEntry {
+  pricePerSecond?: number;
+  resolutions?: string[];
+  modes?: string[];
+  maxReferences?: number;
+  maxVideoReferences?: number;
+  maxAudioReferences?: number;
+  minDurationSec?: number;
+  maxDurationSec?: number;
+  maxDurationByResolution?: Record<string, number>;
+  id: string;
+  label: string;
+}
+
+export interface MediaApiProvider {
+  happyWanFormat?: 'auto' | 'images';
+  videoFormat?: MediaApiVideoFormat;
+  relayStyle?: MediaApiRelayStyle;
+  id: string;
+  name: string;
+  protocol: MediaApiProtocol;
+  enabled: boolean;
+  baseUrl: string;
+  apiKey?: string;
+  secretKey?: string;
+  hasApiKey?: boolean;
+  apiKeyPreview?: string;
+  hasSecretKey?: boolean;
+  secretKeyPreview?: string;
+  clearApiKey?: boolean;
+  clearSecretKey?: boolean;
+  imageModels: MediaApiModelEntry[];
+  videoModels: MediaApiModelEntry[];
+  extraHeaders?: Record<string, string>;
+  updatedAt?: string;
+}
+
+export interface MediaApiPreset {
+  key: string;
+  name: string;
+  protocol: MediaApiProtocol;
+  baseUrl: string;
+  keyHint?: string;
+  optionalApiKey?: boolean;
+  needsSecretKey?: boolean;
+  imageModels: MediaApiModelEntry[];
+  videoModels: MediaApiModelEntry[];
+}
+
+export interface MediaApiProtocolMeta {
+  id: MediaApiProtocol;
+  label: string;
+  desc: string;
+}
+
+export interface MediaApiConfig {
+  concurrency: number;
+  providers: MediaApiProvider[];
+}
+
+export interface QueueConcurrencyStatus {
+  storageWarning?: string;
+  apiMax: number;
+  apiRunning: number;
+  comfyRunning: boolean;
+}
+
 export type VideoGenMode = 't2v' | 'i2v' | 'flf2v' | 'ref2va' | 'controlnet_union' | 'upscale_relayvsr' | 'upscale_seedvr2' | 'upscale_kandinsky';
 export type ImageGenMode = 't2i' | 'edit' | 'upscale_seedvr2' | 'upscale_kandinsky';
 
 export interface ScriptBibleCharacter {
   slot: number;
   name: string;
+  referenceUrl?:string; variants?:{label:string;url:string}[];
   appearanceLock: string;
   anchorPrompt: string;
   voiceHint?: string;
 }
 
 export interface ScriptBibleLocation {
+  referenceUrl?:string;
   name: string;
   lighting: string;
   atmosphere: string;
@@ -120,6 +201,10 @@ export interface StoryboardAuditReport {
 }
 
 export interface ScriptShot {
+  // Missing fields inherit the board settings, including on older projects.
+  render?: {model?:string; aspect?:string; tier?:string};
+  sourceText?:string; sourceLine?:number; estimatedSource?:boolean; suggestion?:boolean; repairNeeded?:boolean;
+  manualPrompt?:boolean; still?:string;
   id: string;
   shotNumber: number;
   arc: string;
@@ -234,6 +319,7 @@ export interface SubtitleEntry {
 }
 
 export interface EditorState {
+  voices?:Record<string,string>;
   projectTitle: string;
   exportResolution: '960x544' | '1280x720' | '1920x1080' | '720x1280';
   fps: number;
@@ -263,13 +349,47 @@ export interface QueueJobResult {
   } | null;
 }
 
+export interface MissingModelItem {
+  filename: string;
+  targetDir: string;
+  role?: string;
+  url?: string | null;
+  mirrorUrl?: string | null;
+  sizeBytes?: number | null;
+  sizeLabel?: string | null;
+  nodeId?: string;
+  nodeType?: string;
+  field?: string;
+  rawRef?: string;
+  modelScopeSearchUrl?: string;
+  huggingFaceSearchUrl?: string;
+}
+
+export interface PresetReadinessEntry {
+  presetId: string;
+  label: string;
+  ready: boolean;
+  missing: MissingModelItem[];
+  totalMissingBytes?: number;
+  totalMissingSizeLabel?: string | null;
+}
+
 export interface QueueJobItem {
+  uncertainOrder?: boolean;
+  stopState?: 'requested' | 'draining' | 'unknown' | 'released';
+  live?: {
+    node?:string; nodeType?:string; phase:string; startedAt:number; updatedAt:number;
+    step?:number; total?:number; firstMs?:number; stepMs?:number; averageMs?:number; samples?:number;
+  };
+  canvasId?: string;
   workload?: string;
-  peakMB?:number;attempts?:number;retryable?:boolean;modelPreset?:string;renderMode?:string;
+  peakMB?:number;attempts?:number;retryable?:boolean;resumeOnly?:boolean;savedParts?:number;downloadReady?:boolean;stageAt?:string;indeterminate?:boolean;needsImageHost?:boolean;modelPreset?:string;renderMode?:string;
+  engineType?: 'comfy' | 'external_api';
   id: string;
   chainId?: string;
   chainIndex?: number;
   chainTotal?: number;
+  projectId?: string;
   nodeId?: string;
   kind: 'video' | 'image';
   title: string;
@@ -284,6 +404,7 @@ export interface QueueJobItem {
   etaErrorSec?: number | null;
   promptId?: string | null;
   error?: string | null;
+  missingModels?: MissingModelItem[];
   result?: QueueJobResult | null;
 }
 
@@ -341,6 +462,11 @@ export interface AdvancedGenParams {
 }
 
 export interface CanvasNode {
+  anchorKind?:'character'|'scene';
+  storySourceUrl?:string;
+  storyPrompt?:string;
+  storyManaged?:boolean;
+  draftShot?:string; scriptOwner?:string; anchorSlot?:number; anchorName?:string; storyboardDraft?:boolean; boardAuto?:boolean;
   shotLink?:{script:string;shot:string}
   trial?:{id:string;axis:string;value:string;origin:string}
   fixedInputs?:Record<string,{url:string;frame?:string}>
@@ -376,7 +502,7 @@ export interface CanvasNode {
   videoMode?: VideoGenMode;
   imageMode?: ImageGenMode;
   aspect?: 'Auto' | '16:9' | '9:16' | '1:1' | '21:9';
-  resolutionTier?: '384P' | '480P' | '544P' | '768P' | '1080P' | '1K' | '2K' | '4K';
+  resolutionTier?: '720P' | '384P' | '480P' | '544P' | '768P' | '1080P' | '1K' | '2K' | '4K';
   clipDuration?: number;
   batchCount?: number;
   nativeAudio?: boolean;
@@ -388,6 +514,7 @@ export interface CanvasNode {
   // Live execution status
   status?: 'idle' | 'queued' | 'running' | 'completed' | 'failed';
   progress?: number;
+  indeterminate?: boolean;
   statusMessage?: string;
   activeJobId?: string | null;
   renderStartedAt?: string | null;
@@ -395,13 +522,16 @@ export interface CanvasNode {
 
   // Decoupled domain data for Script / Director / Editor / Audio
   scriptData?: {
+    inputMode?:string; followVideoDefault?:boolean; videoPreset?:string; frameAspect?:string; tier?:string;
     story: string;
     targetDurationSec: number;
     shotCount: number;
     shots: ScriptShot[];
-    activeView?: 'script' | 'cast' | 'table';
+    activeView?: 'script' | 'cast' | 'table' | 'preview';
     bible?: ScriptBible | null;
     selectedSkillId?: string;
+    h3Context?:boolean;
+    h3MultiShot?:boolean;
     agentHistory?: StoryboardAgentHistoryItem[];
     thinking?: string;
     provider?: string;
@@ -416,6 +546,7 @@ export interface CanvasNode {
 }
 
 export interface CanvasEdge {
+  storyLink?:'h3_context'|'owner'|'reference'|'guide'|'continuation';
   id: string;
   sourceId: string;
   targetId: string;
@@ -432,8 +563,10 @@ export interface NodeGroup {
 }
 
 export interface AssetItem {
+  generation?:Record<string,string|number>;
+  shotTags?:string;
   folder?:string;projectId?:string;
-  recipeId?:string; outputNode?:string;
+  recipeId?:string; outputNode?:string; sourceNodeId?:string; sourceCanvasId?:string;
   id: string;
   name: string;
   type: 'image' | 'video' | 'audio';
@@ -445,6 +578,10 @@ export interface AssetItem {
   resolution?: string;
   hasAudio?: boolean;
   peaks?: number[];
+  sampleRate?: number;
+  channels?: number;
+  audioSampleRate?: number;
+  audioChannels?: number;
   saved?: boolean;
   projectName?: string;
   createdAt: string;
@@ -484,6 +621,7 @@ export interface AutosaveSettings {
 }
 
 export interface AutosaveSnapshotItem {
+  pages?:{name:string;count:number;cover?:string;video?:boolean}[];
   filename: string;
   createdAt: string;
   reason: 'auto' | 'manual';
@@ -518,6 +656,7 @@ export interface McpServerItem {
 
 export interface HardwareInfo {
   gpu: {
+    comfyMemory?:{pid:number; dedicatedMB:number; sharedMB:number; sampledAt:number};
     detected?: boolean;
     name: string;
     vramTotalMB: number;
@@ -536,6 +675,7 @@ export interface HardwareInfo {
   localVlm?: {
     model: string;
     downloaded: boolean;
+    downloading?: boolean;
     workerAlive: boolean;
     loadedInVram: boolean;
   };
@@ -618,6 +758,7 @@ export interface ComfyStatus {
     totalPrimaryModels?: number;
     supportedNodes: Record<string, boolean>;
   };
+  presetReadiness?: Record<string, PresetReadinessEntry>;
 }
 
 export interface CustomWorkflowFieldMap {
@@ -675,6 +816,9 @@ export interface CustomWorkflowItem {
 }
 
 export interface WorkflowDepsReport {
+  verified?:boolean;
+  uncheckedNodes?:string[];
+  uncertainModels?:string[];
   comfyConnected: boolean;
   isLocal: boolean;
   canInstallLocally: boolean;
@@ -691,6 +835,7 @@ export interface WorkflowDepsReport {
   missingModels: Array<{
     filename: string;
     rawRef: string;
+    sha256?:string;
     targetDir: string;
     url?: string | null;
     sizeBytes?: number | null;

@@ -45,8 +45,10 @@ export function retryTransient(q, job, err, submitted) {
   job.progress = 0;
   job.startedAt = null;
   job.message = '引擎连接中断，' + seconds + ' 秒后重试 ' + job.attempts + '/' + q.retryLimit;
+  q.waitingRetryJob = job.id;
   q.waitingRetry = setTimeout(() => {
     q.waitingRetry = null;
+    q.waitingRetryJob = null;
     q.pump();
   }, seconds * 1000).unref();
   q.saveState();
@@ -88,6 +90,7 @@ export function queuePolicy(post, q, bridge, execute = power) {
   q.disarm = () => {
     if (plan) stop('队列改变，已取消电源操作');
   };
+  q.hasPowerPlan = () => !!plan;
   async function check() {
     const p = plan;
     if (!p || p.busy) return;

@@ -1,12 +1,18 @@
+import { AdvancedOptions } from './AdvancedOptions';
+import {useAssetFilters} from './AssetParameters'
+import { openHub } from '../services/workflowHub';
+import { videoLimit, videoSeconds } from '../data/videoDuration';
 import {trialId} from './StudioV2';
+import { downloadLink, downloadJSON } from '../services/downloads';
 import { previewUrl } from './PreviewTile';
 import { AssetTools, LocalTools, Portable } from './LibraryV2';
 import { Diff, Trials, ContextPanel } from './StudioV2';
 import { suggestShotBindings } from '../projectContext';
 import { api } from '../services/api';
 import { useEffect, useState } from 'react';
-import { useStudioStore as useS } from '../store/studioStore';
-import type { CanvasNode as N, CanvasTabPage } from '../types/canvas';
+import { useStudioStore as useS,assertSameNode } from '../store/studioStore';
+import type { CanvasNode as N } from '../types/canvas';
+import { deletedCanvases } from '../store/canvasTrash';
 import { ModelIndex } from './LocalStudio';
 import './desk.css';
 const tabs = ['搜索', '节点', '分镜', '资产', '本地', '项目'];
@@ -94,7 +100,7 @@ function Trash({ kind }: { kind: 'projects' | 'assets' }) {
   return (
     <details>
       <summary>
-        {kind === 'assets' ? '资产回收站 · 最多 500 条' : '项目回收站 · 最多 10 个'}　({list.length})
+        {kind === 'assets' ? '资产回收站 · 最多 500 条' : '项目回收站'}　({list.length})
       </summary>
       <p>{error}</p>
       {list.map((x) => (
@@ -203,10 +209,11 @@ function Panel({ tab, set }: { tab: string; set: (s: string) => void }) {
   };
   const presetKey = 'desk.presets.' + n?.kind;
   const presets = read<Record<string, Partial<N>>>(presetKey, {});
-  const trashKey = 'trash:' + s.projectId,
-    trash = read<CanvasTabPage[]>(trashKey, []);
+  const trash = deletedCanvases(s.projectId);
   const media = s.nodes.filter((x) => ['image', 'video'].includes(x.kind));
-  const videos = media.filter((x) => x.kind === 'video');
+  const videos = media.filter((x) => x.kind === 'video').map(x => ({
+    ...x, clipDuration: videoSeconds(x.clipDuration, videoLimit(x.modelPreset, s.mediaApiConfig, x.resolutionTier)),
+  }));
   const done = videos.filter((x) => x.mediaUrl);
   const jobs = s.queueJobs,
     times = jobs
@@ -215,7 +222,8 @@ function Panel({ tab, set }: { tab: string; set: (s: string) => void }) {
       .sort((x, y) => x - y);
   const [folder, openFolder] = useState(''),
     [selected, mark] = useState<string[]>([]);
-  const assets = s.assets
+  const params=useAssetFilters(s.assets);
+  const assets = params.list
     .filter((i) => !folder || i.folder === folder || i.folder?.startsWith(folder + '/'))
     .filter(
       (i) =>
@@ -341,19 +349,27 @@ function Panel({ tab, set }: { tab: string; set: (s: string) => void }) {
           {tab === '搜索' && (
             <>
               <nav>
-                {['工作流', '素材广场', '资产库', '快照', '适应画布'].map(
-                  (t, i) =>
-                    matches(t) && (
+                {[
+                  { label: '本地工作台 · 工作流检查 / 体检', keywords: '本地工作台 工作流检查 体检 缺失插件 简易节点 comfyui', run: () => openHub({ page: 'workflow' }) },
+                  { label: '本地工作台 · 模型下载中心', keywords: '模型下载 hf-mirror civitai 断点续传 权重', run: () => openHub({ page: 'models' }) },
+                  { label: '本地工作台 · 环境快照与核心回滚', keywords: '环境快照 comfyui 核心回滚 插件备份 python', run: () => openHub({ page: 'snapshots' }) },
+                  { label: '本地工作台 · 环境设置 / 镜像测速 / 加速组件', keywords: '环境设置 整合包 共享模型 镜像测速 加速组件 sageattention', run: () => openHub({ page: 'engine' }) },
+                  { label: '自定义工作流列表', keywords: '工作流 自定义 json', run: () => s.setSidebarTab('workflows') },
+                  { label: '素材广场', keywords: '素材广场 风格 构图', run: () => s.setSidebarTab('plaza') },
+                  { label: '资产库', keywords: '资产库 历史 素材', run: () => s.setSidebarTab('assets') },
+                  { label: '工程快照（备份当前画布与分镜）', keywords: '工程快照 项目快照 自动保存 备份画布', run: () => void s.triggerAutosaveSnapshot('manual') },
+                  { label: '适应画布视图', keywords: '适应画布 居中', run: () => s.fitView(innerWidth, innerHeight) },
+                ].map(
+                  (item) =>
+                    matches(item.label, item.keywords) && (
                       <button
-                        key={t}
+                        key={item.label}
                         onClick={() => {
                           close();
-                          if (i < 3) s.setSidebarTab((['workflows', 'plaza', 'assets'] as const)[i]);
-                          else if (i === 3) void s.triggerAutosaveSnapshot('manual');
-                          else s.fitView(innerWidth, innerHeight);
+                          item.run();
                         }}
                       >
-                        {t}
+                        {item.label}
                       </button>
                     ),
                 )}
@@ -607,6 +623,7 @@ function Panel({ tab, set }: { tab: string; set: (s: string) => void }) {
                         if (!f || !f.type.startsWith(n.kind + '/')) return;
                         try {
                           const { asset } = await api.uploadFile(f, s.projectName);
+                          assertSameNode(n);
                           patch(n, {
                             mediaUrl: asset.url,
                             lastFrameUrl: undefined,
@@ -626,7 +643,7 @@ function Panel({ tab, set }: { tab: string; set: (s: string) => void }) {
                     />
                   </label>
                 )}
-                <h3>个人参数预设</h3>
+<AdvancedOptions area="node-presets" label="节点预设" summary="个人参数预设">
                 <input placeholder="输入预设名" value={label} onChange={(e) => name(e.target.value)} />
                 <button
                   disabled={!label.trim()}
@@ -687,15 +704,17 @@ function Panel({ tab, set }: { tab: string; set: (s: string) => void }) {
                     </button>
                   </span>
                 ))}
+</AdvancedOptions>
                 {['image', 'video'].includes(n.kind) && (
                   <>
-                    <h3>参数矩阵 · 同一种子，生成独立测试节点</h3>
+<AdvancedOptions area="node-matrix" label="参数矩阵" summary="参数矩阵 · 对比步数与 CFG">
                     <p>适用于读取步数和 CFG 的工作流。测试项覆盖首个可编辑的步数、CFG 与种子。不会自动提交，可一次撤销。</p>
                     步数
                     <input value={a} onChange={(e) => setA(e.target.value)} />
                     CFG
                     <input value={b} onChange={(e) => setB(e.target.value)} />
                     <button onClick={() => matrix(n)}>铺到画布</button>
+</AdvancedOptions>
                   </>
                 )}
               </>
@@ -728,13 +747,16 @@ function Panel({ tab, set }: { tab: string; set: (s: string) => void }) {
                         秒数
                         <input
                           type="number"
-                          min={3}
-                          max={15}
+                          min={1}
+                          max={videoLimit(x.modelPreset, s.mediaApiConfig, x.resolutionTier)}
+                          key={x.modelPreset + ":" + x.clipDuration}
                           disabled={x.lockedContent}
                           defaultValue={x.clipDuration}
                           onBlur={(e) => {
-                            if (e.target.validity.valid && +e.target.value)
-                              patch(x, { clipDuration: +e.target.value });
+                            const seconds = e.target.value === '' ? x.clipDuration || 5 :
+                              videoSeconds(+e.target.value, videoLimit(x.modelPreset, s.mediaApiConfig, x.resolutionTier));
+                            e.target.value = String(seconds);
+                            if (seconds !== x.clipDuration) patch(x, { clipDuration: seconds });
                           }}
                         />
                       </label>
@@ -796,14 +818,11 @@ function Panel({ tab, set }: { tab: string; set: (s: string) => void }) {
                   {s.groups.map((g) => (
                     <article key={g.id}>
                       <input
+                        key={g.title}
                         defaultValue={g.title}
                         onBlur={(e) => {
-                          s.pushHistory();
-                          useS.setState({
-                            groups: s.groups.map((t) =>
-                              t.id === g.id ? { ...t, title: e.target.value || g.title } : t,
-                            ),
-                          });
+                          e.currentTarget.value = e.currentTarget.value.trim() || g.title;
+                          s.renameGroup(g.id, e.currentTarget.value);
                         }}
                       />
                       <button onClick={() => focus(g.nodeIds[0])}>定位 · {g.nodeIds.length}</button>
@@ -826,7 +845,23 @@ function Panel({ tab, set }: { tab: string; set: (s: string) => void }) {
                   </button>
                 ))}
               </nav>
+              {params.controls}
               <AssetTools {...{ assets, folder, openFolder, selected, mark }} />
+              {!assets.length && (q || filter !== '全部' || folder || params.active) && (
+                <p>
+                  当前筛选条件下没有匹配的资产{' '}
+                  <button
+                    onClick={() => {
+                      search('');
+                      choose('全部');
+                      openFolder('');
+                      params.reset();
+                    }}
+                  >
+                    清除筛选条件
+                  </button>
+                </p>
+              )}
               <div className="tiles">
                 {assets.map((x) => {
                   const used = all.filter(({ node: t }) =>
@@ -911,14 +946,48 @@ function Panel({ tab, set }: { tab: string; set: (s: string) => void }) {
                     ' 条样本'
                   : '正在收集耗时数据'}
               </p>
-              <button
-                onClick={() => {
-                  s.setSidebarTab('workflows');
-                  close();
-                }}
-              >
-                工作流与依赖检查
-              </button>
+              <div className="my-2 flex flex-wrap gap-2">
+                <button
+                  onClick={() => {
+                    close();
+                    openHub({ page: 'workflow' });
+                  }}
+                >
+                  工作流检查 / 自动体检
+                </button>
+                <button
+                  onClick={() => {
+                    close();
+                    openHub({ page: 'models' });
+                  }}
+                >
+                  模型下载中心
+                </button>
+                <button
+                  onClick={() => {
+                    close();
+                    openHub({ page: 'snapshots' });
+                  }}
+                >
+                  环境快照与回滚
+                </button>
+                <button
+                  onClick={() => {
+                    close();
+                    openHub({ page: 'engine' });
+                  }}
+                >
+                  环境设置（整合包 / 镜像 / 加速）
+                </button>
+                <button
+                  onClick={() => {
+                    s.setSidebarTab('workflows');
+                    close();
+                  }}
+                >
+                  自定义工作流抽屉
+                </button>
+              </div>
               <LocalTools />
               <ModelIndex />
               <label>
@@ -1016,7 +1085,7 @@ function Panel({ tab, set }: { tab: string; set: (s: string) => void }) {
                     confirm('此归档也包含其他项目的资产库记录及媒体，请仅用于个人备份。') &&
                     (await s.saveToServer(true))
                   )
-                    window.location.assign('/api/backup/export-zip');
+                    downloadLink('/api/backup/export-zip');
                 }}
               >
                 当前工程与全库资产 ZIP
@@ -1024,8 +1093,7 @@ function Panel({ tab, set }: { tab: string; set: (s: string) => void }) {
               <button onClick={() => s.triggerAutosaveSnapshot('manual')}>保存项目快照</button>
               <button
                 onClick={() => {
-                  const link = document.createElement('a');
-                  link.href = URL.createObjectURL(
+                  downloadJSON(s.projectName + '.json',
                     new Blob(
                       [
                         JSON.stringify({
@@ -1038,26 +1106,21 @@ function Panel({ tab, set }: { tab: string; set: (s: string) => void }) {
                       { type: 'application/json' },
                     ),
                   );
-                  link.download = s.projectName + '.json';
-                  link.click();
-                  setTimeout(() => URL.revokeObjectURL(link.href), 2000);
                 }}
               >
                 导出画布 JSON（不含媒体）
               </button>
               <Trash kind="projects" />
-              <h3>画布回收站 · 当前浏览器最近 10 张</h3>
+              <h3>画布回收站 · 本机记录</h3>
               {trash.map((c, i) => (
                 <button
                   key={i}
-                  disabled={pages.some((p) => p.id === c.id)}
-                  onClick={() => {
-                    useS.setState({ canvases: [...pages, c], saveStatus: 'unsaved' });
-                    save(
-                      trashKey,
-                      trash.filter((t) => t !== c),
-                    );
-                    tick();
+                  onClick={async () => {
+                    try {
+                      const name = await s.restoreCanvas(s.projectId, c);
+                      s.pushToast('已恢复「' + name + '」', 'success');
+                      tick();
+                    } catch (err) { s.pushToast((err as Error).message, 'error'); }
                   }}
                 >
                   恢复 {c.name}

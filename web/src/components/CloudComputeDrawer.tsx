@@ -1,3 +1,4 @@
+import { AdvancedOptions } from './AdvancedOptions';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Cloud,
@@ -74,6 +75,7 @@ interface FormState {
   url: string;
   authType: 'none' | 'bearer' | 'basic' | 'header';
   authToken: string;
+  hasAuth?: boolean;
   customHeaderName: string;
 }
 
@@ -304,7 +306,7 @@ export const CloudComputeDrawer: React.FC = () => {
       }
       const freeG = res.vramFreeMB ? (res.vramFreeMB / 1024).toFixed(1) : null;
       pushToast(
-        `已释放${isCloudMode ? '云端' : '本地'}显存与模型缓存${freeG ? `（当前可用 ${freeG}G）` : ''}`,
+        `已请求${isCloudMode ? '云端' : '本地'}引擎释放显存与模型缓存${freeG ? `（当前可用 ${freeG}G）` : ''}`,
         'success'
       );
     } catch (err) {
@@ -335,7 +337,8 @@ export const CloudComputeDrawer: React.FC = () => {
       provider: p.provider || 'custom',
       url: p.url,
       authType: p.authType || 'none',
-      authToken: p.authToken || '',
+      authToken: '',
+      hasAuth: p.hasAuth,
       customHeaderName: p.customHeaderName || 'X-API-Key',
     });
   };
@@ -349,6 +352,7 @@ export const CloudComputeDrawer: React.FC = () => {
     setTestResult(null);
     try {
       const res = await api.testComfyEndpoint({
+        id: form.id,
         url: form.url.trim(),
         authType: form.authType,
         authToken: form.authToken,
@@ -733,11 +737,12 @@ export const CloudComputeDrawer: React.FC = () => {
               />
             </div>
 
+<AdvancedOptions area="cloud-auth" label="云端连接" summary={form.authType === 'none' ? '需要密码或密钥时，在这里设置' : '已选验证方式 · ' + ({header:'自定义请求头',basic:'用户名和密码',bearer:'Bearer Token'})[form.authType]} active={form.authType !== 'none'}>
             {/* Optional Auth */}
             <div className="rounded-xl border border-white/[0.07] bg-white/[0.02] p-2 space-y-2">
               <div className="flex items-center justify-between">
                 <span className="flex items-center gap-1 text-[10.5px] text-zinc-300">
-                  <KeyRound className="h-3 w-3 text-zinc-400" /> 访问鉴权（多数平台留空即可）
+                  <KeyRound className="h-3 w-3 text-zinc-400" /> 连接验证
                 </span>
                 <select
                   value={form.authType}
@@ -768,12 +773,14 @@ export const CloudComputeDrawer: React.FC = () => {
                   value={form.authToken}
                   onChange={(e) => setForm({ ...form, authToken: e.target.value })}
                   placeholder={
+                    form.hasAuth ? '留空保留原验证信息，换地址需重新填写' :
                     form.authType === 'basic' ? '输入 用户名:密码' : '输入鉴权 Token / 密钥'
                   }
                   className="w-full rounded-lg border border-white/[0.08] bg-black/40 px-2 py-1 text-[11px] text-zinc-200 outline-none select-text"
                 />
               )}
             </div>
+</AdvancedOptions>
 
             {/* Live Test Result Banner */}
             {testResult && (

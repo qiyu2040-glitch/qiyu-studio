@@ -88,7 +88,15 @@ function scanModelDir(subDir) {
   return results;
 }
 
-export async function getHardwareTelemetry() {
+// Multiple tabs can poll in the same event loop turn. Only share an active
+// sample, never a previous result (e.g. before/after a manual VRAM release).
+let collecting;
+export function getHardwareTelemetry() {
+  if (!collecting) collecting = sampleHardware().finally(() => { collecting = null; });
+  return collecting;
+}
+
+async function sampleHardware() {
   let gpu = {
     detected: false,
     name: '',
@@ -105,7 +113,7 @@ export async function getHardwareTelemetry() {
     const { stdout } = await execFileAsync('nvidia-smi', [
       '--query-gpu=name,memory.total,memory.used,memory.free,utilization.gpu,temperature.gpu,driver_version,compute_cap',
       '--format=csv,noheader,nounits',
-    ], { timeout: 4000 });
+    ], { timeout: 4000, windowsHide: true });
     const line = stdout.trim().split(/\r?\n/)[0];
     if (line) {
       const [name, total, used, free, util, temp, driver, cap] = line.split(',').map((s) => s.trim());

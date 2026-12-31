@@ -1,3 +1,4 @@
+import { downloadJSON } from '../services/downloads';
 import { previewUrl } from './PreviewTile';
 import { useEffect, useState } from 'react';
 import { useStudioStore as useS } from '../store/studioStore';
@@ -254,8 +255,7 @@ export function Trials({ node }: { node: N }) {
             </button>
             <button
               onClick={() => {
-                const a = document.createElement('a');
-                a.href = URL.createObjectURL(
+                downloadJSON('参数对比.json',
                   new Blob([
                     JSON.stringify(
                       trials.map((x) => ({
@@ -271,9 +271,6 @@ export function Trials({ node }: { node: N }) {
                     ),
                   ]),
                 );
-                a.download = '参数对比.json';
-                a.click();
-                setTimeout(() => URL.revokeObjectURL(a.href), 2000);
               }}
             >
               导出结果表

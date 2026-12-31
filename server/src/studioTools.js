@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { installDownloadRoutes } from './downloads.js';
 import fs from 'node:fs';
 import express from 'express';
 import { callConfiguredLLM } from './scriptEngine.js';
@@ -84,28 +85,7 @@ export function studioTools(app, store, bridge, queue) {
       res.status(400).json({ error: e.message });
     }
   });
-  app.post('/api/local-download', (req, res) => {
-    try {
-      if (!settings.downloads) return res.json({ browser: true });
-      const { url, name } = req.body;
-      if (!/^\/(media|exports)\/[^/\\]+$/.test(url)) throw Error('无效文件');
-      const src = store.resolveMediaPath(url);
-      if (!src || !fs.statSync(src).isFile()) throw Error('源文件不存在');
-      const ext = path.extname(src),
-        base =
-          path
-            .parse(name || src)
-            .name.replace(/[<>:"/\\|?*]/g, '_')
-            .slice(0, 120) || 'Qiyu';
-      let dest = path.join(settings.downloads, base + ext);
-      for (let i = 1; fs.existsSync(dest); i++)
-        dest = path.join(settings.downloads, base + ' (' + i + ')' + ext);
-      fs.copyFileSync(src, dest, fs.constants.COPYFILE_EXCL);
-      res.json({ dest });
-    } catch (e) {
-      res.status(400).json({ error: e.message });
-    }
-  });
+  installDownloadRoutes(app, store, () => settings.downloads);
   app.post('/api/custom-workflows/ai-model', async (req, res) => {
     try {
       const filename = path.basename(req.body.filename);

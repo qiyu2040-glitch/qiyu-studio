@@ -83,19 +83,32 @@ video:-webkit-full-screen {
   }
 }
 
-/* Animated dash for active generating edge */
+/* Travel one whole dash + gap per loop so the pattern joins without a jump. */
 @keyframes edgeFlow {
-  from {
-    stroke-dashoffset: 32;
-  }
-  to {
-    stroke-dashoffset: 0;
-  }
+  from { stroke-dashoffset: 0; }
+  to { stroke-dashoffset: calc(-2 * var(--flow-dash)); }
 }
 
 .edge-flow-active {
-  stroke-dasharray: 6 6;
-  animation: edgeFlow 0.9s linear infinite;
+  stroke-dasharray: var(--flow-dash) var(--flow-dash);
+  animation: edgeFlow 360ms linear infinite;
+}
+
+/* Both strokes share the same normalized path. Loop while either endpoint is selected. */
+.wire-input-pulse {
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .wire-input-pulse {
+    animation: wire-input-gather 2.35s linear infinite;
+  }
+}
+
+@keyframes wire-input-gather {
+  0%       { stroke-dashoffset: 8; opacity: 0; }
+  8%, 76%  { opacity: 1; }
+  86%, 100% { stroke-dashoffset: -100; opacity: 0; }
 }
 
 .libtv-glass {
@@ -108,3 +121,18 @@ video:-webkit-full-screen {
 
 [data-asset-select]::after{content:attr(data-asset-select);position:absolute;top:5px;left:5px;background:#18181b;color:white;border-radius:50%;width:22px;height:22px;text-align:center;z-index:4}
 [data-asset-select][aria-selected=true]{outline:2px solid #38bdf8}
+
+/* Inline disclosure for optional controls, including denser panels with their own button rules. */
+button.qiyu-advanced-toggle {
+  display:inline-flex; flex:none; align-items:center; justify-content:center; gap:4px;
+  min-height:27px; padding:3px 8px; border:1px solid rgb(255 255 255 / .11);
+  border-radius:8px; background:rgb(255 255 255 / .04); color:#d4d4d8;
+  font:inherit; font-size:12px; line-height:18px; white-space:nowrap; cursor:pointer;
+  transition:color .16s, background .16s, border-color .16s;
+}
+button.qiyu-advanced-toggle:hover, button.qiyu-advanced-toggle[aria-expanded=true] {
+  color:#9ce5ff; background:rgb(56 189 248 / .1); border-color:rgb(56 189 248 / .28);
+}
+button.qiyu-advanced-toggle:focus-visible { outline:2px solid #38bdf8; outline-offset:2px; }
+button.qiyu-advanced-toggle[aria-expanded=true] svg { transform:rotate(180deg); }
+[data-advanced-area] > [hidden] { display:none; }

@@ -1,7 +1,12 @@
+import {taskPercent} from './RenderDetails';
+import {storyVram} from '../data/storyVram';
+import {storyboardInput} from '../data/storyRefs';
 import {Gallery} from './Gallery'
 import { generationSettings, composeStudioPrompt } from '../data/presets';
 import { WorkflowPicker } from './WorkflowPicker';
 import { PlazaPreview } from './PlazaPreview';
+import {shotTags} from '../data/shotTags';
+import { qutuNotice, qutuVideo, qutuKling, klingReferenceNotice, videoMinimum, modelInfo, videoPolicy, videoSeconds, durationChoices, isCompatVideoPreset } from '../data/videoDuration';
 import {ExpressionPicker} from './StudioExtras';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -39,19 +44,22 @@ import {
   Square,
   GripVertical,
   LocateFixed,
+  Zap,
+  Download,
+  AlertTriangle,
 } from 'lucide-react';
-import type { CanvasNode, ImageGenMode, PresetSelection, VideoGenMode } from '../types/canvas';
+import type { CanvasNode, ImageGenMode, MissingModelItem, PresetSelection, VideoGenMode } from '../types/canvas';
 import {
   VIDEO_PRESET_CATEGORIES,
   IMAGE_PRESET_CATEGORIES,
-  VIDEO_MODEL_PRESETS,
-  IMAGE_MODEL_PRESETS,
   PROMPT_TEMPLATES,
   resolvePresetPromptTokens,
   stripPresetTokenFromPrompt,
 } from '../data/presets';
-import { useStudioStore, setNodesSubmitting } from '../store/studioStore';
+import { useStudioStore, beginSubmission, canSubmitFrom, assertSameNode } from '../store/studioStore';
+import {modelItems} from '../data/modelDefaults';
 import { api } from '../services/api';
+import { formatBytesShort, hub, openHub, queueMissingModelDownloads } from '../services/workflowHub';
 import { formatElapsedClock } from '../utils/timeFormat';
 import { PromptRichEditor, type PromptRichEditorHandle } from './PromptRichEditor';
 
@@ -76,19 +84,12 @@ function estimateLocalVram(node: CanvasNode) {
   if (node.kind === 'image') {
     if (node.modelPreset === 'moss-sft-int8') return node.resolutionTier === '4K' ? '16.8' : node.resolutionTier === '2K' ? '10.6' : '8.8';
     if (node.modelPreset === 'moss-sft-bf16' || node.modelPreset === 'moss-sft-bf16-hq') return node.resolutionTier === '4K' ? '21.4' : node.resolutionTier === '2K' ? '14.2' : '12.6';
+    if (node.modelPreset === 'qwen-image') return node.resolutionTier === '4K' ? '22.0' : node.resolutionTier === '2K' ? '16.5' : '13.8';
+    if (node.modelPreset === 'z-image') return node.resolutionTier === '4K' ? '18.8' : node.resolutionTier === '2K' ? '13.6' : '10.4';
+    if (node.modelPreset === 'anima') return node.resolutionTier === '4K' ? '14.5' : node.resolutionTier === '2K' ? '9.2' : '6.8';
     return node.resolutionTier === '4K' ? '21.8' : node.resolutionTier === '2K' ? '14.2' : '11.8';
   }
-  let base = 11.4;
-  if (node.resolutionTier === '384P') base = 10.6;
-  else if (node.resolutionTier === '480P') base = 12.1;
-  else if (node.resolutionTier === '544P') base = 13.0;
-  else if (node.resolutionTier === '768P') base = 14.9;
-  else if (node.resolutionTier === '1080P') base = 21.5;
-  if (node.modelPreset === 'h3-cinema-pro' || node.modelPreset === 'h3-fl2va-quality20') base += 0.4;
-  if ((node.clipDuration || 5) >= 10) base += 0.7;
-  if (node.videoMode === 'ref2va') base += 0.4;
-  if (node.advanced?.latentUpscale) base += 0.6;
-  return (node.resolutionTier === '1080P' ? Math.min(28.0, base) : Math.min(15.6, base)).toFixed(1);
+  return storyVram(node);
 }
 
 const CONSOLE_POS_STORAGE_KEY = 'libtv_console_manual_pos_v1';
@@ -136,6 +137,8 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
   const activeSidebarTab = useStudioStore((s) => s.activeSidebarTab);
   const setSidebarTab = useStudioStore((s) => s.setSidebarTab);
   const customWorkflows = useStudioStore((s) => s.customWorkflows);
+  const mediaApiConfig = useStudioStore((s) => s.mediaApiConfig);
+  const queueConcurrency = useStudioStore((s) => s.queueConcurrency);
   const queueJobs = useStudioStore((s) => s.queueJobs);
   const setHardwareModalOpen = useStudioStore((s) => s.setHardwareModalOpen);
 
@@ -169,14 +172,12 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
 
   const consoleRef = useRef<HTMLDivElement>(null);
 
+  const projectId = useStudioStore(s=>s.projectId);
+  const canvasId = useStudioStore(s=>s.activeCanvasId);
   const matchingActiveJob = useMemo(
-    () =>
-      queueJobs.find(
-        (j) =>
-          (node.activeJobId && j.id === node.activeJobId) ||
-          (j.nodeId === node.id && (j.status === 'running' || j.status === 'queued'))
-      ) || null,
-    [queueJobs, node.activeJobId, node.id]
+    () => node.activeJobId && queueJobs.find(j=>j.id===node.activeJobId &&
+      (!j.projectId||j.projectId===projectId) && (!j.canvasId||j.canvasId===canvasId) && (!j.nodeId||j.nodeId===node.id)) || null,
+    [queueJobs, node.activeJobId, node.id, projectId, canvasId]
   );
   const effectiveStartedAt = node.renderStartedAt || matchingActiveJob?.startedAt || null;
 
@@ -266,28 +267,146 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
   };
 
   const isVideo = node.kind === 'video';
+  const durationPolicy = videoPolicy(node.modelPreset, mediaApiConfig, node.resolutionTier);
+  const isUpscaleMode=!!(isVideo?node.videoMode:node.imageMode)?.startsWith('upscale_');
+  const caps=isUpscaleMode?undefined:modelInfo(node.modelPreset,mediaApiConfig);
+  const displayResolution = isVideo && caps?.resolutions?.length && !caps.resolutions.includes(node.resolutionTier || '')
+    ? caps.resolutions[0] : node.resolutionTier || (isVideo ? '544P' : '1K');
+  const directKling = !isUpscaleMode && isVideo && qutuKling(node.modelPreset, mediaApiConfig);
+  const isQutu=!isUpscaleMode&&isVideo&&qutuVideo(node.modelPreset,mediaApiConfig);
+  const minSeconds=isVideo?videoMinimum(node.modelPreset,mediaApiConfig):1;
+  const maxSeconds = durationPolicy.limit;
+  const clipSeconds = Math.max(minSeconds,videoSeconds(node.clipDuration, maxSeconds));
+  const linkedShot=node.shotLink&&isVideo&&!node.lockedContent&&!isUpscaleMode
+    ?nodes.find(n=>n.id===node.shotLink?.script)?.scriptData?.shots.find(s=>s.id===node.shotLink?.shot):undefined;
+  const durationConflict=linkedShot&&linkedShot.duration!==clipSeconds;
+  const setSeconds = (value: number) => updateNode(node.id, { clipDuration: Math.max(minSeconds,videoSeconds(value, maxSeconds)) });
   const categories = isVideo ? VIDEO_PRESET_CATEGORIES : IMAGE_PRESET_CATEGORIES;
-  const builtinModelList = isVideo ? VIDEO_MODEL_PRESETS : IMAGE_MODEL_PRESETS;
-  const customModelList = useMemo(
-    () =>
-      customWorkflows
-        .filter((w) => w.kind === (isVideo ? 'video' : 'image'))
-        .map((w) => ({
-          id: w.presetId,
-          label: w.label,
-          tag: w.tag || '自定义',
-          steps: w.defaultSteps || 20,
-          desc: w.desc || `自定义 ComfyUI 工作流（${w.nodeCount} 节点）`,
-          isCustom: true,
-        })),
-    [customWorkflows, isVideo]
-  );
-  const modelList = useMemo(
-    () => [...builtinModelList.map((m) => ({ ...m, isCustom: false })), ...customModelList],
-    [builtinModelList, customModelList]
-  );
+  const modelList=useMemo(()=>modelItems(isVideo?'video':'image',customWorkflows,mediaApiConfig),
+    [isVideo,customWorkflows,mediaApiConfig]);
   const activeModel = modelList.find((m) => m.id === node.modelPreset) ||
-    (node.modelPreset?.startsWith('custom:') ? {...modelList[0],id:node.modelPreset,label:'工作流缺失 · 请重新选择'} : modelList[0]);
+    (node.modelPreset?.startsWith('api:')
+      ? { ...modelList[0], id: node.modelPreset, label: '商业 API 未启用 · 请检查', isCustom: false, isApi: true }
+      : node.modelPreset?.startsWith('custom:')
+        ? { ...modelList[0], id: node.modelPreset, label: '工作流缺失 · 请重新选择', isCustom: true, isApi: false }
+        : modelList[0]);
+  const isApiModel = !isUpscaleMode && Boolean(activeModel?.isApi || node.modelPreset?.startsWith('api:'));
+
+  // Missing local weights detection (built-in official engines via live ComfyUI presetReadiness,
+  // or custom workflows via latest failed preflight job)
+  const latestFailedJobForNode = useMemo(() => {
+    for (let i = queueJobs.length - 1; i >= 0; i--) {
+      const j = queueJobs[i];
+      if (j.nodeId === node.id && (!j.projectId || j.projectId === projectId)) {
+        return j.status === 'failed' ? j : null;
+      }
+    }
+    return null;
+  }, [queueJobs, node.id, projectId]);
+
+  const missingWeightsForNode: MissingModelItem[] = useMemo(() => {
+    if (isApiModel || isUpscaleMode || !comfy.connected || comfy.mode === 'cloud') return [];
+    if (!activeModel?.isCustom && node.modelPreset) {
+      const rd = comfy.presetReadiness?.[node.modelPreset];
+      if (rd && !rd.ready && rd.missing.length > 0) return rd.missing;
+    }
+    if (node.status === 'failed' && latestFailedJobForNode?.missingModels?.length) {
+      return latestFailedJobForNode.missingModels;
+    }
+    return [];
+  }, [
+    isApiModel,
+    isUpscaleMode,
+    comfy.connected,
+    comfy.mode,
+    comfy.presetReadiness,
+    activeModel?.isCustom,
+    node.modelPreset,
+    node.status,
+    latestFailedJobForNode,
+  ]);
+
+  const [dlPreferMirror, setDlPreferMirror] = useState(true);
+  const [dlSubmitting, setDlSubmitting] = useState(false);
+  const [modelDlJobs, setModelDlJobs] = useState<any[]>([]);
+  const [trackingDl, setTrackingDl] = useState(false);
+
+  const missingNamesKey = useMemo(
+    () => missingWeightsForNode.map((m) => m.filename.toLowerCase()).sort().join('|'),
+    [missingWeightsForNode],
+  );
+
+  useEffect(() => {
+    if (!missingNamesKey) {
+      setTrackingDl(false);
+      setModelDlJobs([]);
+      return;
+    }
+    let alive = true;
+    const missingSet = new Set(missingNamesKey.split('|').filter(Boolean));
+    const syncDownloads = async () => {
+      try {
+        const res = await hub<{ jobs: any[] }>('downloads');
+        if (!alive) return;
+        const matched = (res.jobs || []).filter((j) => missingSet.has(String(j.filename || '').toLowerCase()));
+        setModelDlJobs(matched);
+        const anyActive = matched.some((j) => ['running', 'waiting', 'pausing'].includes(j.status));
+        if (anyActive) {
+          setTrackingDl(true);
+        } else if (trackingDl) {
+          setTrackingDl(false);
+          if (matched.some((j) => j.status === 'done')) {
+            await useStudioStore.getState().refreshComfy();
+          }
+        }
+      } catch {
+        // ignore transient poll errors
+      }
+    };
+    void syncDownloads();
+    if (!trackingDl) return () => { alive = false; };
+    const timer = window.setInterval(() => { void syncDownloads(); }, 1300);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [missingNamesKey, trackingDl]);
+
+  const activeMissingDlJob = useMemo(
+    () => modelDlJobs.find((j) => ['running', 'waiting', 'pausing'].includes(j.status)) || null,
+    [modelDlJobs],
+  );
+
+  const handleDownloadMissingWeights = async () => {
+    if (!missingWeightsForNode.length || dlSubmitting) return;
+    setDlSubmitting(true);
+    try {
+      const res = await queueMissingModelDownloads(missingWeightsForNode, { preferMirror: dlPreferMirror });
+      const addedCount = res.queued.length + res.alreadyQueued.length;
+      if (addedCount > 0) {
+        setTrackingDl(true);
+        setModelDlJobs(
+          (res.jobs || []).filter((j) =>
+            missingWeightsForNode.some((m) => m.filename.toLowerCase() === String(j.filename || '').toLowerCase()),
+          ),
+        );
+        pushToast(
+          `已将 ${addedCount} 个缺失权重加入后台下载队列（${dlPreferMirror ? '魔搭国内极速' : 'HuggingFace'} · 完成后自动生效）`,
+          'success',
+        );
+      } else if (res.alreadyInstalled.length > 0 && res.unresolved.length === 0) {
+        await useStudioStore.getState().refreshComfy();
+        pushToast('本地已找到对应权重，已自动刷新 ComfyUI 模型列表', 'success');
+      } else if (res.unresolved.length > 0) {
+        pushToast(`部分权重暂无官方直链（${res.unresolved.map((u) => u.filename).join('、')}），请在模型下载中心搜索`, 'info');
+        openHub({ page: 'models' });
+      }
+    } catch (e) {
+      pushToast(`加入权重下载失败：${(e as Error).message}`, 'error');
+    } finally {
+      setDlSubmitting(false);
+    }
+  };
 
   // Strictly preserve incoming edge connection order (never node creation order!)
   const upstreamNodes = useMemo(() => {
@@ -295,7 +414,7 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
     const seen = new Set<string>();
     const ordered: CanvasNode[] = [];
     for (const e of edges) {
-      if (e.targetId !== node.id || seen.has(e.sourceId)) continue;
+      if (e.targetId !== node.id || e.storyLink==='h3_context' || seen.has(e.sourceId) || !storyboardInput(e,node)) continue;
       const src = nodeMap.get(e.sourceId);
       if (src) {
         seen.add(e.sourceId);
@@ -303,7 +422,34 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
       }
     }
     return ordered;
-  }, [edges, nodes, node.id,node.fixedInputs]);
+  }, [edges, nodes, node.id,node.fixedInputs,node.videoMode]);
+  const contextId=edges.find(e=>e.targetId===node.id&&e.storyLink==='h3_context'&&storyboardInput(e,node))?.sourceId;
+  const contextUrl=contextId?(node.fixedInputs?.[contextId]?.url||nodes.find(n=>n.id===contextId)?.mediaUrl):undefined;
+  const hasGuides=!!node.shotLink&&node.videoMode!=='ref2va'&&edges.some(e=>e.targetId===node.id&&e.storyLink==='guide');
+
+  const sourceNode=upstreamNodes.find(n=>n.kind===node.kind&&n.mediaUrl);
+  // Legacy image-to-video jobs store the reference still in sourceMediaUrl.
+  const validSource=isVideo&&/\.(png|webp|jpe?g|gif)(\?|$)/i.test(node.sourceMediaUrl||'')?undefined:node.sourceMediaUrl;
+  const upscaleSource=isUpscaleMode?(sourceNode?.mediaUrl || validSource ||
+    node.pinnedRefUrls?.find(pin=>isVideo?/\.(mp4|mov|webm|mkv)(\?|$)/i.test(pin.url):/\.(png|webp|jpe?g)(\?|$)/i.test(pin.url))?.url ||
+    node.mediaUrl || undefined):undefined;
+  const [uploading,setUploading]=useState(false);
+  type SourceInfo=Awaited<ReturnType<typeof api.videoSourceInfo>>;
+  const [sourceInfo,setSourceInfo]=useState<{url:string;meta?:SourceInfo;error?:string}>();
+  useEffect(()=>{
+    if(!upscaleSource)return;
+    let live=true;
+    const finish=(meta:SourceInfo)=>{if(live)setSourceInfo({url:upscaleSource,meta})};
+    const fail=()=>{if(live)setSourceInfo({url:upscaleSource,error:isVideo?'无法读取原片，请检查视频与 FFprobe':'无法读取原图'})};
+    if(isVideo)api.videoSourceInfo(upscaleSource).then(finish,fail);
+    else{
+      const img=new window.Image();
+      img.onload=()=>finish({width:img.naturalWidth,height:img.naturalHeight,duration:0,fps:0,hasAudio:false});
+      img.onerror=fail;
+      img.src=upscaleSource;
+    }
+    return ()=>{live=false};
+  },[upscaleSource,isVideo]);
 
   type RefVisualItem = {
     key: string;
@@ -323,7 +469,7 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
   const { visualRefs, otherUpstream, upstreamVisualCount } = useMemo(() => {
     const refs: RefVisualItem[] = [];
     const others: CanvasNode[] = [];
-    let picCounter = 0;
+    let picCounter = 0, audioCount=0, videoCount=0;
 
     for (const up of upstreamNodes) {
       if (up.kind === 'image') {
@@ -337,7 +483,7 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
           picTag: `<Picture ${picIdx}>`,
           title: up.title,
           thumbUrl: up.mediaUrl,
-          badgeText: !up.mediaUrl ? '待出图' : undefined,
+          badgeText: !up.mediaUrl ? '待出图' : isQutu?'@图'+picIdx:undefined,
           sourceNodeId: up.id,
           onRemove: incomingEdge ? () => deleteEdge(incomingEdge.id) : undefined,
         });
@@ -357,14 +503,15 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
           onRemove: incomingEdge ? () => deleteEdge(incomingEdge.id) : undefined,
         });
       } else if (up.kind === 'video' && (up.lastFrameUrl || up.mediaUrl)) {
-        const picIdx = ++picCounter;
+        const fullVideo=isQutu && !up.lastFrameUrl;
+        const picIdx = fullVideo ? ++videoCount : ++picCounter;
         const incomingEdge = edges.find((e) => e.sourceId === up.id && e.targetId === node.id);
         refs.push({
           key: `up-${up.id}`,
           group: 'edge',
           edgeId: incomingEdge?.id,
           picIdx,
-          picTag: `<Picture ${picIdx}>`,
+          picTag: fullVideo?'参考视频'+picIdx:`<Picture ${picIdx}>`,
           title: up.title,
           thumbUrl: up.lastFrameUrl || up.mediaUrl,
           isVideoThumb: !up.lastFrameUrl && Boolean(up.mediaUrl),
@@ -372,25 +519,33 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
           sourceNodeId: up.id,
           onRemove: incomingEdge ? () => deleteEdge(incomingEdge.id) : undefined,
         });
+      } else if(isQutu&&up.kind==='audio'&&up.audioData?.url){
+        const edge=edges.find(e=>e.sourceId===up.id&&e.targetId===node.id);
+        const picIdx=++audioCount;
+        refs.push({key:'up-'+up.id,group:'edge',edgeId:edge?.id,picIdx,picTag:'参考音频'+picIdx,
+          title:up.title,badgeText:'音频 '+picIdx,sourceNodeId:up.id,onRemove:edge?()=>deleteEdge(edge.id):undefined});
       } else {
         others.push(up);
       }
     }
 
-    const upVisCount = refs.length;
+    const upVisCount = isQutu?picCounter:refs.length;
     const pinnedList = node.pinnedRefUrls || [];
 
     pinnedList.forEach((pin, idx) => {
-      const picIdx = ++picCounter;
+      const video=isQutu&&/\.(mp4|webm|mov|mkv)($|\?)/i.test(pin.url);
+      const audio=isQutu&&/\.(wav|mp3|flac|ogg|m4a|aac)($|\?)/i.test(pin.url);
+      const picIdx = video?++videoCount:audio?++audioCount:++picCounter;
       refs.push({
         key: `pin-${pin.url}-${idx}`,
         group: 'pin',
         pinIndex: idx,
         picIdx,
-        picTag: `<Picture ${picIdx}>`,
+        picTag: video?'参考视频'+picIdx:audio?'参考音频'+picIdx:`<Picture ${picIdx}>`,
         title: pin.label,
-        thumbUrl: pin.url,
-        badgeText: pin.role === 'first' ? '首帧' : pin.role === 'last' ? '尾帧' : undefined,
+        thumbUrl: audio?undefined:pin.url,
+        isVideoThumb:video,
+        badgeText: video?'视频 '+picIdx:audio?'音频 '+picIdx:isQutu&&node.videoMode!=='flf2v'?'@图'+picIdx:pin.role === 'first' ? '首帧' : pin.role === 'last' ? '尾帧' : undefined,
         onRemove: () =>
           updateNode(node.id, {
             pinnedRefUrls: pinnedList.filter((_, i) => i !== idx),
@@ -399,7 +554,10 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
     });
 
     return { visualRefs: refs, otherUpstream: others, upstreamVisualCount: upVisCount };
-  }, [upstreamNodes, edges, node.id, node.pinnedRefUrls, deleteEdge, updateNode]);
+  }, [upstreamNodes, edges, node.id, node.pinnedRefUrls, deleteEdge, updateNode,isQutu,node.videoMode]);
+
+  const imageRefCount=isQutu?visualRefs.filter(r=>r.picTag.startsWith('<Picture')).length:visualRefs.length;
+  const refCaption=(r:RefVisualItem)=>r.picTag.startsWith('参考')?r.picTag.slice(2):'图'+r.picIdx;
 
   const startRefThumbDrag = (e: React.PointerEvent, srcRef: RefVisualItem) => {
     if (e.button !== 0) return;
@@ -521,12 +679,13 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
         target.kind === 'image' ? 'ref_image' : target.kind === 'video' ? 'first_frame' : 'context',
         target.kind === 'image' ? '<Picture>' : undefined
       );
-      const nextIdx = upstreamVisualCount + 1;
+      const wholeVideo=isQutu&&target.kind==='video'&&!target.lastFrameUrl;
+      const nextIdx = wholeVideo?visualRefs.filter(r=>r.group==='edge'&&r.isVideoThumb).length+1:upstreamVisualCount+1;
       const thumbUrl =
         target.kind === 'director'
           ? target.directorData?.snapshotUrl
           : target.lastFrameUrl || target.mediaUrl;
-      insertTagAtCursor(`<Picture ${nextIdx}>`, target.title, {
+      insertTagAtCursor(wholeVideo?'参考视频'+nextIdx:`<Picture ${nextIdx}>`, target.title, {
         replaceMention,
         thumbOverride: { thumbUrl, title: target.title, picIdx: nextIdx },
       });
@@ -564,7 +723,7 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
       return;
     }
     const nextPinned = [...(node.pinnedRefUrls || []), { label, url, role: 'ref' as const }];
-    const nextIdx = visualRefs.length + 1;
+    const nextIdx = imageRefCount + 1;
     updateNode(node.id, { pinnedRefUrls: nextPinned });
     insertTagAtCursor(`<Picture ${nextIdx}>`, label, {
       replaceMention,
@@ -622,19 +781,35 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
   };
 
   const handleUploadRef = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    try {
-      const res = await api.uploadFile(file);
-      const existing = node.pinnedRefUrls || [];
-      const role = node.videoMode === 'flf2v' && existing.length === 1 ? 'last' : node.videoMode === 'ref2va' ? 'ref' : 'first';
-      updateNode(node.id, {
-        pinnedRefUrls: [...existing, { label: file.name.slice(0, 14), url: res.asset.url, role }],
-      });
-      pushToast(`已附加参考素材「${file.name}」`, 'success');
-    } catch (err) {
-      pushToast((err as Error).message, 'error');
+    const files=Array.from(e.target.files||[]);
+    if(!files.length)return;
+    if(isUpscaleMode){
+      e.target.value='';
+      if(!files[0].type.startsWith(isVideo?'video/':'image/'))return pushToast(isVideo?'请选择视频':'请选择图片','error');
+      setUploading(true);
+      try{
+        const {asset}=await api.uploadFile(files[0]);
+        assertSameNode(node);
+        updateNode(node.id,{sourceMediaUrl:asset.url});
+      }catch(err){pushToast((err as Error).message,'error')}
+      finally{setUploading(false)}
+      return;
     }
+    for(const file of files){
+      try {
+        const res=await api.uploadFile(file);
+        const current=useStudioStore.getState().nodes.find(n=>n.id===node.id);
+        if(!current)throw Error('目标节点已删除，请在资产库核对上传素材');
+        const existing=current.pinnedRefUrls||[];
+        const role=current.videoMode==='flf2v'&&existing.length===1?'last':current.videoMode==='ref2va'||(isQutu&&current.videoMode!=='flf2v')?'ref':'first';
+        updateNode(node.id,{pinnedRefUrls:[...existing,{label:file.name.slice(0,14),url:res.asset.url,role}]});
+      } catch(err){
+        pushToast((err as Error).message,'error');
+        e.target.value='';
+        return;
+      }
+    }
+    pushToast('已添加 '+files.length+' 份素材'+(isQutu?'，点击生成后确认临时托管':''),'success');
     e.target.value = '';
   };
 
@@ -676,8 +851,8 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
         treatment:translate?undefined:node.brief,
         prompt:original,kind:isVideo?'video' as const:'image' as const,
         modelPreset:node.modelPreset,mode:isVideo?node.videoMode:node.imageMode,
-        nativeAudio:node.nativeAudio!==false,aspect:node.aspect,referenceCount:visualRefs.length,
-        presets:node.presets as Record<string,string|undefined>,duration:node.clipDuration||5
+        nativeAudio:node.nativeAudio!==false,aspect:node.aspect,referenceCount:imageRefCount,
+        presets:node.presets as Record<string,string|undefined>,duration:clipSeconds
       };
       const res=translate?await api.translatePrompt(original,context,ctrl.signal):await api.enhancePrompt(context,ctrl.signal);
       if (ctrl.signal.aborted) return;
@@ -751,6 +926,7 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
         textParts.push(`Camera motion: ${up.directorData.cameraMotion}, focal length ${up.directorData.fov}mm`);
       }
       if (up.kind === 'video' && up.lastFrameUrl) {
+        if (isApiModel || isQutu || directKling) refImageUrls.push(up.lastFrameUrl);
         if (!firstFrameUrl) firstFrameUrl = up.lastFrameUrl;
       }
       if (up.kind === 'audio' && up.audioData?.url) {
@@ -764,7 +940,7 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
       refImageUrls.push(pin.url);
     }
 
-    const combinedPrompt = composeStudioPrompt(node,textParts);
+    const combinedPrompt = isUpscaleMode?'':composeStudioPrompt(node,textParts,upstreamNodes.filter(n=>n.kind!=='image'||n.mediaUrl));
 
     // Source media for upscale modes (current node media, upstream media, or pinned uploaded file)
     let sourceMediaUrl: string | undefined = node.mediaUrl || undefined;
@@ -773,19 +949,23 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
       sourceMediaUrl = upMatch?.mediaUrl || firstFrameUrl || refImageUrls[0];
     }
 
-    if(!isVideo && node.imageMode?.startsWith('upscale_')){
-      sourceMediaUrl=upstreamNodes.find(n=>n.kind==='image'&&n.mediaUrl)?.mediaUrl || refImageUrls[0] || node.sourceMediaUrl || node.mediaUrl || undefined;
-    }
     return {
       nodeId: node.id,
+      projectId,
+      canvasId,
       projectName: useStudioStore.getState().projectName,
       kind: isVideo ? 'video' : 'image',
       title: node.title,
-      prompt: combinedPrompt,
+      h3ContextUrl:contextUrl,
+      prompt: combinedPrompt,shotTags:shotTags(node,nodes),
       refVideoUrl:upstreamNodes.find(n=>n.kind==='video'&&n.mediaUrl)?.mediaUrl,
+      ...(!isUpscaleMode && isVideo && isCompatVideoPreset(node.modelPreset, mediaApiConfig) ? {
+        refVideoUrls:upstreamNodes.flatMap(n=>n.kind==='video'&&n.mediaUrl&&!n.lastFrameUrl?[n.mediaUrl]:[]),
+        refAudioUrls:upstreamNodes.flatMap(n=>n.kind==='audio'&&n.audioData?.url?[n.audioData.url]:[]),
+      }:{}),
       mode: isVideo ? node.videoMode || 't2v' : node.imageMode || 't2i',
-      ...generationSettings(node,activeModel.id,activeModel.steps),
-      sourceMediaUrl,
+      ...generationSettings(node,activeModel.id,activeModel.steps,mediaApiConfig),
+      sourceMediaUrl:isUpscaleMode?upscaleSource:sourceMediaUrl,
       firstFrameUrl,
       lastFrameUrl,
       refImageUrls,
@@ -802,14 +982,47 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
   };
 
   const handleGenerate = async () => {
+    const origin=useStudioStore.getState();
+    if(durationConflict){
+      pushToast('当前模型时长与剧本不一致，已打开剧本。可自动拆镜或选择其他模型','info');
+      useStudioStore.getState().setExpandedPanelNode(node.shotLink!.script);
+      return;
+    }
     if(node.lockedGeneration)return pushToast('生成已锁定，请在创作台解锁','info');
-    // Always run live pre-flight ComfyUI reachability check before spawning cards or enqueueing
-    const ready = await ensureComfyConnected();
-    if (!ready) return;
+    if (isApiModel && !modelList.some(m=>m.isApi && m.id===node.modelPreset)) {
+      return pushToast('该渠道已停用或模型列表已更新，请重新选择模型','error');
+    }
+    if(contextId&&!contextUrl)return pushToast('请先生成上一段视频，或在分镜预演中勾选试渲','info');
+    if(node.shotLink&&!isUpscaleMode){
+      const missing=upstreamNodes.find(n=>n.kind==='image'&&n.scriptOwner===node.shotLink?.script&&!n.mediaUrl);
+      if(missing)return pushToast('请先生成「'+missing.title+'」，或在分镜预演中选择试渲','info');
+      if(!isApiModel&&!node.modelPreset?.startsWith('custom:')&&imageRefCount>6)
+        return pushToast('本地 H3 最多使用 6 张参考图，请减少连线','info');
+    }
+    // Skip local ComfyUI reachability guard completely when using External Commercial APIs!
+    if (!isApiModel) {
+      const ready = await ensureComfyConnected();
+      if (!ready) return;
+    }
 
+    if((isQutu||directKling)&&upstreamNodes.some(n=>n.kind==='image'&&!n.mediaUrl))return pushToast('请先生成或移除空白参考图，避免图片编号错位','error');
+    if(origin.projectId!==projectId||origin.activeCanvasId!==canvasId||!canSubmitFrom(origin,[node])){
+      pushToast('节点正在生成或设置已变化，未提交新任务。请核对画布与队列','info');return;
+    }
     const basePayload = collectGenPayload();
-    const batchCount = !isVideo&&isUpscaleMode ? 1 : Math.max(1, Math.min(4, Number(node.batchCount || 1)));
+    if (isVideo && (isApiModel || isQutu || directKling)) basePayload.duration = clipSeconds;
+    const batchCount = isUpscaleMode ? 1 : Math.max(1, Math.min(4, Number(node.batchCount || 1)));
     if(isUpscaleMode&&!basePayload.sourceMediaUrl){pushToast('请先连入或上传超分源素材','error');return}
+    if(caps?.modes?.length&&!caps.modes.includes(node.videoMode||'t2v'))return pushToast('请切换到模型支持的生成模式','error');
+    if(!isQutu&&caps?.maxReferences!=null&&(basePayload.refImageUrls?.length||0)>caps.maxReferences)return pushToast('最多支持 '+caps.maxReferences+' 张参考图','error');
+    const hostImages=isQutu&&[...basePayload.refImageUrls,basePayload.firstFrameUrl,basePayload.lastFrameUrl].some(u=>u&&!/^https?:\/\//i.test(u));
+    const batchMessage=isApiModel&&!durationPolicy.local&&batchCount>1?'提交 '+batchCount+' 项商业任务'+(isVideo?'，合计 '+clipSeconds*batchCount+' 秒':'')+(caps?.pricePerSecond?'，预估 ¥'+(caps.pricePerSecond*batchCount*clipSeconds).toFixed(2):'，费用按渠道计费')+'？':'';
+    const klingNotice = directKling ? klingReferenceNotice(
+      basePayload.mode==='flf2v',
+      basePayload.refImageUrls.filter(url=>!/^https?:\/\//i.test(url)).length > 1
+    ) : '';
+    const notice = [batchMessage, hostImages ? qutuNotice : '', klingNotice].filter(Boolean).join('\n');
+    if(notice && !confirm(notice + (hostImages||klingNotice ? '\n是否继续生成？' : '')))return;
     const baseSeed = Number(basePayload.seed);
     const unitLabel = isVideo ? '个' : '张';
 
@@ -854,7 +1067,7 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
           imageMode: node.imageMode,
           aspect: node.aspect,
           resolutionTier: node.resolutionTier,
-          clipDuration: node.clipDuration,
+          clipDuration: isVideo ? clipSeconds : node.clipDuration,
           nativeAudio: node.nativeAudio,
           batchCount: 1,
           presets: node.presets ? { ...node.presets } : undefined,
@@ -863,7 +1076,8 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
           controlImageUrl: node.controlImageUrl,
           advanced: node.advanced ? { ...node.advanced, seed: itemSeed, seedLocked: false } : undefined,
           status: 'queued',
-          progress: 5,
+          progress: 0,
+          indeterminate:true,
           statusMessage: `排队抽卡 #${i + 1}/${batchCount}…`,
         });
         for (const edge of incomingEdges) {
@@ -876,17 +1090,21 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
     }
 
     const targetIds = targets.map((t) => t.nodeId);
-    setNodesSubmitting(targetIds, true);
+    const finish=beginSubmission(basePayload,targetIds);
+    if(!finish)return;
     try {
       updateNode(node.id, {
         status: 'queued',
-        progress: 5,
-        statusMessage: batchCount > 1 ? `排队抽卡 #1/${batchCount}…` : '正在加入本地渲染队列…',
+        progress: 0,
+        indeterminate:true,
+        statusMessage: batchCount > 1 ? `排队抽卡 #1/${batchCount}…` : '正在提交生成任务…',
         activeJobId: null,
       });
 
       const items = targets.map((t, i) => ({
         ...basePayload,
+        ...(hostImages?{qutuImageHost:'tmp0.cc'}:{}),
+        ...(klingNotice ? {qutuKlingOrderedRefs:true} : {}),
         nodeId: t.nodeId,
         title: t.title,
         seed: t.seed,
@@ -894,39 +1112,54 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
         autoFreeVram: i === targets.length - 1 ? basePayload.autoFreeVram : false,
       }));
 
-      if (items.length > 1) {
-        const res = await api.generateBatch(items);
-        for (const j of res.jobs || []) {
-          if (j?.nodeId && j?.id) {
-            updateNode(j.nodeId, { activeJobId: j.id });
-          }
-        }
-      } else {
-        const res = await api.generate(items[0]);
-        if (res.job?.id) {
-          updateNode(node.id, { activeJobId: res.job.id });
-        }
-      }
-
-      setNodesSubmitting(targetIds, false);
-      useStudioStore.getState().refreshQueue();
+      const confirmed=items.length>1 ? finish((await api.generateBatch(items)).jobs||[]) : finish([(await api.generate(items[0])).job]);
+      void useStudioStore.getState().refreshQueue();
+      if(!confirmed)return pushToast('部分任务未返回编号，请先核对队列与订单','error');
 
       const liveComfy = useStudioStore.getState().comfy;
       pushToast(
-        batchCount > 1
-          ? `已提交 ${batchCount}${unitLabel}批量抽卡队列（自动铺开卡片，共用显存热缓存加速生成）`
-          : isVideo && basePayload.resolution === '768P' && (basePayload.duration || 5) >= 10
-            ? `已提交 768P × ${basePayload.duration}s 渲染；长镜头可先用 384P 小样确认构图与动作`
-            : `已提交至${liveComfy.mode === 'cloud' ? '云端' : '本地'} ComfyUI (${liveComfy.baseUrl}) 队列`,
+        isUpscaleMode ? (isVideo?'已加入分段超分队列':'已加入图片超分队列') : isApiModel
+          ? batchCount > 1
+            ? `已提交 ${batchCount}${unitLabel}商业 API 并发任务（最高 ${queueConcurrency.apiMax} 并发 · 不占本地显存）`
+            : `已提交至商业 API「${activeModel.label}」（0 本地显存）`
+          : batchCount > 1
+            ? `已提交 ${batchCount}${unitLabel}批量抽卡队列（自动铺开卡片，共用显存热缓存加速生成）`
+            : isVideo && basePayload.resolution === '768P' && (basePayload.duration || 5) >= 10
+              ? `已提交 768P × ${basePayload.duration}s 渲染；长镜头可先用 384P 小样确认构图与动作`
+              : `已提交至${liveComfy.mode === 'cloud' ? '云端' : '本地'} ComfyUI (${liveComfy.baseUrl}) 队列`,
         'success'
       );
     } catch (err) {
-      setNodesSubmitting(targetIds, false);
-      const errMsg = (err as Error).message;
-      for (const tid of targetIds) {
-        updateNode(tid, { status: 'failed', progress: 0, statusMessage: errMsg, activeJobId: null });
+      const typedErr = err as Error & { missingModels?: MissingModelItem[] };
+      const errMsg = typedErr.message;
+      if(finish([],errMsg))return pushToast('已在队列中确认任务，请查看队列进度','info');
+      if (Array.isArray(typedErr.missingModels) && typedErr.missingModels.length > 0) {
+        const list = typedErr.missingModels;
+        pushToast(errMsg, 'error', {
+          durationMs: 14000,
+          action: {
+            label: `一键下载缺失权重 (${list.length})`,
+            onClick: () => {
+              void queueMissingModelDownloads(list, { preferMirror: true })
+                .then((res) => {
+                  const cnt = res.queued.length + res.alreadyQueued.length;
+                  if (cnt > 0) {
+                    pushToast(`已加入 ${cnt} 个缺失权重到下载队列`, 'success');
+                    setTrackingDl(true);
+                  }
+                  openHub({ page: 'models' });
+                })
+                .catch((e) => pushToast(`加入下载失败：${(e as Error).message}`, 'error'));
+            },
+          },
+          secondaryAction: {
+            label: '打开下载中心',
+            onClick: () => openHub({ page: 'models' }),
+          },
+        });
+      } else {
+        pushToast(errMsg, 'error');
       }
-      pushToast(errMsg, 'error');
     }
   };
 
@@ -940,9 +1173,20 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
     }
   };
 
+  // The prompt and reference rows grow independently. Keep the action row reachable.
+  const [consoleHeight, setConsoleHeight] = useState(0);
+  React.useLayoutEffect(() => {
+    const el = consoleRef.current;
+    if (!el) return;
+    const measure = () => setConsoleHeight(el.offsetHeight);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [node.id, isUpscaleMode]);
   const leftSafe = activeSidebarTab ? 392 : 74;
   const maxConsoleW = Math.max(520, viewport.w - leftSafe - 24);
-  const consoleWidth = Math.min(expanded ? 800 : 768, maxConsoleW);
+  const consoleWidth = Math.min(expanded ? 852 : 804, maxConsoleW);
   const autoLeft = Math.max(leftSafe, Math.min(screenX - consoleWidth / 2, viewport.w - consoleWidth - 20));
   const autoTop = expanded
     ? Math.max(60, viewport.h / 2 - 220)
@@ -952,13 +1196,18 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
   const clampedLeft = manualPos
     ? Math.max(16, Math.min(manualPos.left, viewport.w - consoleWidth - 16))
     : autoLeft;
-  const clampedTop = manualPos
+  const preferredTop = manualPos
     ? Math.max(56, Math.min(manualPos.top, viewport.h - 140))
     : autoTop;
+  const clampedTop = Math.min(preferredTop, Math.max(56, viewport.h - (consoleHeight || 140) - 12));
 
   // Smart popover vertical direction: if user drags console near the top of the screen, flip popups downward so nothing clips off-screen
   const topPopDir = clampedTop < 320 ? 'top-[calc(100%+8px)]' : 'bottom-[calc(100%+8px)]';
-  const bottomPopDir = clampedTop < 180 ? 'top-[calc(100%+8px)]' : 'bottom-[calc(100%+8px)]';
+  const anchorBottom = clampedTop + (consoleHeight || 260) - 8;
+  const spaceAbove = anchorBottom - 32 - 72;
+  const spaceBelow = viewport.h - anchorBottom - 18;
+  const bottomPopDir = spaceBelow > spaceAbove ? 'top-[calc(100%+8px)]' : 'bottom-[calc(100%+8px)]';
+  const popBounds = { maxHeight: Math.max(112, spaceAbove, spaceBelow), overflowY: 'auto' as const, overscrollBehavior: 'contain' as const };
 
   const resetToAutoFollow = () => {
     setManualPos(null);
@@ -1018,9 +1267,9 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
   const videoModeLabels: Record<VideoGenMode, string> = {
     t2v: '文生视频',
     i2v: '图生视频',
-    flf2v: '首尾帧',
-    ref2va: '多图参考 Ref2VA',
-    controlnet_union: 'ControlNet 2.0 控骨',
+    flf2v: directKling ? '首尾帧（未确认支持）' : '首尾帧',
+    ref2va: '多图参考',
+    controlnet_union: '骨骼控制',
     upscale_relayvsr: 'RelayVSR 2× 极速超分',
     upscale_seedvr2: 'SeedVR2 超分',
     upscale_kandinsky: 'Kandinsky VSR',
@@ -1033,7 +1282,6 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
   };
 
   const activeMode = isVideo ? (node.videoMode || 't2v') : (node.imageMode || 't2i');
-  const isUpscaleMode = activeMode === 'upscale_relayvsr' || activeMode === 'upscale_seedvr2' || activeMode === 'upscale_kandinsky';
   const isBusy = node.status === 'running' || node.status === 'queued';
 
   const vramEstimate = estimateLocalVram(node);
@@ -1041,7 +1289,76 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
   const median=historyTimes[Math.floor(historyTimes.length/2)]
   const tight=comfy.mode!=='cloud'&&hardware?.gpu.vramTotalMB&&hardware.gpu.vramFreeMB<Number(vramEstimate)*1024;
 
-  const alignedFrames = alignFramesLocal(node.clipDuration || 5);
+  const alignedFrames = alignFramesLocal(clipSeconds);
+  if(isUpscaleMode){
+    const scale=activeMode==='upscale_relayvsr'?2:node.advanced?.upscaleScale||2;
+    const info=sourceInfo?.url===upscaleSource?sourceInfo?.meta:undefined;
+    const error=sourceInfo?.url===upscaleSource?sourceInfo?.error:undefined;
+    const field='h-8 rounded-lg border border-white/10 bg-[#262629] px-2 text-xs text-zinc-100 hover:border-white/25';
+    const busy=isBusy||uploading;
+    return <div ref={consoleRef} style={{left:clampedLeft,top:Math.min(clampedTop,viewport.h-204),width:consoleWidth}}
+      className="fixed z-[39] rounded-[18px] libtv-glass p-3 text-xs text-zinc-200 shadow-2xl"
+      onMouseDown={e=>{e.stopPropagation();handleStartDrag(e)}} onDoubleClick={e=>e.stopPropagation()}>
+      <div className="flex items-center gap-3 pb-3 cursor-grab">
+        <GripVertical size={15} className="text-zinc-500"/>
+        <div className="relative flex h-14 w-24 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-black/30">
+          {!upscaleSource?<Plus size={18}/>:isVideo
+            ?<video key={upscaleSource} src={upscaleSource} className="h-full w-full object-contain" muted playsInline preload="metadata"/>
+            :<img src={upscaleSource} alt="超分原图" className="h-full w-full object-contain"/>}
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-x-2 text-sm font-medium">
+            {info?<><span>{info.width} × {info.height}</span><span className="text-zinc-500">→</span>
+              <span className="text-sky-300">{info.width*scale} × {info.height*scale}</span></>:error?
+              <span className="text-rose-300">{error}</span>:upscaleSource?'正在读取原片…':isVideo?'连接或上传完整视频':'连接或上传原图'}
+          </div>
+          <div className="mt-1 flex flex-wrap gap-x-3 text-[11px] text-zinc-400">
+            {info && isVideo && <><span>原片 {Number(info.duration.toFixed(1))} 秒</span>
+              <span>{info.fps>0?'平均 '+Number(info.fps.toFixed(2))+' fps · ':''}保留原帧率</span>
+              <span>{info.hasAudio?'保留原声':'无音轨'}</span></>}
+            {isVideo&&<span className="text-sky-300">自动分段合并</span>}
+            {isVideo&&activeMode==='upscale_kandinsky'&&info&&info.width*info.height*scale*scale>1920*1080&&<span className="text-sky-300">分块解码</span>}
+            {!isVideo&&<span>原图比例 · {scale} 倍放大</span>}
+          </div>
+        </div>
+        {manualPos&&<button onClick={resetToAutoFollow} title="恢复跟随" className="text-sky-300"><LocateFixed size={16}/></button>}
+        {sourceNode?<span className="max-w-28 truncate text-zinc-400" title={sourceNode.title}>已连接 · {sourceNode.title}</span>:
+          <button className={field} disabled={busy} onClick={()=>fileInputRef.current?.click()}>{uploading?'上传中…':upscaleSource?'更换原片':isVideo?'上传视频':'上传图片'}</button>}
+        <input type="file" hidden ref={fileInputRef} accept={isVideo?'video/*':'image/*'} onChange={handleUploadRef}/>
+      </div>
+      <div className="flex flex-wrap items-center gap-2 border-t border-white/[.07] pt-3">
+        <select aria-label="工作模式" className={field} disabled={busy} value={activeMode} onChange={e=>{
+          const k=e.target.value;
+          updateNode(node.id,isVideo?{videoMode:k as VideoGenMode,...(k==='ref2va'&&!node.modelPreset?.startsWith('api:')&&!node.modelPreset?.startsWith('custom:')?{modelPreset:'h3-cinema-pro'}:{})}:{imageMode:k as ImageGenMode});
+        }}>
+          {Object.entries(isVideo?videoModeLabels:imageModeLabels).map(([k,label])=><option key={k} value={k}>{label}</option>)}
+        </select>
+        {activeMode!=='upscale_relayvsr'&&<div className="flex rounded-lg bg-black/25 p-0.5">
+          {([2,4] as const).map(x=><button key={x} disabled={busy} aria-pressed={scale===x}
+            onClick={()=>updateNode(node.id,{advanced:{...node.advanced!,upscaleScale:x}})}
+            className={'h-7 rounded-md px-3 '+(scale===x?'bg-sky-500/20 text-sky-200':'text-zinc-400 hover:text-white')}>{x}×</button>)}
+        </div>}
+        {activeMode==='upscale_seedvr2'&&<select aria-label="色彩校正" className={field} disabled={busy}
+          value={node.advanced?.seedvrColorCorrection||'none'}
+          onChange={e=>updateNode(node.id,{advanced:{...node.advanced!,seedvrColorCorrection:e.target.value as 'none'|'lab'|'wavelet'|'adain'}})}>
+          <option value="none">保持原色</option><option value="lab">LAB 校色</option><option value="adain">AdaIN 校色</option><option value="wavelet">小波校色</option>
+        </select>}
+        {!isVideo&&activeMode==='upscale_kandinsky'&&<label>细节 {node.advanced?.kandinskyCreativity??4}
+          <input type="range" className="ml-1 w-20" min={0} max={8} disabled={busy} value={node.advanced?.kandinskyCreativity??4}
+            onChange={e=>updateNode(node.id,{advanced:{...node.advanced!,kandinskyCreativity:Number(e.target.value)}})}/></label>}
+        <span className="ml-auto text-[11px] text-zinc-400">{comfy.mode==='cloud'?'云端':'本地'} ComfyUI</span>
+        {isBusy?<button className="rounded-full bg-rose-500/15 px-4 py-2 text-rose-300" onClick={handleStopRender}>停止超分</button>:
+          <button className="flex items-center gap-1 rounded-full bg-zinc-100 px-4 py-2 font-semibold text-zinc-950 disabled:opacity-40"
+            disabled={!info||uploading} onClick={handleGenerate}>开始超分 <ArrowUp size={14}/></button>}
+      </div>
+      {isBusy&&<div className="mt-2 flex gap-3 text-sky-300" role="status">
+        {isVideo&&node.status==='running'&&<span className="shrink-0 tabular-nums">{taskPercent(matchingActiveJob,node.progress,node.indeterminate)}</span>}
+        <span>{node.statusMessage||'正在准备超分…'}</span>
+      </div>}
+      {!isBusy&&node.status==='failed'&&node.statusMessage&&<div role="alert" className="mt-2 max-h-16 overflow-auto break-words text-xs text-rose-300">{node.statusMessage}</div>}
+    </div>;
+  }
+
 
   return (
     <div
@@ -1051,7 +1368,7 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
       onMouseDown={(e) => e.stopPropagation()}
       onDoubleClick={(e) => e.stopPropagation()}
     >
-      <input ref={fileInputRef} type="file" accept="image/*,video/*,audio/*" className="hidden" onChange={handleUploadRef} />
+      <input ref={fileInputRef} multiple={isQutu || directKling} type="file" accept={isQutu || directKling ?"image/png,image/jpeg,image/webp":"image/*,video/*,audio/*"} className="hidden" onChange={handleUploadRef} />
 
       {/* ===== LAYER 1: Top Visual Preset Capsule Bar (风格 / 配色 / 构图 / 节奏 / 相机 / H3特效) ===== */}
       <div
@@ -1163,7 +1480,7 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
         {/* Layer 2A: Mini Reference Toolbar (blank area & left grip handle support dragging) */}
         <div
           onMouseDown={(e) => handleStartDrag(e, false)}
-          className={`flex items-center justify-between border-b border-white/[0.06] px-2.5 py-2 text-[11.5px] text-zinc-400 ${
+          className={`flex flex-wrap items-center justify-between gap-y-1 border-b border-white/[0.06] px-2.5 py-2 text-[11.5px] text-zinc-400 ${
             isDragging ? 'cursor-grabbing' : 'cursor-grab'
           }`}
         >
@@ -1184,10 +1501,11 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
             </div>
             <button
               type="button"
+              title={isQutu?'可多选图片。生成前确认使用 tmp0.cc 临时链接，任务结束后自动请求删除。':undefined}
               onClick={() => fileInputRef.current?.click()}
               className="flex items-center gap-1 rounded-lg px-2 py-1 text-zinc-300 transition-colors hover:bg-white/[0.08] hover:text-white"
             >
-              <Plus className="h-3.5 w-3.5" /> 上传
+              <Plus className="h-3.5 w-3.5" /> {isQutu?'上传参考图':'上传'}
             </button>
 
             <div className="relative" data-console-pop="canvasRef">
@@ -1343,14 +1661,42 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
           </div>
 
           {/* Right: Clapperboard Director Preset + Fullscreen Expand */}
-          <div className="flex items-center gap-1">
+          <div className="ml-auto flex flex-wrap items-center gap-1">
+            {(polishing || translating) && <button type="button" className="whitespace-nowrap text-xs text-sky-300" onClick={() => refine(translating)}>{translating ? "翻译" : "润色"} {elapsed}s · 取消</button>}
             <button
               type="button"
-              title="注入 MiniMax H3 官方三段式正向分镜语法"
+              onClick={()=>refine(false)}
+              disabled={translating}
+              title={polishing ? '正在润色提示词…（再次点击可取消）' : '提示词魔法润色（按当前模型、画幅和生成模式优化，支持离线规则及大模型 API）'}
+              className={`flex h-7 gap-1 px-1.5 whitespace-nowrap items-center justify-center rounded-xl border transition-colors ${
+                polishing
+                  ? 'border-sky-400/45 bg-sky-500/15 text-sky-300'
+                  : 'border-white/[0.07] bg-white/[0.04] text-zinc-300 hover:bg-white/[0.1] hover:text-sky-300'
+              }`}
+            >
+              {polishing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}润色
+            </button>
+
+            <button
+              type="button"
+              onClick={()=>refine(true)}
+              disabled={polishing}
+              title={translating ? '正在翻译提示词…（再次点击可取消）' : '中英双语提示词互译（需配置大模型 API 或本机 Ollama）'}
+              className={`flex h-7 gap-1 px-1.5 whitespace-nowrap items-center justify-center rounded-xl border transition-colors ${
+                translating
+                  ? 'border-sky-400/45 bg-sky-500/15 text-sky-300'
+                  : 'border-white/[0.07] bg-white/[0.04] text-zinc-300 hover:bg-white/[0.1] hover:text-white'
+              }`}
+            >
+              {translating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Languages className="h-3.5 w-3.5" />}翻译
+            </button>
+            <button
+              type="button"
+              title="在提示词末尾加入 H3 分镜示例"
               onClick={() => {
                 const snippet = `integrated_multimodal_description:\n[Shot 1] 35mm live-action cinema shot, sharp focus on faces and natural lighting. Camera tracks smoothly laterally.\n[Shot 2] At 00:02.500, the camera cuts to a tight eye-level medium close-up capturing crisp expressions and motion.\noverall_soundscape: Natural spatial ambience, footsteps, and crisp tactile Foley.\nnon_diegetic_music: N/A`;
                 updateNode(node.id, { prompt: node.prompt ? `${node.prompt}\n\n${snippet}` : snippet });
-                pushToast('已注入 MiniMax H3 官方三段式正向语法', 'info');
+                pushToast('已在提示词末尾加入 H3 分镜示例', 'info');
               }}
               className="flex h-7 w-7 items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-white/[0.08] hover:text-zinc-100"
             >
@@ -1367,6 +1713,10 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
           </div>
         </div>
 
+        {contextId&&<div className="px-4 pt-2 text-xs text-sky-300">H3 续接 · {contextUrl?'沿用上段末尾 22 帧，输出自动去重':'等待上一段视频'}</div>}
+        {hasGuides&&<div className="px-4 pt-2 text-xs text-sky-300">
+          当前使用首帧或上镜尾帧。切换到「多图参考」可使用已关联的角色和场景图。
+        </div>}
         {/* Layer 2B: Linked Visual Thumbnails (Strict connection order + Smooth Drag-to-Reorder!) & Non-image Chips */}
         {(visualRefs.length > 0 || otherUpstream.length > 0 || (node.annotations?.length || 0) > 0) && (
             <div className="space-y-2 px-3.5 pt-2.5">
@@ -1426,6 +1776,8 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
                             className="pointer-events-none h-full w-full object-cover"
                           />
                         )
+                      ) : ref.picTag.startsWith('参考音频') ? (
+                        <AudioLines className="mx-auto h-full w-5 text-sky-300" />
                       ) : (
                         <div className="pointer-events-none flex h-full w-full flex-col items-center justify-center gap-0.5 text-zinc-500">
                           <ImageIcon className="h-3.5 w-3.5" />
@@ -1448,7 +1800,7 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
                           <span className="text-zinc-100 group-hover:hidden">{ref.badgeText}</span>
                         )}
                         <span className="hidden text-sky-300 group-hover:inline">
-                          +图{ref.picIdx}
+                          +{refCaption(ref)}
                         </span>
                       </div>
 
@@ -1556,12 +1908,95 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
             </div>
         )}
 
+        {/* Missing Local Model Weights Quick-Download Banner */}
+        {missingWeightsForNode.length > 0 && (() => {
+          const totalBytes = missingWeightsForNode.reduce((acc, m) => acc + (m.sizeBytes || 0), 0);
+          const downloadableCount = missingWeightsForNode.filter((m) => m.url || m.mirrorUrl).length;
+          const hasMirror = missingWeightsForNode.some((m) => Boolean(m.mirrorUrl));
+          const dlPct =
+            activeMissingDlJob && activeMissingDlJob.total > 0
+              ? Math.min(100, Math.round((activeMissingDlJob.loaded / activeMissingDlJob.total) * 100))
+              : 0;
+          const dlSpeedMb =
+            activeMissingDlJob && activeMissingDlJob.speed > 0
+              ? (activeMissingDlJob.speed / (1024 * 1024)).toFixed(1)
+              : '';
+          return (
+            <div className="border-b border-amber-400/20 bg-amber-500/[0.09] px-3.5 py-2 text-[11.5px]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex min-w-0 flex-1 items-center gap-2 text-amber-200">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5 font-medium">
+                      <span>
+                        当前模型缺少 {missingWeightsForNode.length} 个本地权重
+                        {totalBytes > 0 ? `（共 ${formatBytesShort(totalBytes)}）` : ''}
+                      </span>
+                      {activeMissingDlJob && (
+                        <span className="rounded bg-sky-400/20 px-1.5 py-0.5 text-[10px] font-mono text-sky-200 tabular-nums">
+                          下载中 {dlPct}%{dlSpeedMb ? ` · ${dlSpeedMb} MB/s` : ''}
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-0.5 truncate text-[10.5px] text-amber-200/75" title={missingWeightsForNode.map((m) => `${m.targetDir}/${m.filename}`).join('；')}>
+                      {missingWeightsForNode.map((m) => `${m.filename}${m.sizeLabel ? ` (${m.sizeLabel})` : ''}`).join(' · ')}
+                    </div>
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {hasMirror && !activeMissingDlJob && (
+                    <button
+                      type="button"
+                      onClick={() => setDlPreferMirror((v) => !v)}
+                      title="点击切换下载线路：魔搭国内直连（推荐，高速）或 Hugging Face 官方源"
+                      className="rounded-lg border border-white/15 bg-black/25 px-2 py-1 text-[10.5px] text-zinc-200 hover:bg-white/10"
+                    >
+                      {dlPreferMirror ? '魔搭极速' : 'HF官方'}
+                    </button>
+                  )}
+                  {activeMissingDlJob ? (
+                    <button
+                      type="button"
+                      onClick={() => openHub({ page: 'models' })}
+                      className="flex items-center gap-1 rounded-lg bg-sky-400/90 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-sky-300"
+                    >
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      <span>查看下载进度</span>
+                    </button>
+                  ) : downloadableCount > 0 ? (
+                    <button
+                      type="button"
+                      disabled={dlSubmitting}
+                      onClick={handleDownloadMissingWeights}
+                      className="flex items-center gap-1 rounded-lg bg-amber-400 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 shadow-sm transition-colors hover:bg-amber-300 disabled:opacity-60"
+                    >
+                      {dlSubmitting ? <Loader2 className="h-3 w-3 animate-spin" /> : <Download className="h-3 w-3" />}
+                      <span>一键下载权重</span>
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={() => openHub({ page: 'models' })}
+                    className="rounded-lg border border-amber-300/25 bg-white/[0.05] px-2 py-1 text-[10.5px] text-amber-100/90 hover:bg-white/10"
+                  >
+                    下载中心
+                  </button>
+                </div>
+              </div>
+              {activeMissingDlJob && (
+                <div className="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-black/40">
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-sky-400 to-emerald-400 transition-all duration-300"
+                    style={{ width: `${Math.max(4, dlPct)}%` }}
+                  />
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
         {/* Layer 2C: Rich Inline-Chip Prompt Editor + Grouped Visual @ Mention Popover */}
         <div className="relative px-3.5 py-2.5" data-prompt-editor="true">
-          {!isVideo&&isUpscaleMode&&<div className="mb-2 flex items-center gap-2 text-xs text-zinc-300">
-            <span>放大倍率</span>{([2,4] as const).map(sc=><button key={sc} className={(node.advanced?.upscaleScale||2)===sc?'rounded bg-sky-500/25 px-3 py-1 text-sky-200':'px-3 py-1'} onClick={()=>updateNode(node.id,{advanced:{...node.advanced!,upscaleScale:sc}})}>{sc}×</button>)}
-            <span className="truncate">{upstreamNodes.find(n=>n.kind==='image'&&n.mediaUrl)?.title||'当前素材'}</span>
-          </div>}
           {proposal?.id===node.id && createPortal(<div className="fixed inset-0 z-[220] grid place-items-center bg-black/70" onMouseDown={e=>e.stopPropagation()} onWheel={e=>e.stopPropagation()}>
             <div className="w-[min(800px,94vw)] rounded-2xl border border-white/10 bg-[#19191d] p-6 text-sm text-zinc-200">
               <h3 className="mb-4 text-sky-300">{activeModel.label} · {proposal.label}</h3>
@@ -1574,7 +2009,7 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
             </div></div>,document.body)}
           <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
             <ExpressionPicker insert={word=>{useStudioStore.getState().pushHistory();requestAnimationFrame(()=>insertTagAtCursor(word))}}/>
-            <Gallery node={node} count={visualRefs.length} insert={(text,ref)=>insertTagAtCursor(text,undefined,ref?{thumbOverride:ref}:undefined)}/>
+            <Gallery node={node} count={imageRefCount} insert={(text,ref)=>insertTagAtCursor(text,undefined,ref?{thumbOverride:ref}:undefined)}/>
             {node.depthMapUrl&&<button type="button" className="inline-flex items-center gap-1 rounded-lg border border-emerald-400/25 bg-emerald-500/10 px-2.5 py-1 text-[11.5px] font-medium leading-none text-emerald-200 transition-colors hover:border-emerald-400/45 hover:bg-emerald-500/20 hover:text-white" disabled={node.lockedContent} title="移除深度图" onClick={()=>{useStudioStore.getState().pushHistory();updateNode(node.id,{depthMapUrl:undefined})}}>深度图 ×</button>}
           </div>
           <PromptRichEditor
@@ -1624,11 +2059,11 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
             const flatMatches = q
               ? [
                   ...visualRefs
-                    .filter((r) => r.title.toLowerCase().includes(q) || `图片 ${r.picIdx}`.includes(q) || `图${r.picIdx}`.includes(q))
+                    .filter((r) => r.title.toLowerCase().includes(q) || refCaption(r).includes(q) || (r.picTag.startsWith('<Picture') && `图片 ${r.picIdx}`.includes(q)))
                     .map((r) => ({
                       key: `m-ref-${r.key}`,
                       label: r.title,
-                      sub: `已引用 · 图片 ${r.picIdx}`,
+                      sub: `已引用 · ${refCaption(r)}`,
                       thumbUrl: r.thumbUrl,
                       onPick: () => {
                         insertTagAtCursor(r.picTag, r.title, {
@@ -1771,7 +2206,7 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
                                 </span>
                               )}
                               <span className="truncate flex-1">{ref.title}</span>
-                              <span className="shrink-0 text-[10px] text-zinc-500">图{ref.picIdx}</span>
+                              <span className="shrink-0 text-[10px] text-zinc-500">{refCaption(ref)}</span>
                             </button>
                           ))}
                         </div>
@@ -1968,18 +2403,23 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
         )}
 
         {/* ===== LAYER 3: Single-Row Compact Params & Generate Trigger Bar ===== */}
-        <div className="flex flex-nowrap items-center justify-between gap-2 border-t border-white/[0.06] bg-black/20 px-3 py-2 rounded-b-[18px]">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] bg-black/20 px-3 py-2 rounded-b-[18px]">
           {/* Left: Model Dropdown + Mode Dropdown + Aggregated Param Capsule */}
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1.5 flex-wrap min-w-0">
             {/* Model selector */}
-            <div hidden={!isVideo&&isUpscaleMode} className="relative" data-console-pop="model">
+            <div className="relative" data-console-pop="model">
               <button
                 type="button"
                 onClick={() => toggleMenu('model')}
-                className="flex h-8 items-center gap-1.5 whitespace-nowrap rounded-xl border border-white/[0.08] bg-white/[0.04] px-2.5 text-[12px] text-zinc-100 hover:bg-white/[0.09]"
+                    title={activeModel.label}
+                className={`flex h-8 items-center gap-1.5 whitespace-nowrap rounded-xl border px-2.5 text-[12px] text-zinc-100 hover:bg-white/[0.09] ${
+                  isApiModel ? 'border-amber-400/35 bg-amber-500/[0.1]' : 'border-white/[0.08] bg-white/[0.04]'
+                }`}
               >
-                <span className="h-2 w-2 rounded-full bg-sky-400 shrink-0" />
-                <span className="max-w-[186px] truncate">{activeModel.label}</span>{node.modelPreset?.startsWith("custom:")&&<span title="尺寸、时长、音轨及提示词以工作流实际映射为准，右键检查和绑定" className="text-[10px] text-sky-300">右键查映射</span>}
+                <span className={`h-2 w-2 rounded-full shrink-0 ${isApiModel ? 'bg-amber-400' : 'bg-sky-400'}`} />
+                <span className="max-w-[150px] truncate">{activeModel.label}</span>
+                {isApiModel && <span className="rounded bg-amber-500/20 px-1 py-0.5 text-[9.5px] font-medium text-amber-200">API</span>}
+                {node.modelPreset?.startsWith("custom:")&&<span title="尺寸、时长、音轨及提示词以工作流实际映射为准，右键检查和绑定" className="text-[10px] text-sky-300">查映射</span>}
                 <ChevronDown className="h-3.5 w-3.5 text-zinc-400 shrink-0" />
               </button>
               {openMenu === 'model' && (
@@ -1988,15 +2428,20 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
                     setOpenMenu(null);
                     if (activeSidebarTab !== 'workflows') setSidebarTab('workflows');
                   }}
+                  manageApis={()=>{
+                    setOpenMenu(null);
+                    if (activeSidebarTab !== 'apis') setSidebarTab('apis');
+                  }}
                   pick={(m,values)=>{
                     useStudioStore.getState().pushHistory();
                     const hq=isVideo && (m.id==='h3-cinema-pro'||m.id==='h3-fl2va-quality20');
                     updateNode(node.id,{
                       modelPreset:m.id,
-                      videoMode:!m.isCustom&&isVideo&&m.id.includes('ref2va')?'ref2va':node.videoMode,
+                      ...(modelInfo(m.id,mediaApiConfig)?.resolutions?.length?{resolutionTier:modelInfo(m.id,mediaApiConfig)?.resolutions?.[0] as CanvasNode['resolutionTier']}:{}),
+                      videoMode:!m.isCustom&&!m.isApi&&isVideo&&m.id.includes('ref2va')?'ref2va':node.videoMode,
                       advanced:{...node.advanced!,steps:activeModel.id===m.id?node.advanced?.steps||m.steps:m.steps,
                         ...(values?{experiment:undefined,workflowValues:{...node.advanced?.workflowValues,[m.id]:values}}:{}),
-                        ...(!m.isCustom&&activeModel.id!==m.id?{cfg:m.id.startsWith('moss')?3:1}:{}),
+                        ...(!m.isCustom&&!m.isApi&&activeModel.id!==m.id?{cfg:m.id.startsWith('moss')?2.5:(m.id==='qwen-image'||m.id==='anima')?4.0:1.0}:{}),
                         ...(hq?{loraName:''}:{})}
                     });
                     setOpenMenu(null);
@@ -2011,13 +2456,13 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
                 onClick={() => toggleMenu('mode')}
                 className="flex h-8 items-center gap-1 rounded-xl border border-white/[0.08] bg-white/[0.04] px-2.5 text-[12px] text-zinc-200 hover:bg-white/[0.09]"
               >
-                <span>{isVideo ? videoModeLabels[node.videoMode || 't2v'] : imageModeLabels[node.imageMode || 't2i']}</span>
+                <span className="whitespace-nowrap">{isVideo ? videoModeLabels[node.videoMode || 't2v'] : imageModeLabels[node.imageMode || 't2i']}</span>
                 <ChevronDown className="h-3.5 w-3.5 text-zinc-400" />
               </button>
               {openMenu === 'mode' && (
-                <div className={`absolute ${bottomPopDir} left-0 z-50 w-[180px] rounded-[14px] libtv-glass p-1.5 text-[12px]`}>
+                <div style={popBounds} className={`absolute ${bottomPopDir} left-0 z-50 w-[180px] rounded-[14px] libtv-glass p-1.5 text-[12px]`}>
                   {isVideo
-                    ? (Object.entries(videoModeLabels) as Array<[VideoGenMode, string]>).map(([k, lbl]) => (
+                    ? (Object.entries(videoModeLabels) as Array<[VideoGenMode, string]>).filter(([k])=>k.startsWith('upscale_')||!caps?.modes?.length||caps.modes.includes(k)).map(([k, lbl]) => (
                         <button
                           key={k}
                           type="button"
@@ -2025,7 +2470,7 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
                             updateNode(node.id, {
                               videoMode: k,
                               modelPreset:
-                                k === 'ref2va' &&
+                                k === 'ref2va' && !isApiModel &&
                                 !(node.modelPreset || '').startsWith('custom:') &&
                                 !['h3-cinema-pro', 'h3-fl2va-quality20', 'h3-singularity', 'h3-singularity-pika', 'h3-ref2va-turbo4', 'h3-hybrid'].includes(node.modelPreset || '')
                                   ? 'h3-cinema-pro'
@@ -2038,7 +2483,8 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
                           }`}
                         >
                           <span>{lbl}</span>
-                          {k === 'ref2va' && <span className="text-[10px] text-sky-300">多图</span>}
+                            {k === 'controlnet_union' && <span className="text-[10px] text-zinc-400">ControlNet 2.0</span>}
+                          {k === 'ref2va' && <span className="text-[10px] text-sky-300">Ref2VA</span>}
                         </button>
                       ))
                     : (Object.entries(imageModeLabels) as Array<[ImageGenMode, string]>).map(([k, lbl]) => (
@@ -2061,19 +2507,23 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
             </div>
 
             {/* Aggregated Parameter Capsule */}
-            <div hidden={!isVideo&&isUpscaleMode} className="relative" data-console-pop="params">
+            <div className="relative" data-console-pop="params">
               <button
                 type="button"
                 onClick={() => toggleMenu('params')}
+                    title="画幅、分辨率、生成数量和视频时长" aria-expanded={openMenu === 'params'}
                 className="flex h-8 items-center gap-1.5 whitespace-nowrap rounded-xl border border-white/[0.08] bg-white/[0.04] px-2.5 text-[11.5px] text-zinc-200 hover:bg-white/[0.09]"
               >
                 <span>{node.aspect || '16:9'}</span>
                 <span className="text-zinc-600">·</span>
-                <span>{node.resolutionTier || (isVideo ? '544P' : '1K')}</span>
+                <span>{displayResolution}</span>
                 {isVideo && (
                   <>
                     <span className="text-zinc-600">·</span>
-                    <span>{node.clipDuration || 5}s</span>
+                    <span className={durationConflict?'text-amber-300':''}
+                      title={durationConflict?'时长不一致，生成前需拆镜或切换模型':undefined}>
+                      {durationConflict?'剧本 '+linkedShot.duration+'s / 节点 ':''}{clipSeconds}s
+                    </span>
                   </>
                 )}
                 <span className="text-zinc-600">·</span>
@@ -2090,7 +2540,7 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
               </button>
 
               {openMenu === 'params' && (
-                <div className={`absolute ${bottomPopDir} left-0 z-50 w-[300px] rounded-[16px] libtv-glass p-3.5 text-[12px] space-y-3`}>
+                <div style={popBounds} className={`absolute ${bottomPopDir} left-0 z-50 w-[300px] rounded-[16px] libtv-glass p-3.5 text-[12px] space-y-3`}>
                   <div>
                     <div className="mb-1.5 text-[11px] text-zinc-400">画幅比例</div>
                     <div className="grid grid-cols-5 gap-1">
@@ -2123,13 +2573,13 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
                       <span className="text-sky-400">~{vramEstimate} GB</span>
                     </div>
                     <div className={`grid gap-1 ${isVideo ? 'grid-cols-5' : 'grid-cols-4'}`}>
-                      {(isVideo ? (['384P', '480P', '544P', '768P', '1080P'] as const) : (['384P', '1K', '2K', '4K'] as const)).map((tier) => (
+                      {(isVideo ? (caps?.resolutions?.length?caps.resolutions as NonNullable<CanvasNode['resolutionTier']>[]:['384P', '480P', '544P', '768P', '1080P'] as const) : (['384P', '1K', '2K', '4K'] as const)).map((tier) => (
                         <button
                           key={tier}
                           type="button"
                           onClick={() => updateNode(node.id, { resolutionTier: tier })}
                           className={`rounded-lg py-1 text-[11px] ${
-                            (node.resolutionTier || (isVideo ? '544P' : '1K')) === tier
+                            displayResolution === tier
                               ? 'bg-sky-500/25 text-sky-200 border border-sky-400/50'
                               : 'bg-white/[0.05] text-zinc-300'
                           }`}
@@ -2143,47 +2593,48 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
                   {isVideo && (
                     <div>
                       <div className="mb-1.5 flex items-center justify-between text-[11px] text-zinc-400">
-                        <span>单镜头时长 (1–15s 自由调节)</span>
-                        <span className="text-zinc-300 tabular-nums">{alignedFrames} 帧 / 24fps</span>
+                        <span>单镜头时长 · {minSeconds}–{maxSeconds} 秒</span>
+                        {!durationPolicy.local
+                          ? <span className="text-amber-300">{durationPolicy.detected ? '模型上限' : '未识别 · 默认上限'}</span>
+                          : <span className="text-zinc-300 tabular-nums">{alignedFrames} 帧 / 24fps</span>}
                       </div>
 
-                      {/* 1–15s Interactive Slider + Stepper & Direct Numeric Input */}
                       <div className="mb-2 flex items-center gap-2">
                         <input
                           type="range"
-                          min={1}
-                          max={15}
+                          min={minSeconds}
+                          max={maxSeconds}
                           step={1}
-                          value={Math.max(1, Math.min(15, Math.round(node.clipDuration || 5)))}
-                          onChange={(e) => updateNode(node.id, { clipDuration: Math.max(1, Math.min(15, Number(e.target.value))) })}
+                          value={clipSeconds}
+                          aria-label="单镜头时长滑块"
+                          onChange={(e) => setSeconds(Number(e.target.value))}
                           className="h-1.5 flex-1 cursor-pointer accent-sky-400"
                         />
                         <div className="flex shrink-0 items-center rounded-lg border border-white/[0.1] bg-black/40">
                           <button
                             type="button"
-                            onClick={() => updateNode(node.id, { clipDuration: Math.max(1, Math.round((node.clipDuration || 5) - 1)) })}
+                            disabled={clipSeconds <= minSeconds}
+                            onClick={() => setSeconds(clipSeconds - 1)}
                             className="px-1.5 py-0.5 text-[12px] text-zinc-300 hover:text-white"
                           >
                             −
                           </button>
                           <input
                             type="number"
-                            min={1}
-                            max={15}
+                            min={minSeconds}
+                            max={maxSeconds}
                             step={1}
-                            value={Math.max(1, Math.min(15, Math.round(node.clipDuration || 5)))}
-                            onChange={(e) => {
-                              const v = Math.round(Number(e.target.value));
-                              if (Number.isFinite(v)) {
-                                updateNode(node.id, { clipDuration: Math.max(1, Math.min(15, v)) });
-                              }
-                            }}
+                            value={clipSeconds}
+                            aria-label="单镜头秒数"
+                            onFocus={(e) => e.currentTarget.select()}
+                            onChange={(e) => setSeconds(Number(e.target.value))}
                             className="w-8 bg-transparent py-0.5 text-center font-mono text-[11.5px] text-sky-200 outline-none select-text [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
                           />
                           <span className="pr-1 text-[10.5px] text-zinc-400">s</span>
                           <button
                             type="button"
-                            onClick={() => updateNode(node.id, { clipDuration: Math.min(15, Math.round((node.clipDuration || 5) + 1)) })}
+                            disabled={clipSeconds >= maxSeconds}
+                            onClick={() => setSeconds(clipSeconds + 1)}
                             className="px-1.5 py-0.5 text-[12px] text-zinc-300 hover:text-white"
                           >
                             +
@@ -2193,13 +2644,13 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
 
                       {/* Quick-Jump Common Presets */}
                       <div className="grid grid-cols-6 gap-1">
-                        {[1, 3, 5, 8, 10, 15].map((sec) => (
+                        {durationChoices(maxSeconds).map(s=>Math.max(s,minSeconds)).filter((s,i,a)=>a.indexOf(s)===i).map((sec) => (
                           <button
                             key={sec}
                             type="button"
                             onClick={() => updateNode(node.id, { clipDuration: sec })}
                             className={`rounded-lg py-1 text-[10.5px] transition-colors ${
-                              Math.round(node.clipDuration || 5) === sec
+                              clipSeconds === sec
                                 ? 'bg-sky-500/25 text-sky-200 border border-sky-400/50'
                                 : 'bg-white/[0.05] text-zinc-400 hover:bg-white/[0.09] hover:text-zinc-200'
                             }`}
@@ -2231,7 +2682,7 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
 
                   {isVideo && (
                     <div className="flex items-center justify-between">
-                      <span className="text-zinc-300">原生 32kHz 立体声音频</span>
+                      <span className="text-zinc-300">{isApiModel || activeModel.isCustom ? "生成声音（取决于模型支持）" : "生成声音 · 32kHz"}</span>
                       <button
                         type="button"
                         onClick={() => updateNode(node.id, { nativeAudio: node.nativeAudio === false })}
@@ -2248,57 +2699,30 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
             </div>
           </div>
 
-          <button onClick={()=>window.dispatchEvent(new CustomEvent('desk',{detail:'节点'}))} title="版本、锁定、参数预设和测试" className="shrink-0 rounded-xl bg-white/5 px-2 py-2 text-xs text-zinc-300 hover:text-sky-300">{node.lockedGeneration?'生成锁':node.lockedContent?'内容锁':node.versions?.length?'V · '+node.versions.length:'版本'}</button>
-          {/* Right: Magic Polish + Translate + Advanced Settings + Generate Button */}
-          <div className="flex shrink-0 items-center gap-1.5">
-            {(polishing || translating) && <button type="button" className="whitespace-nowrap text-xs text-sky-300" onClick={() => refine(translating)}>{translating ? "翻译" : "润色"} {elapsed}s · 取消</button>}
-            <button
-              type="button"
-              onClick={()=>refine(false)}
-              disabled={translating}
-              title={polishing ? '正在润色提示词…（再次点击可取消）' : '提示词魔法润色（按当前模型、画幅和生成模式优化，支持离线规则及大模型 API）'}
-              className={`flex h-8 w-8 items-center justify-center rounded-xl border transition-colors ${
-                polishing
-                  ? 'border-sky-400/45 bg-sky-500/15 text-sky-300'
-                  : 'border-white/[0.07] bg-white/[0.04] text-zinc-300 hover:bg-white/[0.1] hover:text-sky-300'
-              }`}
-            >
-              {polishing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
-            </button>
-
-            <button
-              type="button"
-              onClick={()=>refine(true)}
-              disabled={polishing}
-              title={translating ? '正在翻译提示词…（再次点击可取消）' : '中英双语提示词互译（需配置大模型 API 或本机 Ollama）'}
-              className={`flex h-8 w-8 items-center justify-center rounded-xl border transition-colors ${
-                translating
-                  ? 'border-sky-400/45 bg-sky-500/15 text-sky-300'
-                  : 'border-white/[0.07] bg-white/[0.04] text-zinc-300 hover:bg-white/[0.1] hover:text-white'
-              }`}
-            >
-              {translating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Languages className="h-3.5 w-3.5" />}
-            </button>
+          <div className="ml-auto flex shrink-0 items-center gap-1.5">
+            <button onClick={()=>window.dispatchEvent(new CustomEvent('desk',{detail:'节点'}))} title="版本、锁定、参数预设和测试" className="shrink-0 rounded-xl bg-white/5 px-2 py-2 text-xs text-zinc-300 hover:text-sky-300">{node.lockedGeneration?'生成锁':node.lockedContent?'内容锁':node.versions?.length?'V · '+node.versions.length:'版本'}</button>
 
             {/* Advanced Settings */}
             <div className="relative" data-console-pop="advanced">
               <button
                 type="button"
                 onClick={() => toggleMenu('advanced')}
-                title="高级参数（步数 / Seed / LoRA权重 / 3D超分 / 防OOM显存清理）"
-                className={`flex h-8 w-8 items-center justify-center rounded-xl border transition-colors ${
+                  aria-label="生成高级选项" aria-expanded={openMenu === 'advanced'}
+                title="高级选项 · 采样步数、随机种子与模型参数"
+                className={`flex h-8 gap-1 px-2 text-xs whitespace-nowrap items-center justify-center rounded-xl border transition-colors ${
                   openMenu === 'advanced'
                     ? 'border-sky-400/50 bg-sky-500/20 text-sky-300'
                     : 'border-white/[0.07] bg-white/[0.04] text-zinc-300 hover:bg-white/[0.1] hover:text-white'
                 }`}
               >
                 <SlidersHorizontal className="h-3.5 w-3.5" />
+                  高级选项
               </button>
 
               {openMenu === 'advanced' && (
-                <div className={`absolute ${bottomPopDir} right-0 z-50 w-[310px] rounded-[16px] libtv-glass p-3.5 text-[12px] space-y-3`}>
+                <div style={popBounds} className={`absolute ${bottomPopDir} right-0 z-50 w-[310px] rounded-[16px] libtv-glass p-3.5 text-[12px] space-y-3`}>
                   <div className="flex items-center justify-between text-[11.5px] font-medium text-zinc-200">
-                    <span>高级采样与显存策略</span>
+                    <span>生成高级选项</span>
                     <span className="text-[10.5px] text-sky-400">
                       {comfy.mode === 'cloud' && comfy.remoteGpu
                         ? `${comfy.remoteGpu.name.replace(/^NVIDIA\s+(GeForce\s+)?/i, '')} ${Math.round(comfy.remoteGpu.vramTotalMB / 1024)}G`
@@ -2308,6 +2732,9 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
                     </span>
                   </div>
 
+                  <p className="text-[11px] leading-4 text-zinc-400">
+                    {isApiModel ? '商业渠道只会使用接口支持的参数。' : activeModel.isCustom ? '实际生效的参数取决于工作流映射。' : '初次使用可保留当前设置。锁定随机种子有助于对比不同参数的效果。'}
+                  </p>
                   <div className="grid grid-cols-2 gap-2">
                     <label className="block">
                       <span className="text-[10.5px] text-zinc-400">采样步数 (Steps)</span>
@@ -2331,6 +2758,7 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
                         />
                         <button
                           type="button"
+                          aria-label="锁定随机种子" aria-pressed={!!node.advanced?.seedLocked} title={node.advanced?.seedLocked ? '取消锁定随机种子' : '锁定随机种子'}
                           onClick={() => updateNode(node.id, { advanced: { ...(node.advanced!), seedLocked: !node.advanced?.seedLocked } })}
                           className="rounded-lg bg-white/[0.06] p-1.5 text-zinc-300"
                         >
@@ -2343,37 +2771,44 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
                   {!isVideo && (
                     <>
                       {activeModel.id.startsWith('moss') && (
-                        <>
-                          <label className="block">
-                            <span className="text-[10.5px] text-zinc-400">MOSS 风格 / 控制 LoRA（本机已探测）</span>
-                            <select
-                              value={node.advanced?.loraName || ''}
-                              onChange={(e) => updateNode(node.id, { advanced: { ...(node.advanced!), loraName: e.target.value } })}
-                              className="mt-1 w-full rounded-lg bg-[#252528] px-2 py-1.5 text-[11px] text-zinc-100 outline-none"
-                            >
-                              <option value="">不使用 LoRA（原生 SFT）</option>
-                              <option value="MOSS-IMAGE\KOOK-MOSS-SFT-观澜.safetensors">KOOK-MOSS-SFT-观澜 (0.14G)</option>
-                              <option value="moss_image_color_depth_control.safetensors">MOSS Color/Depth Control (0.29G)</option>
-                            </select>
-                          </label>
-                          <div className="flex items-center justify-between">
-                            <span className="text-[11px] text-zinc-400">CFG 引导强度: {(node.advanced?.cfg ?? 3.0).toFixed(1)}</span>
-                            <input
-                              type="range"
-                              min={1.0}
-                              max={7.0}
-                              step={0.5}
-                              value={node.advanced?.cfg ?? 3.0}
-                              onChange={(e) => updateNode(node.id, { advanced: { ...(node.advanced!), cfg: Number(e.target.value) } })}
-                              className="w-36 accent-sky-400"
-                            />
-                          </div>
-                        </>
+                        <label className="block">
+                          <span className="text-[10.5px] text-zinc-400">MOSS 官方控制 LoRA</span>
+                          <select
+                            value={node.advanced?.loraName || ''}
+                            onChange={(e) => updateNode(node.id, { advanced: { ...(node.advanced!), loraName: e.target.value } })}
+                            className="mt-1 w-full rounded-lg bg-[#252528] px-2 py-1.5 text-[11px] text-zinc-100 outline-none"
+                          >
+                            <option value="">不使用 LoRA（原生 SFT）</option>
+                            <option value="moss_image_color_depth_control.safetensors">MOSS Color/Depth Control (0.29G)</option>
+                          </select>
+                        </label>
+                      )}
+                      {!isApiModel && !activeModel.isCustom && activeModel.id !== 'h3-image-int8' && (
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] text-zinc-400">CFG 引导强度: {(node.advanced?.cfg ?? 2.5).toFixed(1)}</span>
+                          <input
+                            type="range"
+                            min={1.0}
+                            max={7.0}
+                            step={0.5}
+                            value={node.advanced?.cfg ?? 2.5}
+                            onChange={(e) => updateNode(node.id, { advanced: { ...(node.advanced!), cfg: Number(e.target.value) } })}
+                            className="w-36 accent-sky-400"
+                          />
+                        </div>
                       )}
                       <div className="rounded-xl bg-white/[0.04] px-2.5 py-2 text-[11px] text-zinc-400">
-                        {activeModel.id === 'h3-image-int8'
-                          ? 'MiniMax H3 Image 同时支持文生图 (T2I) 与多图参考图生图 (<Picture 1..N>)'
-                          : 'MOSS Image 支持超快中文文生图 (T2I) 与潜空间图生图重绘 (I2I)'}
+                        {isApiModel || activeModel.isCustom
+                          ? activeModel.label
+                          : activeModel.id === 'h3-image-int8'
+                            ? 'MiniMax H3 Image 同时支持文生图 (T2I) 与多图参考图生图 (<Picture 1..N>)'
+                            : activeModel.id === 'qwen-image'
+                              ? 'Qwen-Image 官方工作流 · AuraFlow 3.1 + Qwen2.5-VL 7B，擅长中文文字排版与写实生图'
+                              : activeModel.id === 'z-image'
+                                ? 'Z-Image 官方工作流 · Lumina2 + Qwen3-4B，Turbo 8 步极速高画质出图'
+                                : activeModel.id === 'anima'
+                                  ? 'Anima 官方工作流 · Qwen3-0.6B + Qwen VAE，专注二次元动漫与概念插画'
+                                  : 'MOSS Image 官方工作流 · 支持超快中文文生图 (T2I) 与潜空间图生图重绘 (I2I)'}
                       </div>
                     </>
                   )}
@@ -2431,7 +2866,7 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
                       </div>
 
                       <div className="flex items-center justify-between">
-                        <span className="text-[11.5px] text-zinc-300">镜头间自动清理显存 (防OOM)</span>
+                        <span className="text-[11.5px] text-zinc-300">镜头间自动清理显存</span>
                         <button
                           type="button"
                           onClick={() => updateNode(node.id, { advanced: { ...(node.advanced!), autoFreeVram: node.advanced?.autoFreeVram === false } })}
@@ -2443,60 +2878,6 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
                         </button>
                       </div>
                     </>
-                  )}
-                  {isUpscaleMode && (
-                    <div className="space-y-2.5 border-t border-white/[0.07] pt-2.5">
-                      <div className="flex items-center justify-between text-[11.5px] font-medium text-sky-300">
-                        <span>{activeMode === 'upscale_seedvr2' ? 'SeedVR2 3B INT8 放大参数' : 'Kandinsky SR 2.0 放大参数'}</span>
-                        <span>{node.advanced?.upscaleScale || 2}x</span>
-                      </div>
-                      <div className="flex items-center justify-between">
-                        <span className="text-[11px] text-zinc-400">放大倍率</span>
-                        <div className="flex gap-1.5">
-                          {([2, 4] as const).map((sc) => (
-                            <button
-                              key={sc}
-                              type="button"
-                              onClick={() => updateNode(node.id, { advanced: { ...(node.advanced!), upscaleScale: sc } })}
-                              className={`rounded-lg px-3 py-1 text-[11px] ${
-                                (node.advanced?.upscaleScale || 2) === sc ? 'bg-sky-500/25 text-sky-200 border border-sky-400/50' : 'bg-white/[0.06] text-zinc-300'
-                              }`}
-                            >
-                              {sc}x 超清
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                      {activeMode === 'upscale_kandinsky' && !isVideo && (
-                        <div className="flex items-center justify-between">
-                          <span className="text-[11px] text-zinc-400">细节创造力 (0-8): {node.advanced?.kandinskyCreativity ?? 4}</span>
-                          <input
-                            type="range"
-                            min={0}
-                            max={8}
-                            step={1}
-                            value={node.advanced?.kandinskyCreativity ?? 4}
-                            onChange={(e) => updateNode(node.id, { advanced: { ...(node.advanced!), kandinskyCreativity: Number(e.target.value) } })}
-                            className="w-32 accent-sky-400"
-                          />
-                        </div>
-                      )}
-                      {activeMode === 'upscale_seedvr2' && (
-                        <div className="flex items-center justify-between">
-                          <span className="text-[11px] text-zinc-400">色彩校正</span>
-                          <select
-                            value={node.advanced?.seedvrColorCorrection || 'none'}
-                            onChange={(e) => updateNode(node.id, { advanced: { ...(node.advanced!), seedvrColorCorrection: e.target.value as 'none' | 'lab' | 'adain' | 'wavelet' } })}
-                            className="rounded-lg bg-[#252528] px-2 py-1 text-[11px] text-zinc-100 outline-none"
-                          >
-                            <option value="none">原色保持 (none)</option>
-                            <option value="lab">CIELAB 色彩对齐 (lab)</option>
-                            <option value="adain">AdaIN 色彩对齐</option>
-                            <option value="wavelet">Wavelet 小波校色</option>
-                          </select>
-                        </div>
-                      )}
-                    </div>
                   )}
                 </div>
               )}
@@ -2513,8 +2894,7 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
                 <span className="flex items-center gap-1 text-[11px] font-medium text-rose-200 group-hover:text-white whitespace-nowrap tabular-nums">
                   <Loader2 className="h-3 w-3 animate-spin shrink-0" />
                   <span>
-                    {node.progress || 0}%
-                    {node.status === 'running' ? ` · ${formatElapsedClock(elapsedSec)}` : ' · 排队中'}
+                    {node.status === 'running' ? taskPercent(matchingActiveJob,node.progress,node.indeterminate)+' · '+formatElapsedClock(elapsedSec) : '排队中'}
                   </span>
                 </span>
                 <span className="whitespace-nowrap">停止渲染</span>
@@ -2527,25 +2907,42 @@ export const NodeFloatingConsole: React.FC<Props> = ({ node, screenX, screenBott
                 type="button"
                 onClick={handleGenerate}
                 title={
-                  comfy.connected
-                    ? (tight?'当前空闲显存低于估算值，已加载模型可能复用。':'')+'等待 '+queueJobs.filter(j=>j.status==='queued').length+' 项 · '+(median?'同工作流与模式历史中位耗时 '+Math.round(median)+' 秒':'正在收集耗时数据')
-                    : comfy.mode === 'cloud'
-                      ? '云端 ComfyUI 未连通，点击重新检测或前往配置'
-                      : '本地 ComfyUI 未启动，点击重新检测或启动 ComfyUI'
+                  isApiModel
+                    ? `商业 API 并发执行（${queueConcurrency.apiRunning}/${queueConcurrency.apiMax} 并发 · 不占用本地显存 · 无需启动 ComfyUI）`
+                    : comfy.connected
+                      ? (tight?'当前空闲显存低于估算值，已加载模型可能复用。':'')+'等待 '+queueJobs.filter(j=>j.status==='queued').length+' 项 · '+(median?'同工作流与模式历史中位耗时 '+Math.round(median)+' 秒':'正在收集耗时数据')
+                      : comfy.mode === 'cloud'
+                        ? '云端 ComfyUI 未连通，点击重新检测或前往配置'
+                        : '本地 ComfyUI 未启动，点击重新检测或启动 ComfyUI'
                 }
                 className={`flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full pl-3 pr-2 text-[12px] font-semibold shadow-md transition-all ${
-                  comfy.connected
-                    ? 'bg-zinc-100 text-zinc-950 hover:bg-white'
-                    : 'border border-amber-400/50 bg-amber-500/20 text-amber-100 hover:bg-amber-500/30'
+                  isApiModel
+                    ? 'bg-amber-400 text-zinc-950 hover:bg-amber-300'
+                    : comfy.connected
+                      ? 'bg-zinc-100 text-zinc-950 hover:bg-white'
+                      : 'border border-amber-400/50 bg-amber-500/20 text-amber-100 hover:bg-amber-500/30'
                 }`}
               >
-                {comfy.connected ? (
+                {isApiModel ? (
+                  <>
+                    <span className="flex items-center gap-1 text-[10.5px] font-medium text-zinc-800 whitespace-nowrap">
+                      <Zap className="h-3 w-3 shrink-0" />
+                      <span>{(activeModel as { protocol?: string }).protocol === 'tela' ? 'Tela · H3' : 'API · 可能计费'}</span>
+                    </span>
+                    <span className="whitespace-nowrap">
+                      {(node.batchCount || 1) > 1 ? `并发×${node.batchCount}` : '生成'}
+                    </span>
+                    <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-zinc-950 text-amber-300">
+                      <ArrowUp className="h-3 w-3" />
+                    </span>
+                  </>
+                ) : comfy.connected ? (
                   <>
                     <span className="flex items-center gap-1 text-[10.5px] font-medium text-zinc-600 whitespace-nowrap">
                       <Cpu className="h-3 w-3 shrink-0" /><span className={tight?"text-amber-700":""}>~{vramEstimate}G{median?" · "+Math.round(median)+"s":""}</span>
                     </span>
                     <span className="whitespace-nowrap">
-                      {isUpscaleMode ? '开始超分' : (node.batchCount || 1) > 1 ? `生成×${node.batchCount}` : '生成'}
+                      {(node.batchCount || 1) > 1 ? `生成×${node.batchCount}` : '生成'}
                     </span>
                     <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-zinc-950 text-white">
                       <ArrowUp className="h-3 w-3 stroke-[2.4]" />

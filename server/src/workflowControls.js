@@ -11,7 +11,9 @@ const numeric={
  shift_video:[0,100,.1],shift_audio:[0,100,.1],start_at_step:[0,1000,1],end_at_step:[0,10000,1],
  seed:[0,Number.MAX_SAFE_INTEGER,1],noise_seed:[0,Number.MAX_SAFE_INTEGER,1],
  eta:[0,10,.05],fps:[1,240,1],frame_rate:[1,240,1],batch_size:[1,64,1],
- width:[16,16384,1],height:[16,16384,1],length:[1,4096,1],max_shift:[0,100,.1],base_shift:[0,100,.1]
+ width:[16,16384,1],height:[16,16384,1],length:[1,4096,1],max_shift:[0,100,.1],base_shift:[0,100,.1],
+ megapixels:[0.1,16,.1],strength:[0,10,.05],start_percent:[0,1,.05],end_percent:[0,1,.05],
+ tsr_k:[0.01,10,.01],resolution_level:[0,9,1],refine_steps:[0,8,1]
 };
 const choices={
  sampler_name:'euler euler_ancestral heun dpm_2 dpmpp_2m dpmpp_2m_sde dpmpp_sde ddim uni_pc lcm res_multistep er_sde'.split(' '),
@@ -103,14 +105,15 @@ export function applyControls(compiled,spec){
  }
 }
 
-const presets=['moss-sft-int8','moss-sft-bf16','moss-sft-bf16-hq','h3-image-int8','h3-fl2va-turbo8','h3-cinema-pro','h3-fl2va-quality20','h3-singularity','h3-singularity-pika','h3-ref2va-turbo4','h3-fl2va-turbo4','h3-hybrid'];
+const imagePresets=['moss-sft-int8','moss-sft-bf16','moss-sft-bf16-hq','h3-image-int8','qwen-image','z-image','anima'];
+const presets=[...imagePresets,'h3-fl2va-turbo8','h3-cinema-pro','h3-fl2va-quality20','h3-singularity','h3-singularity-pika','h3-ref2va-turbo4','h3-fl2va-turbo4','h3-hybrid'];
 function builtin(id,spec,available){
  if(!presets.includes(id))throw Error('未知工作流');
- const image=presets.indexOf(id)<4;
+ const image=imagePresets.includes(id);
  const params={...spec,modelPreset:id,prompt:spec.prompt||'preview',refImageComfyNames:(spec.refImageUrls||[]).map((_,i)=>'preview'+i+'.png'),mode:spec.mode?.startsWith('upscale_')?undefined:spec.mode};
  return (image?buildImageApiPrompt:buildVideoApiPrompt)(params,available);
 }
-const folders={ckpt_name:['checkpoints'],unet_name:['diffusion_models','unet'],clip_name:['text_encoders','clip'],vae_name:['vae'],lora_name:['loras'],control_net_name:['controlnet'],upscale_model:['upscale_models'],model_name:['upscale_models','diffusion_models'],dit:['diffusion_models'],model:['diffusion_models'],clip_vision:['clip_vision'],style_model_name:['style_models']};
+const folders={ckpt_name:['checkpoints'],unet_name:['diffusion_models','unet'],diffusion_model:['diffusion_models','unet'],clip_name:['text_encoders','clip'],text_encoder:['text_encoders','clip'],vae_name:['vae'],video_vae:['vae'],lora_name:['loras'],control_net_name:['controlnet'],upscale_model:['upscale_models'],model_name:['upscale_models','diffusion_models','geometry_estimation'],dit:['diffusion_models'],model:['diffusion_models'],clip_vision:['clip_vision'],style_model_name:['style_models']};
 export function safeFile(root,relative){
  if(!root || !fs.existsSync(root))return;
  const parts=relative.replaceAll('\\','/').split('/');

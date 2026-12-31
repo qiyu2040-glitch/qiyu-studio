@@ -1,4 +1,5 @@
-import {installDownloads} from './components/StudioExtras';
+import {installDownloads} from './services/downloads';
+import {useStudioStore} from './store/studioStore';
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
@@ -21,4 +22,4 @@ ReactDOM.createRoot(root).render(
   </React.StrictMode>
 );
 
-installDownloads();
+installDownloads(message => useStudioStore.getState().pushToast(message, 'error'));

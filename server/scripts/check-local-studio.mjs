@@ -30,19 +30,23 @@ const opts={assetStore:{dataDir,addAsset:a=>assets.push(a)},customWorkflowStore:
  onPromptId('ours');
  return {files:['1','2'].map(nodeId=>({nodeId,mediaType:'image',url:'/media/'+nodeId,itemType:'output'}))};
 }}};
+// pump() schedules the render and returns immediately. Check the result after the job settles.
+async function waitForCompletion(queue) {
+  for (let i=0; i<200 && queue.running; i++) await new Promise(r=>setTimeout(r,10));
+  assert.equal(queue.jobs[0].status,'completed',queue.jobs[0].message);
+}
 let q=new QueueManager(opts);
 q.paused=true;
 q.enqueue(spec);
 assert.equal(calls.length,0);
 q.paused=false;
-await q.pump();
-assert.equal(q.jobs[0].status,'completed',q.jobs[0].message);
+q.pump();
+await waitForCompletion(q);
 assert.equal(q.jobs[0].result.url,'/media/2');
 assert.equal(assets.length,2);
 q.jobs[0].status='running';q.saveState();
 q=new QueueManager(opts);
 q.resumeRecovered();
-for(let i=0;i<50&&q.running;i++)await new Promise(r=>setTimeout(r,10));
-assert.equal(q.jobs[0].status,'completed',q.jobs[0].message);
+await waitForCompletion(q);
 assert.deepEqual(calls,[null,'ours']);
 console.log('PASS targeted interrupt, reachable bindings, pause, multi-output, resume by ID');

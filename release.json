@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "version": "3.0.0",
+  "channel": "stable",
+  "title": "弃淤画布 3.0 重大更新",
+  "notes": [
+    "节点批量修改、跨画布复制、搜索定位与分组操作",
+    "工作流检查、本地和云端算力切换、商业 API 接入",
+    "剧本拆镜、角色参考、分镜预演与连续镜头剪辑",
+    "Kandinsky 图片和视频超分、原片滑动对比",
+    "任务取消与恢复、分段视频和显存管理",
+    "项目归档、备份迁移、素材检索与启动更新提醒"
+  ],
+  "downloadUrl": "https://github.com/qiyu2040-glitch/qiyu-studio/releases/download/v3.0.0/Qiyu-Studio-v3.0.0-Win-x64-Full.zip",
+  "releaseUrl": "https://github.com/qiyu2040-glitch/qiyu-studio/releases/tag/v3.0.0",
+  "publishedAt": "2026-12-31T16:41:08Z",
+  "mandatory": false
+}
